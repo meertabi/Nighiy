@@ -18,6 +18,8 @@ import { Navbar } from '../components/Navbar.tsx';
 import { Footer } from '../components/Footer.tsx';
 import { useTheme } from '../context/ThemeContext.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
+import { LiquidButton } from '../components/LiquidButton.tsx';
+import { GlassAuthBackdrop } from '../components/GlassAuthBackdrop.tsx';
 
 interface LandingPageProps {
   onNavigate: (
@@ -144,10 +146,11 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
   const isDark = theme === 'dark';
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F7F9FC] dark:bg-[#05080D] text-slate-900 dark:text-slate-100">
+    <div className="relative min-h-screen flex flex-col bg-[#F7F9FC] dark:bg-[#05080D] text-slate-900 dark:text-slate-100">
+      <GlassAuthBackdrop decorations={false} />
       <Navbar onNavigate={onNavigate} onPopToRoot={onPopToRoot} currentPath="/" />
 
-      <main className="flex-1">
+      <main className="relative z-10 flex-1">
         {/* Keet-Inspired Dark Obsidian + Glassmorphic Peer Hero */}
         <section className="relative overflow-hidden border-b border-slate-200/80 dark:border-white/[0.07]">
           {/* Ambient radial glow + subtle peer network mesh */}
@@ -186,19 +189,19 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
                 </p>
 
                 <div className="flex flex-wrap items-center gap-3 pt-1">
-                  <button
+                  <LiquidButton
                     type="button"
                     onClick={() => onNavigate(user ? '/chats' : '/register')}
-                    className="px-6 py-3 text-sm font-semibold text-white bg-[#00A884] hover:bg-[#008f70] rounded-xl shadow-[0_10px_28px_-8px_rgba(0,168,132,0.6)] transition-all inline-flex items-center gap-2 min-h-[44px] whitespace-nowrap shrink-0"
+                    className="px-6 py-3 text-sm min-h-[48px] whitespace-nowrap shrink-0"
                   >
                     <span>{user ? 'Open Your Chats' : 'Create Free Account'}</span>
                     <ArrowRight className="w-4 h-4" />
-                  </button>
+                  </LiquidButton>
 
                   <button
                     type="button"
                     onClick={() => onNavigate(user ? '/search' : '/login')}
-                    className="px-5 py-3 text-sm font-semibold rounded-xl border border-slate-300/90 dark:border-white/[0.14] bg-white/75 dark:bg-white/[0.04] backdrop-blur-md text-slate-800 dark:text-slate-100 hover:bg-white dark:hover:bg-white/[0.08] transition-colors min-h-[44px] whitespace-nowrap shrink-0"
+                    className="lg-pill-btn px-5 py-3 text-sm font-semibold rounded-xl border border-slate-300/90 dark:border-white/[0.14] bg-white/75 dark:bg-white/[0.04] backdrop-blur-md text-slate-800 dark:text-slate-100 hover:bg-white dark:hover:bg-white/[0.08] transition-colors min-h-[44px] whitespace-nowrap shrink-0"
                   >
                     {user ? 'Find Users' : 'Sign In'}
                   </button>
@@ -207,7 +210,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
                     type="button"
                     onClick={toggleTheme}
                     aria-label="Toggle Light and Dark mode"
-                    className="p-3 rounded-xl border border-slate-300/90 dark:border-white/[0.14] bg-white/75 dark:bg-white/[0.04] backdrop-blur-md text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-white/[0.08] min-h-[44px] min-w-[44px] flex items-center justify-center shrink-0"
+                    className="lg-pill-btn p-3 rounded-xl border border-slate-300/90 dark:border-white/[0.14] bg-white/75 dark:bg-white/[0.04] backdrop-blur-md text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-white/[0.08] min-h-[44px] min-w-[44px] flex items-center justify-center shrink-0"
                   >
                     {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
                   </button>
@@ -228,7 +231,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
 
               {/* Right Interactive Glassmorphism P2P Preview Deck */}
               <div className="lg:col-span-6 flex items-stretch">
-                <div className="w-full rounded-3xl border border-slate-200/90 dark:border-white/[0.1] bg-white/80 dark:bg-[#0C121B]/80 backdrop-blur-2xl shadow-[0_24px_70px_-20px_rgba(0,0,0,0.2)] dark:shadow-[0_30px_90px_-24px_rgba(0,0,0,0.85)] p-5 sm:p-6 flex flex-col justify-between gap-5">
+                <div className="lg-card lg-lens lg-deck w-full rounded-3xl border border-slate-200/90 dark:border-white/[0.1] bg-white/80 dark:bg-[#0C121B]/80 backdrop-blur-2xl shadow-[0_24px_70px_-20px_rgba(0,0,0,0.2)] dark:shadow-[0_30px_90px_-24px_rgba(0,0,0,0.85)] p-5 sm:p-6 flex flex-col justify-between gap-5">
                   {/* Window Header + Interactive Mode Switch */}
                   <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200/80 dark:border-white/[0.08]">
                     <div className="flex items-center gap-2">
@@ -240,7 +243,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-white/[0.06] border border-slate-200/70 dark:border-white/[0.08]">
+                    <div className="lg-tabs flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-white/[0.06] border border-slate-200/70 dark:border-white/[0.08]">
                       {(
                         [
                           { id: 'chat', label: 'Chat' },
@@ -254,7 +257,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
                           onClick={() => setPreviewTab(tab.id)}
                           className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 min-h-[32px] ${
                             previewTab === tab.id
-                              ? 'bg-white dark:bg-[#162130] text-slate-900 dark:text-white shadow-2xs'
+                              ? 'lg-tab-on bg-white dark:bg-[#162130] text-slate-900 dark:text-white shadow-2xs'
                               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                           }`}
                         >
@@ -278,7 +281,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
                       </div>
 
                       <div className="space-y-3">
-                        <div className="max-w-[85%] rounded-2xl rounded-tl-md px-4 py-3 bg-slate-100 dark:bg-[#131C28] border border-slate-200/80 dark:border-white/[0.07]">
+                        <div className="lg-bubble max-w-[85%] rounded-2xl rounded-tl-md px-4 py-3 bg-slate-100 dark:bg-[#131C28] border border-slate-200/80 dark:border-white/[0.07]">
                           <p className="text-sm text-slate-800 dark:text-slate-100 leading-relaxed">
                             Sent the signed archive. Everything encrypted locally before upload.
                           </p>
@@ -338,7 +341,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
                           </p>
                         </div>
                       </div>
-                      <div className="p-3.5 rounded-xl bg-slate-100/90 dark:bg-[#090E16] border border-slate-200 dark:border-white/[0.08] font-mono text-xs tabular-nums tracking-wider text-slate-700 dark:text-emerald-300 leading-relaxed break-all">
+                      <div className="lg-bubble p-3.5 rounded-xl bg-slate-100/90 dark:bg-[#090E16] border border-slate-200 dark:border-white/[0.08] font-mono text-xs tabular-nums tracking-wider text-slate-700 dark:text-emerald-300 leading-relaxed break-all">
                         75AA 67B3 BE0D AA2A 991A A5A3 BBED D02D
                       </div>
                       <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
@@ -367,28 +370,28 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
 
             {/* 4-column Architectural Guarantees Row */}
             <div className="mt-14 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 border-t border-slate-200/80 dark:border-white/[0.08] pt-10">
-              <div className="space-y-1.5">
+              <div className="lg-tile lg-tile-pad space-y-1.5">
                 <p className="font-mono text-sm font-semibold text-[#00A884]">ECDH P-256 + AES-256-GCM</p>
                 <p className="text-sm font-semibold text-slate-900 dark:text-white">Genuine Device E2EE</p>
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                   Private keys remain in your browser IndexedDB. Servers see ciphertext only.
                 </p>
               </div>
-              <div className="space-y-1.5">
+              <div className="lg-tile lg-tile-pad space-y-1.5">
                 <p className="font-mono text-sm font-semibold text-[#00A884]">1-to-1 Direct Rooms</p>
                 <p className="text-sm font-semibold text-slate-900 dark:text-white">Zero Group Noise</p>
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                   Connect cleanly via @username, User ID, or private invite link with no clutter.
                 </p>
               </div>
-              <div className="space-y-1.5">
+              <div className="lg-tile lg-tile-pad space-y-1.5">
                 <p className="font-mono text-sm font-semibold text-[#00A884]">Encrypted File Vault</p>
                 <p className="text-sm font-semibold text-slate-900 dark:text-white">Media & Documents</p>
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                   Chunked client-side AES-256-GCM encryption for images, PDFs, EPUBs, and archives.
                 </p>
               </div>
-              <div className="space-y-1.5">
+              <div className="lg-tile lg-tile-pad space-y-1.5">
                 <p className="font-mono text-sm font-semibold text-[#00A884]">Server-Enforced Rules</p>
                 <p className="text-sm font-semibold text-slate-900 dark:text-white">Granular Privacy</p>
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
@@ -400,7 +403,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
         </section>
 
         {/* Capabilities Bento */}
-        <section className="bg-slate-100/70 dark:bg-[#090E16] py-16 border-b border-slate-200/80 dark:border-white/[0.07]">
+        <section className="lg-section bg-slate-100/70 dark:bg-[#090E16] py-16 border-b border-slate-200/80 dark:border-white/[0.07]">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 space-y-10">
             <div className="max-w-2xl space-y-2">
               <h2
@@ -415,7 +418,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              <div className="md:col-span-2 p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#0D131C] border border-slate-200 dark:border-white/[0.08] space-y-4">
+              <div className="lg-tile md:col-span-2 p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#0D131C] border border-slate-200 dark:border-white/[0.08] space-y-4">
                 <div className="flex items-center gap-3 text-[#00A884]">
                   <MessageSquare className="w-5 h-5" />
                   <h3 className="font-display font-semibold text-lg text-slate-900 dark:text-white">
@@ -428,7 +431,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
                 </p>
               </div>
 
-              <div className="p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#0D131C] border border-slate-200 dark:border-white/[0.08] space-y-4">
+              <div className="lg-tile p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#0D131C] border border-slate-200 dark:border-white/[0.08] space-y-4">
                 <div className="flex items-center gap-3 text-[#00A884]">
                   <UserPlus className="w-5 h-5" />
                   <h3 className="font-display font-semibold text-lg text-slate-900 dark:text-white">
@@ -440,7 +443,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
                 </p>
               </div>
 
-              <div className="p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#0D131C] border border-slate-200 dark:border-white/[0.08] space-y-4">
+              <div className="lg-tile p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#0D131C] border border-slate-200 dark:border-white/[0.08] space-y-4">
                 <div className="flex items-center gap-3 text-[#00A884]">
                   <FileLock2 className="w-5 h-5" />
                   <h3 className="font-display font-semibold text-lg text-slate-900 dark:text-white">
@@ -452,7 +455,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
                 </p>
               </div>
 
-              <div className="p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#0D131C] border border-slate-200 dark:border-white/[0.08] space-y-4">
+              <div className="lg-tile p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#0D131C] border border-slate-200 dark:border-white/[0.08] space-y-4">
                 <div className="flex items-center gap-3 text-[#00A884]">
                   <ShieldCheck className="w-5 h-5" />
                   <h3 className="font-display font-semibold text-lg text-slate-900 dark:text-white">
@@ -464,7 +467,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
                 </p>
               </div>
 
-              <div className="p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#0D131C] border border-slate-200 dark:border-white/[0.08] space-y-4">
+              <div className="lg-tile p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#0D131C] border border-slate-200 dark:border-white/[0.08] space-y-4">
                 <div className="flex items-center gap-3 text-[#00A884]">
                   <Lock className="w-5 h-5" />
                   <h3 className="font-display font-semibold text-lg text-slate-900 dark:text-white">
@@ -480,7 +483,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
         </section>
 
         {/* Bottom Conversion Strip */}
-        <section className="max-w-7xl mx-auto px-4 sm:px-6 py-16 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
+        <section className="lg-strip max-w-7xl mx-auto px-4 sm:px-6 py-16 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
           <div className="space-y-2">
             <h2 className="text-2xl font-display font-bold text-slate-900 dark:text-white">
               Ready to start a private conversation?
@@ -490,17 +493,17 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
             </p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
-            <button
+            <LiquidButton
               type="button"
               onClick={() => onNavigate(user ? '/chats' : '/register')}
-              className="px-6 py-3 text-sm font-semibold text-white bg-[#00A884] hover:bg-[#008f70] rounded-xl transition-colors min-h-[44px] whitespace-nowrap"
+              className="px-6 py-3 text-sm min-h-[48px] whitespace-nowrap"
             >
               {user ? 'Go to Chats' : 'Get Started Free'}
-            </button>
+            </LiquidButton>
             <button
               type="button"
               onClick={() => onNavigate('/about')}
-              className="px-5 py-3 text-sm font-medium rounded-xl border border-slate-200 dark:border-white/[0.12] hover:bg-slate-100 dark:hover:bg-white/[0.06] min-h-[44px] whitespace-nowrap"
+              className="lg-pill-btn px-5 py-3 text-sm font-medium rounded-xl border border-slate-200 dark:border-white/[0.12] hover:bg-slate-100 dark:hover:bg-white/[0.06] min-h-[44px] whitespace-nowrap"
             >
               Learn More
             </button>

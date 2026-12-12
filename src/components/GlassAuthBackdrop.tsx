@@ -9,7 +9,7 @@ import { motion } from 'motion/react';
  * - Also mounts the SVG filter `#lg-refract` used for real lens refraction
  *   (Chromium only, enabled by html.lg-refract).
  */
-export function GlassAuthBackdrop() {
+export function GlassAuthBackdrop({ decorations = true }: { decorations?: boolean }) {
   return (
     <>
       <svg width="0" height="0" aria-hidden="true" focusable="false" style={{ position: 'absolute' }}>
@@ -27,10 +27,14 @@ export function GlassAuthBackdrop() {
         <div className="lg-dots" />
         <div className="lg-orb lg-orb-1" />
         <div className="lg-orb lg-orb-2" />
-        <div className="lg-deco lg-deco-1">Hey! Call me when free 📞</div>
-        <div className="lg-deco lg-deco-alt lg-deco-2">File received · 2.4 GB ✓✓</div>
-        <div className="lg-deco lg-deco-alt lg-deco-3">Encrypted on device 🔒</div>
-        <div className="lg-deco lg-deco-4">Miko: Welcome back! ✨</div>
+        {decorations && (
+          <>
+            <div className="lg-deco lg-deco-1">Hey! Call me when free 📞</div>
+            <div className="lg-deco lg-deco-alt lg-deco-2">File received · 2.4 GB ✓✓</div>
+            <div className="lg-deco lg-deco-alt lg-deco-3">Encrypted on device 🔒</div>
+            <div className="lg-deco lg-deco-4">Miko: Welcome back! ✨</div>
+          </>
+        )}
       </div>
     </>
   );
