@@ -20,6 +20,8 @@ export interface BuddyModelItem {
   isDefault: boolean;
   isFree: boolean;
   unlocked: boolean;
+  /** Display size set by the admin (1 = default). */
+  scale?: number;
 }
 
 export interface BuddyModelsState {
@@ -36,10 +38,16 @@ interface SelectedModel {
   id: string;
   url: string;
   name: string;
+  scale: number;
+}
+
+function safeScale(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.min(1.8, Math.max(0.6, n)) : 1;
 }
 
 const STORAGE_KEY = 'p2p_buddy_model_v1';
-const DEFAULT_SELECTED: SelectedModel = { id: DEFAULT_BUDDY_MODEL_ID, url: DEFAULT_BUDDY_MODEL_URL, name: 'Nezuko' };
+const DEFAULT_SELECTED: SelectedModel = { id: DEFAULT_BUDDY_MODEL_ID, url: DEFAULT_BUDDY_MODEL_URL, name: 'Nezuko', scale: 1 };
 
 const listeners = new Set<(m: SelectedModel) => void>();
 let current: SelectedModel = loadSelected();
@@ -56,7 +64,12 @@ function loadSelected(): SelectedModel {
       typeof parsed.url === 'string' &&
       (parsed.url === DEFAULT_BUDDY_MODEL_URL || parsed.url.startsWith('/buddy/models/'))
     ) {
-      return { id: parsed.id, url: parsed.url, name: typeof parsed.name === 'string' ? parsed.name : '' };
+      return {
+        id: parsed.id,
+        url: parsed.url,
+        name: typeof parsed.name === 'string' ? parsed.name : '',
+        scale: safeScale(parsed.scale),
+      };
     }
   } catch {
     // ignore
@@ -65,7 +78,7 @@ function loadSelected(): SelectedModel {
 }
 
 function setSelected(next: SelectedModel): void {
-  if (next.id === current.id && next.url === current.url) return;
+  if (next.id === current.id && next.url === current.url && next.scale === current.scale && next.name === current.name) return;
   current = next;
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
@@ -78,7 +91,7 @@ function setSelected(next: SelectedModel): void {
 /** Applies a server state (selected model must be unlocked, otherwise falls back to Nezuko). */
 export function applyBuddyModelsState(state: BuddyModelsState): void {
   const sel = state.models.find((m) => m.id === state.selectedId && m.unlocked);
-  setSelected(sel ? { id: sel.id, url: sel.url, name: sel.name } : DEFAULT_SELECTED);
+  setSelected(sel ? { id: sel.id, url: sel.url, name: sel.name, scale: safeScale(sel.scale) } : DEFAULT_SELECTED);
 }
 
 export async function fetchBuddyModels(): Promise<BuddyModelsState> {
@@ -144,6 +157,20 @@ export function useSelectedBuddyModelName(): string {
     };
   }, []);
   return name;
+}
+
+/** Display size of the selected buddy model (admin setting, 1 = default). */
+export function useSelectedBuddyModelScale(): number {
+  const [scale, setScale] = useState<number>(current.scale || 1);
+  useEffect(() => {
+    const fn = (m: SelectedModel) => setScale(m.scale || 1);
+    listeners.add(fn);
+    setScale(current.scale || 1);
+    return () => {
+      listeners.delete(fn);
+    };
+  }, []);
+  return scale;
 }
 
 export function formatModelSize(bytes: number): string {

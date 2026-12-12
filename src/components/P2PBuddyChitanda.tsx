@@ -2,7 +2,7 @@ import React, { Component, Suspense, lazy, useCallback, useEffect, useRef, useSt
 import { apiRequest } from '../lib/api.ts';
 import { playBuddySfx } from '../lib/buddySfx.ts';
 import { shouldYieldToScroll } from '../lib/perf.ts';
-import { DEFAULT_BUDDY_MODEL_URL, useSelectedBuddyModelUrl } from '../lib/buddyModels.ts';
+import { DEFAULT_BUDDY_MODEL_URL, useSelectedBuddyModelScale, useSelectedBuddyModelUrl } from '../lib/buddyModels.ts';
 import { useCalls } from '../context/CallContext.tsx';
 import {
   incrementBuddyPetCount,
@@ -63,6 +63,22 @@ type BehaviorState =
   | 'emotion';
 
 type BuddyMood = 'curious' | 'happy' | 'bored' | 'sleepy' | 'affectionate';
+
+/**
+ * The ONLY places the buddy sits (never in the middle of the screen):
+ *  - composer: the top line of the chat message box
+ *  - dock:     the top edge of the bottom tab bar (Translate / Calls / Chats / You)
+ *  - title:    on top of the big "Chats" heading
+ *  - search:   the top edge of the "Search chats or messages" box
+ */
+type PerchKind = 'composer' | 'dock' | 'title' | 'search';
+const PERCH_KINDS: PerchKind[] = ['composer', 'dock', 'title', 'search'];
+interface PerchGeometry {
+  perchX: number;
+  perchY: number;
+  left: number;
+  right: number;
+}
 
 interface FloatingParticle {
   id: number;
@@ -147,6 +163,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   const [glbStatus, setGlbStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   // Selected buddy model (Nezuko by default). If an extra model fails to load, fall back to Nezuko.
   const selectedModelUrl = useSelectedBuddyModelUrl(adminEnabled);
+  // Admin-set display size of the selected model (1 = default sprite size).
+  const selectedModelScale = useSelectedBuddyModelScale();
   const [failedModelUrl, setFailedModelUrl] = useState<string | null>(null);
   const activeModelUrl =
     failedModelUrl && failedModelUrl === selectedModelUrl ? DEFAULT_BUDDY_MODEL_URL : selectedModelUrl;
@@ -161,6 +179,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   const sitClipSeatRef = useRef(false);
   // Seat height inside the sprite while sitting on the message box (mate engine reports it).
   const sitSeatRatioRef = useRef(0.94);
+  // Top of the head inside the sprite while sitting (mate engine reports it per model).
+  const sitTopRatioRef = useRef(0.1);
   // Models the mate engine could not drive (no humanoid skeleton) use the legacy renderer.
   const [legacyModelUrl, setLegacyModelUrl] = useState<string | null>(null);
   const handleMateFailure = useCallback(() => {
@@ -236,6 +256,9 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     caretApproxX: 0,
     perchX: 0,
     perchY: 0,
+    perchKind: 'composer' as PerchKind,
+    perchSleep: false,
+    perchFrac: 0.5,
     climbStartX: 0,
     climbStartY: 0,
     climbStartedAt: 0,
@@ -433,6 +456,9 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     }
     const barRect = bar.getBoundingClientRect();
     const inputRect = input.getBoundingClientRect();
+    // The visible rounded message box around the textarea (its top border is the seat line).
+    const boxEl = (input.closest('.ios-glass-pill') as HTMLElement | null) || input.parentElement || input;
+    const boxRect = boxEl.getBoundingClientRect();
     if (barRect.width < 120 || barRect.height < 20) {
       composerGeoCacheRef.current = { geo: null, at: now };
       return null;
@@ -444,7 +470,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     // Procedural ledge sit (models without a Sit clip): legs dangle over the composer bar edge.
     const sitOnInput = sitClipSeatRef.current;
     const seatYInContainer = (sitOnInput ? sitSeatRatioRef.current : 0.74) * s.spriteH;
-    const seatLine = sitOnInput ? inputRect.top + 3 : barRect.top + 2;
+    const seatLine = sitOnInput ? boxRect.top : barRect.top + 2;
     const perchY = Math.max(52, seatLine - seatYInContainer);
     const safeMinX = Math.max(barRect.left + 96, inputRect.left + 32);
     const safeMaxX = Math.max(safeMinX + 4, inputRect.right - s.spriteW * 0.85);
@@ -461,12 +487,90 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     return geo;
   }, []);
 
+  const perchVisibleAt = (el: Element, x: number, y: number): boolean => {
+    const hit = document.elementFromPoint(x, y);
+    if (!hit) return false;
+    if (containerRef.current && containerRef.current.contains(hit)) return true;
+    return el === hit || el.contains(hit) || hit.contains(el);
+  };
+
+  /** Where the buddy sits for a given perch (null = that place is not on screen right now). */
+  const getPerchGeometry = useCallback(
+    (kind: PerchKind, forceRefresh = false): PerchGeometry | null => {
+      if (kind === 'composer') {
+        const g = getComposerGeometry(forceRefresh);
+        return g ? { perchX: g.perchX, perchY: g.perchY, left: g.barRect.left, right: g.barRect.right } : null;
+      }
+      const s = simRef.current;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const seatInSprite = (sitClipSeatRef.current ? sitSeatRatioRef.current : 0.74) * s.spriteH;
+      let el: Element | null = null;
+      let line = 0;
+      let left = 0;
+      let right = 0;
+      let perchX = 0;
+      if (kind === 'dock') {
+        el = document.querySelector('[role="tablist"][aria-label="Primary navigation"]');
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        if (r.width < 150 || r.height < 30) return null;
+        line = r.top;
+        left = r.left;
+        right = r.right;
+        perchX = r.left + 8 + s.perchFrac * Math.max(0, r.width - 16 - s.spriteW);
+      } else if (kind === 'search') {
+        el = document.querySelector('input[placeholder="Search chats or messages..."]');
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        if (r.width < 120 || r.height < 20) return null;
+        line = r.top;
+        left = r.left;
+        right = r.right;
+        perchX = r.left + 6 + s.perchFrac * Math.max(0, r.width - 12 - s.spriteW);
+      } else {
+        const h1s = document.querySelectorAll('h1');
+        for (const h of Array.from(h1s)) {
+          if ((h.textContent || '').trim() !== 'Chats') continue;
+          const range = document.createRange();
+          range.selectNodeContents(h);
+          const r = range.getBoundingClientRect();
+          if (r.width < 20 || r.height < 16) continue;
+          el = h;
+          // sits on top of the letters of the word "Chats" (lowercase letter tops)
+          line = r.top + r.height * 0.38;
+          left = r.left;
+          right = r.right;
+          perchX = r.left + r.width / 2 - s.spriteW / 2;
+          break;
+        }
+        if (!el) return null;
+      }
+      if (line < 40 || line > vh - 8 || right < 0 || left > vw) return null;
+      // Must really be visible (not covered by a sheet, dialog or another page).
+      if (!perchVisibleAt(el, Math.min(vw - 2, Math.max(2, (left + right) / 2)), line + 5)) return null;
+      const perchY = line - seatInSprite;
+      // The head must stay on screen while sitting there.
+      // (the reported head top is a slightly high estimate, so a few px of tolerance is safe)
+      if (perchY + (sitTopRatioRef.current + 0.06) * s.spriteH < 0) return null;
+      perchX = Math.max(2, Math.min(vw - s.spriteW - 2, perchX));
+      return { perchX, perchY, left, right };
+    },
+    [getComposerGeometry]
+  );
+
   useEffect(() => {
     const updateMetrics = () => {
       const s = simRef.current;
       const isCompact = window.innerWidth < 640;
-      s.spriteW = isCompact ? 96 : 120;
-      s.spriteH = isCompact ? 124 : 156;
+      const k = Math.min(1.8, Math.max(0.6, selectedModelScale || 1));
+      s.spriteW = Math.round((isCompact ? 96 : 120) * k);
+      s.spriteH = Math.round((isCompact ? 124 : 156) * k);
+      composerGeoCacheRef.current.at = 0;
+      if (containerRef.current) {
+        containerRef.current.style.width = `${s.spriteW}px`;
+        containerRef.current.style.height = `${s.spriteH}px`;
+      }
       s.reducedMotion =
         typeof window.matchMedia === 'function' &&
         window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -481,7 +585,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         s.nextIdleVariantAt = Date.now() + 4000;
         s.initialized = true;
       } else if (s.behavior === 'ledgeSit') {
-        const geo = getComposerGeometry(true);
+        const geo = getPerchGeometry(s.perchKind, true);
         if (geo) {
           s.x = geo.perchX;
           s.y = geo.perchY;
@@ -508,7 +612,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       window.visualViewport?.removeEventListener('resize', updateMetrics);
       window.visualViewport?.removeEventListener('scroll', updateMetrics);
     };
-  }, [getComposerGeometry]);
+  }, [getPerchGeometry, selectedModelScale]);
 
   // Initial time-aware warm greeting via Gemini (at most once per session)
   useEffect(() => {
@@ -542,8 +646,13 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       const now = Date.now();
       s.composerFocused = true;
       s.caretApproxX = geo.caretX;
-      s.perchX = geo.perchX;
-      s.perchY = geo.perchY;
+      const onComposer =
+        s.perchKind === 'composer' &&
+        (s.behavior === 'approachComposer' || s.behavior === 'climb' || s.behavior === 'ledgeSit');
+      if (onComposer) {
+        s.perchX = geo.perchX;
+        s.perchY = geo.perchY;
+      }
 
       if (isKeyEvent) {
         s.lastKeyAt = now;
@@ -556,14 +665,17 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
           !dragRef.current.active &&
           !miniGameRef.current.active &&
           !s.reducedMotion &&
-          s.behavior !== 'approachComposer' &&
-          s.behavior !== 'climb' &&
-          s.behavior !== 'ledgeSit'
+          !onComposer
         ) {
+          s.perchKind = 'composer';
+          s.perchSleep = false;
+          s.falling = false;
+          s.perchX = geo.perchX;
+          s.perchY = geo.perchY;
           s.targetX = geo.perchX;
           s.targetY = Math.min(getViewportBounds(s.spriteW, s.spriteH).maxY, geo.perchY + 34);
           setBehaviorState('approachComposer', 6000);
-        } else if (s.behavior === 'ledgeSit' && fast) {
+        } else if (onComposer && s.behavior === 'ledgeSit' && fast) {
           s.excitedFlashUntil = now + 950;
           if (now - s.lastSpeechAt > 12000) {
             spawnParticle('✨');
@@ -644,6 +756,46 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     let sleepTick = 0;
     let disposed = false;
 
+    /** Walk to a visible perch and sit there (optionally to nap). False = no perch on screen. */
+    const goToPerch = (sleep: boolean): boolean => {
+      const s = simRef.current;
+      const kinds = [...PERCH_KINDS].sort(() => Math.random() - 0.5);
+      for (const kind of kinds) {
+        s.perchFrac = 0.12 + Math.random() * 0.76;
+        const geo = getPerchGeometry(kind, true);
+        if (!geo) continue;
+        const b = getViewportBounds(s.spriteW, s.spriteH);
+        s.perchKind = kind;
+        s.perchSleep = sleep;
+        s.perchX = geo.perchX;
+        s.perchY = geo.perchY;
+        s.targetX = Math.max(b.minX, Math.min(b.maxX, geo.perchX));
+        s.targetY = Math.max(b.minY, Math.min(b.maxY, geo.perchY + 34));
+        setBehaviorState('approachComposer', 7000);
+        return true;
+      }
+      return false;
+    };
+
+    const leavePerch = () => {
+      const s = simRef.current;
+      s.perchSleep = false;
+      setBehaviorState('wave', 1100);
+      if (hopTimerId !== null) window.clearTimeout(hopTimerId);
+      hopTimerId = window.setTimeout(() => {
+        hopTimerId = null;
+        if (disposed) return;
+        const cur = simRef.current;
+        if (cur.behavior === 'wave' || cur.behavior === 'ledgeSit') {
+          const b = getViewportBounds(cur.spriteW, cur.spriteH);
+          cur.falling = true;
+          cur.vy = -180;
+          cur.fallTargetY = Math.min(b.maxY, Math.max(b.minY, cur.y + (cur.perchKind === 'composer' ? 52 : 110)));
+          setBehaviorState('hopDown', 1100);
+        }
+      }, 950);
+    };
+
     const chooseNextAutonomousAction = (now: number) => {
       const s = simRef.current;
       const bounds = getViewportBounds(s.spriteW, s.spriteH);
@@ -701,7 +853,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
             ? bounds.minX + Math.random() * 80
             : bounds.maxX - Math.random() * 80;
         s.targetY = Math.max(bounds.minY, Math.min(bounds.maxY, bounds.maxY - Math.random() * 140));
-        setBehaviorState('run', 2400 + Math.random() * 1200);
+        setBehaviorState('walk', 3200 + Math.random() * 1600);
       } else if (roll < 0.56) {
         s.peekSide = Math.random() < 0.5 ? 'left' : 'right';
         s.targetX = s.peekSide === 'left' ? bounds.offsetLeft - 6 : bounds.offsetLeft + bounds.vw - s.spriteW + 6;
@@ -713,7 +865,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       } else if (roll < 0.68) {
         setBehaviorState('curious', 2600 + Math.random() * 1600);
       } else if (roll < 0.8) {
-        setBehaviorState('sit', 5000 + Math.random() * 4500);
+        // Sit only on a real perch (chat box, tab bar, "Chats" title, search box).
+        if (!goToPerch(false)) setBehaviorState('idle', 3000 + Math.random() * 2000);
       } else if (roll < 0.9 || (period === 'night' && roll < 0.96)) {
         setMood('sleepy');
         setBehaviorState('yawn', 1900);
@@ -760,7 +913,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       const eyeCenterY = s.y + s.spriteH * 0.38;
       let targetLookX = s.pointerX;
       let hasLookTarget = now - s.pointerMovedAt < 3500 && s.pointerX > -500;
-      if (s.behavior === 'ledgeSit' && s.composerFocused) {
+      if (s.behavior === 'ledgeSit' && s.perchKind === 'composer' && s.composerFocused) {
         targetLookX = s.caretApproxX;
         hasLookTarget = true;
       }
@@ -805,34 +958,24 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         }
 
         if (s.behavior === 'ledgeSit') {
-          const geo = getComposerGeometry();
+          const geo = getPerchGeometry(s.perchKind);
           if (!geo) {
+            s.perchSleep = false;
             setBehaviorState('hopDown', 900);
             s.falling = true;
-            s.fallTargetY = bounds.maxY - 6;
+            s.fallTargetY = Math.min(bounds.maxY, Math.max(bounds.minY, s.y + 110));
             s.vy = -120;
           } else {
             s.x += (geo.perchX - s.x) * Math.min(1, dt * 10);
             s.y += (geo.perchY - s.y) * Math.min(1, dt * 10);
-            s.facing = geo.caretX < s.x + s.spriteW * 0.5 ? -1 : 1;
-
-            const silenceMs = now - Math.max(s.lastKeyAt, s.ledgeSatAt);
-            if ((!s.composerFocused && silenceMs > 2600) || silenceMs > 5600) {
-              setBehaviorState('wave', 1100);
-              if (hopTimerId !== null) window.clearTimeout(hopTimerId);
-              hopTimerId = window.setTimeout(() => {
-                hopTimerId = null;
-                if (disposed) return;
-                if (simRef.current.behavior === 'wave' || simRef.current.behavior === 'ledgeSit') {
-                  simRef.current.falling = true;
-                  simRef.current.vy = -180;
-                  simRef.current.fallTargetY = Math.min(
-                    getViewportBounds(simRef.current.spriteW, simRef.current.spriteH).maxY,
-                    simRef.current.y + 52
-                  );
-                  setBehaviorState('hopDown', 1100);
-                }
-              }, 950);
+            const typingHere = s.perchKind === 'composer' && (s.composerFocused || now - s.lastKeyAt < 8000);
+            if (typingHere) {
+              const cg = getComposerGeometry();
+              if (cg) s.facing = cg.caretX < s.x + s.spriteW * 0.5 ? -1 : 1;
+              const silenceMs = now - Math.max(s.lastKeyAt, s.ledgeSatAt);
+              if ((!s.composerFocused && silenceMs > 2600) || silenceMs > 5600) leavePerch();
+            } else if (now >= s.stateUntil) {
+              leavePerch();
             }
           }
         } else if (s.behavior === 'climb') {
@@ -846,17 +989,22 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
             s.squashX = 1.1;
             s.squashY = 0.9;
             s.ledgeSatAt = now;
-            setBehaviorState('ledgeSit', 60000);
+            const typingNow = s.perchKind === 'composer' && (s.composerFocused || now - s.lastKeyAt < 8000);
+            setBehaviorState(
+              'ledgeSit',
+              typingNow ? 60000 : s.perchSleep ? 14000 + Math.random() * 8000 : 7000 + Math.random() * 7000
+            );
           }
         } else if (s.behavior === 'approachComposer') {
-          const geo = getComposerGeometry();
+          const geo = getPerchGeometry(s.perchKind);
           if (!geo) {
+            s.perchSleep = false;
             setBehaviorState('idle', 1600);
           } else {
             s.perchX = geo.perchX;
             s.perchY = geo.perchY;
-            s.targetX = geo.perchX;
-            s.targetY = Math.min(bounds.maxY, geo.perchY + 34);
+            s.targetX = Math.max(bounds.minX, Math.min(bounds.maxX, geo.perchX));
+            s.targetY = Math.max(bounds.minY, Math.min(bounds.maxY, geo.perchY + 34));
           }
         } else if (
           !s.reducedMotion &&
@@ -884,7 +1032,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
 
         if (!s.falling && s.behavior !== 'ledgeSit' && s.behavior !== 'climb' && now >= s.stateUntil) {
           if (s.behavior === 'yawn') {
-            setBehaviorState('sleep', 7500 + Math.random() * 5500);
+            // Naps happen only while sitting on a perch — never lying in the middle of the screen.
+            if (!goToPerch(true)) setBehaviorState('idle', 2400);
           } else if (s.behavior === 'approachComposer') {
             s.climbStartX = s.x;
             s.climbStartY = s.y;
@@ -916,7 +1065,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
             } else if (s.behavior === 'edgePeek') {
               s.facing = s.peekSide === 'left' ? 1 : -1;
             } else if (now < s.stateUntil - 600) {
-              setBehaviorState(Math.random() < 0.45 ? 'sit' : 'idle', 2400);
+              setBehaviorState('idle', 2400);
             }
           } else {
             const desiredDir: 1 | -1 = dx >= 0 ? 1 : -1;
@@ -925,7 +1074,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
               s.turnPauseUntil = now + 85;
             }
             const speedCap =
-              s.behavior === 'run' ? 185 : s.behavior === 'approachComposer' ? 128 : 74;
+              s.behavior === 'run' ? 130 : s.behavior === 'approachComposer' ? 128 : 74;
             const slowFactor = Math.min(1, dist / 28);
             const targetVx = now < s.turnPauseUntil ? 0 : (dx / dist) * speedCap * slowFactor;
             const targetVy = now < s.turnPauseUntil ? 0 : (dy / dist) * speedCap * slowFactor;
@@ -944,7 +1093,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
           s.vy *= Math.max(0, 1 - dt * 10);
         }
 
-        if (s.behavior === 'sleep') {
+        if (s.behavior === 'sleep' || (s.behavior === 'ledgeSit' && s.perchSleep)) {
           sleepTick += dt;
           if (sleepTick > 2.4) {
             sleepTick = 0;
@@ -970,7 +1119,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
 
       let desiredPupilX = 0;
       let desiredPupilY = 0;
-      if (s.behavior === 'ledgeSit' && s.composerFocused) {
+      if (s.behavior === 'ledgeSit' && s.perchKind === 'composer' && s.composerFocused) {
         const dxCare = s.caretApproxX - eyeCenterX;
         desiredPupilX = Math.max(-1, Math.min(1, dxCare / 120));
         desiredPupilY = 0.65;
@@ -1083,6 +1232,12 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         pose.armFlareR = 1.6 - alt * 0.35;
         pose.shadowOpacity = 0.1;
         pose.shadowScale = 0.65;
+      } else if (s.behavior === 'ledgeSit' && s.perchSleep) {
+        pose.sittingPose = true;
+        pose.sleepingPose = true;
+        pose.expression = 'sleeping';
+        badgeMode = 'zzz';
+        pose.shadowOpacity = 0;
       } else if (s.behavior === 'ledgeSit') {
         const silenceMs = now - Math.max(s.lastKeyAt, s.ledgeSatAt);
         const fastTyping = now < s.excitedFlashUntil;
@@ -1229,7 +1384,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         containerRef.current.style.transform = `translate3d(${Math.round(s.x)}px, ${Math.round(s.y)}px, 0)`;
       }
       if (glb3DRef.current) {
-        glb3DRef.current.applyPose(pose, badgeMode, s.behavior);
+        glb3DRef.current.applyPose(pose, badgeMode, s.behavior === 'ledgeSit' && s.perchSleep ? 'sleep' : s.behavior);
       }
 
       rafId = window.requestAnimationFrame(tick);
@@ -1248,7 +1403,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       window.cancelAnimationFrame(rafId);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [isMounted, mood, getComposerGeometry, setBehaviorState, spawnParticle, triggerSmartCompanionReaction]);
+  }, [isMounted, mood, getComposerGeometry, getPerchGeometry, setBehaviorState, spawnParticle, triggerSmartCompanionReaction]);
 
   const triggerPetReaction = useCallback(() => {
     const newCount = incrementBuddyPetCount();
@@ -1389,9 +1544,19 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
 
     if (d.movedDistance > 10) {
       const bounds = getViewportBounds(s.spriteW, s.spriteH);
-      const geo = getComposerGeometry();
-      if (geo && Math.abs(s.y - geo.perchY) < 42 && s.x >= geo.barRect.left && s.x <= geo.barRect.right - 40) {
-        s.x = Math.max(geo.barRect.left + 12, Math.min(geo.barRect.right - s.spriteW - 60, s.x));
+      // Dropped on a perch (chat box, tab bar, "Chats" title, search box) → sit there.
+      for (const kind of PERCH_KINDS) {
+        const width0 = getPerchGeometry(kind, true);
+        if (!width0) continue;
+        const reachableY = Math.max(bounds.minY, Math.min(bounds.maxY, width0.perchY));
+        if (Math.abs(s.y - reachableY) >= 42 || s.x + s.spriteW * 0.5 < width0.left || s.x + s.spriteW * 0.5 > width0.right) continue;
+        const span = Math.max(1, width0.right - width0.left - 16 - s.spriteW);
+        s.perchFrac = Math.max(0, Math.min(1, (s.x - width0.left - 8) / span));
+        const geo = getPerchGeometry(kind, true);
+        if (!geo) continue;
+        s.perchKind = kind;
+        s.perchSleep = false;
+        s.x = geo.perchX;
         s.y = geo.perchY;
         s.ledgeSatAt = Date.now();
         setBehaviorState('ledgeSit', 9000);
@@ -1520,6 +1685,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
                     onReady={(report) => {
                       sitClipSeatRef.current = Boolean(report.sitClip);
                       sitSeatRatioRef.current = 0.94;
+                      sitTopRatioRef.current = 0.1;
                       composerGeoCacheRef.current.at = 0;
                       setGlbStatus('ready');
                     }}
@@ -1534,6 +1700,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
                     onReady={(report) => {
                       sitClipSeatRef.current = Boolean(report.sitClip);
                       sitSeatRatioRef.current = report.seatRatio ?? 0.94;
+                      sitTopRatioRef.current = report.sitTopRatio ?? 0.1;
                       composerGeoCacheRef.current.at = 0;
                       setGlbStatus('ready');
                     }}

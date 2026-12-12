@@ -1,8 +1,14 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { Ban, Check, Copy, Eye, EyeOff, Gift, Link2, Plus, RefreshCw, Sparkles, Trash2, Upload } from 'lucide-react';
 import { adminApiRequest } from '../lib/api.ts';
 import { checkMateModel, optimizeModelFile } from '../lib/mate/optimizeModel.ts';
 import { useToast } from '../context/ToastContext.tsx';
+
+// Live preview of the picked model (lazy: the 3D engine loads only when the admin picks a file).
+const LazyMateBuddy3D = lazy(() => import('./MateBuddy3D.tsx'));
+const SCALE_MIN = 0.6;
+const SCALE_MAX = 1.8;
+const SCALE_STEPS = [0.6, 0.7, 0.8, 0.9, 1, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8];
 
 interface AdminBuddyModel {
   id: string;
@@ -15,6 +21,7 @@ interface AdminBuddyModel {
   status: 'live' | 'hidden';
   isFree: boolean;
   sortOrder: number;
+  scale?: number;
   url: string;
   createdAt: string;
   updatedAt: string;
@@ -71,6 +78,18 @@ export function AdminBuddyModelsTab() {
   const [sourceUrl, setSourceUrl] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [isFree, setIsFree] = useState(false);
+  // Display size of this model for every user (1 = default buddy size).
+  const [scale, setScale] = useState(1);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!file) {
+      setPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
   // Desktop-mate engine: the file is optimized + test-loaded in this browser before upload.
   const [fileCheck, setFileCheck] = useState<{ busy: boolean; ok: boolean; message: string } | null>(null);
   const pickModelFile = async (picked: File | null) => {
@@ -134,6 +153,7 @@ export function AdminBuddyModelsTab() {
       fd.append('name', name.trim());
       fd.append('description', description.trim());
       fd.append('isFree', String(isFree));
+      fd.append('scale', String(scale));
       fd.append('status', 'live');
       if (file) fd.append('glb', file);
       else fd.append('sourceUrl', sourceUrl.trim());
@@ -145,6 +165,7 @@ export function AdminBuddyModelsTab() {
       setFile(null);
       setFileCheck(null);
       setIsFree(false);
+      setScale(1);
       if (fileRef.current) fileRef.current.value = '';
       showToast('Buddy model added.', 'success');
     } catch (err) {
@@ -309,6 +330,23 @@ export function AdminBuddyModelsTab() {
                 {m.isFree ? <Check className="w-3.5 h-3.5" /> : <Gift className="w-3.5 h-3.5" />}
                 {m.isFree ? 'Free for all' : 'Code only'}
               </button>
+              <label className={btnGhost} title="Size of this buddy for every user (100% = default)">
+                Size
+                <select
+                  className="bg-transparent outline-none text-xs font-semibold"
+                  value={String(m.scale ?? 1)}
+                  onChange={(e) => void patchModel(m.id, { scale: e.target.value })}
+                >
+                  {SCALE_STEPS.map((v) => (
+                    <option key={v} value={String(v)}>
+                      {Math.round(v * 100)}%{v === 1 ? ' (default)' : ''}
+                    </option>
+                  ))}
+                  {!SCALE_STEPS.includes(m.scale ?? 1) && (
+                    <option value={String(m.scale)}>{Math.round((m.scale ?? 1) * 100)}%</option>
+                  )}
+                </select>
+              </label>
               <a href={m.url} target="_blank" rel="noreferrer" className={btnGhost}>
                 <Link2 className="w-3.5 h-3.5" /> File
               </a>
@@ -349,6 +387,48 @@ export function AdminBuddyModelsTab() {
             onChange={(e) => setSourceUrl(e.target.value)}
             disabled={Boolean(file)}
           />
+          <div className="sm:col-span-2 rounded-xl border border-slate-200 dark:border-slate-700 p-3 space-y-2">
+            <div className="flex items-center gap-3 text-xs text-slate-600 dark:text-slate-300">
+              <span className="font-semibold whitespace-nowrap">Model size</span>
+              <input
+                type="range"
+                min={SCALE_MIN}
+                max={SCALE_MAX}
+                step={0.05}
+                value={scale}
+                onChange={(e) => setScale(Number(e.target.value))}
+                className="flex-1 accent-[#00A884]"
+                aria-label="Model size"
+              />
+              <span className="w-12 text-right tabular-nums font-semibold">{Math.round(scale * 100)}%</span>
+              <button type="button" className={btnGhost} onClick={() => setScale(1)} disabled={scale === 1}>
+                Default
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              100% = default buddy size (same as Nezuko). Make it bigger or smaller for this model; you can change it later
+              in the list above.
+            </p>
+            {previewUrl && fileCheck?.ok && (
+              <div className="relative h-[300px] rounded-lg bg-gradient-to-b from-[#cfe9e1] to-[#f6f6f6] dark:from-[#16302a] dark:to-[#0B141A] overflow-hidden">
+                {/* default-size outline for comparison */}
+                <div
+                  className="absolute bottom-[34px] left-[calc(50%-150px)] border-2 border-dashed border-slate-400/70 rounded-md"
+                  style={{ width: 120, height: 156 }}
+                  title="Default size"
+                />
+                <span className="absolute bottom-[196px] left-[calc(50%-150px)] text-[10px] text-slate-500">default</span>
+                <div className="absolute bottom-[34px] left-[calc(50%-10px)]" style={{ width: 120 * scale, height: 156 * scale }}>
+                  <Suspense fallback={null}>
+                    <LazyMateBuddy3D modelUrl={previewUrl} />
+                  </Suspense>
+                </div>
+                <div className="absolute left-0 right-0 bottom-0 h-[34px] bg-white/80 dark:bg-[#202C33] border-t border-slate-300 dark:border-slate-700 text-[10px] text-slate-500 px-3 flex items-center">
+                  message box
+                </div>
+              </div>
+            )}
+          </div>
           <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
             <input type="checkbox" checked={isFree} onChange={(e) => setIsFree(e.target.checked)} />
             Free for everyone (no code needed)
@@ -368,9 +448,10 @@ export function AdminBuddyModelsTab() {
             </p>
           )}
           <p className="sm:col-span-2 text-[11px] text-slate-500">
+            New models stay hidden from users until they redeem a code for them (unless "Free for everyone" is ticked).
             Just upload any humanoid model — no animation work needed. Best: a <b>.vrm</b> from VRoid Studio / VRoid Hub
             (face expressions + hair physics included). Rigged humanoid <b>.glb</b> files (Mixamo, Blender, VRoid GLB) are
-            auto-mapped. One shared animation library (walk, run, sit on the chat box, wave, dance, sleep, pet reactions…)
+            auto-mapped. One shared animation library (walk, sit on the chat box, wave, dance, sleep, pet reactions…)
             drives every model. Big files are optimized in your browser before upload; models load lazily only for users who
             select them.
           </p>

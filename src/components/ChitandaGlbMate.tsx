@@ -31,6 +31,8 @@ export interface GlbModelReport {
   sitClip?: boolean;
   /** Mate engine: seat height inside the sprite while sitting on the chat box (0 top .. 1 bottom). */
   seatRatio?: number;
+  /** Mate engine: top of the head inside the sprite while sitting (0 top .. 1 bottom). */
+  sitTopRatio?: number;
   /** Which renderer drew the model. */
   engine?: 'mate-vrm' | 'mate-glb' | 'legacy';
 }
@@ -614,7 +616,7 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
           // Own clips only (never borrowed from another model). Sitting on the chat composer
           // (ledgeSit) uses the model's own Sit clip; running to the composer uses Walk or Run.
           let bucket: ClipBucket | null = null;
-          if (behavior === 'run') bucket = 'run';
+          if (behavior === 'run') bucket = bucketActions.has('walk') ? 'walk' : 'run';
           else if (behavior === 'sit' || behavior === 'sleep' || behavior === 'ledgeSit') bucket = 'sit';
           else if (behavior === 'approachComposer') bucket = bucketActions.has('walk') ? 'walk' : 'run';
           else if (behavior === 'walk' && bucketActions.has('walk')) bucket = 'walk';
@@ -641,7 +643,7 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
         if (behavior === 'walk' || behavior === 'approachComposer' || behavior === 'edgePeek') {
           bucket = 'walk';
         } else if (behavior === 'run') {
-          bucket = 'run';
+          bucket = bucketActions.has('walk') ? 'walk' : 'run';
         } else if (behavior === 'jump' || behavior === 'hopDown') {
           bucket = 'jump';
         } else if (behavior === 'sit' || behavior === 'ledgeSit') {

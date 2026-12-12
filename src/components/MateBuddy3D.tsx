@@ -387,7 +387,8 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         case 'approachComposer':
           return { id: 'walk', loop: true, speed: 1.45, fade: 0.2 };
         case 'run':
-          return { id: 'run', loop: true, speed: 1, fade: 0.2 };
+          // No run clip on purpose (it looked wrong on many models) — a quick walk instead.
+          return { id: 'walk', loop: true, speed: 1.6, fade: 0.2 };
         case 'climb':
         case 'jump':
         case 'hopDown':
@@ -435,6 +436,8 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
     const qTmp = new THREE.Quaternion();
     const eTmp = new THREE.Euler();
     const hipsWorld = new THREE.Vector3();
+    const kneeWorld = new THREE.Vector3();
+    const kneeWorld2 = new THREE.Vector3();
 
     const touched = new Map<THREE.Object3D, THREE.Quaternion>();
     const addRot = (bone: THREE.Object3D | null | undefined, x: number, y: number, z: number) => {
@@ -568,9 +571,27 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       if (sittingNow && hipsNode) {
         avatar.root.updateMatrixWorld(true);
         hipsNode.getWorldPosition(hipsWorld);
-        const seatY = hipsWorld.y - actor.position.y + sitOffset - 0.05 * MATE_TARGET_HEIGHT;
+        // Seat = underside of the thighs at the knees (thighs are level while sitting and point at
+        // the viewer). Measured in SCREEN space so perspective is handled, then placed exactly on
+        // MATE_SEAT_RATIO of the sprite = the top line of the box the buddy sits on.
         const want = CAM_Y + (0.5 - MATE_SEAT_RATIO) * VIS_H;
-        desiredSit = want - seatY;
+        desiredSit = want - (hipsWorld.y - actor.position.y + sitOffset - 0.05 * MATE_TARGET_HEIGHT);
+        const kneeL = N('leftLowerLeg');
+        const kneeR = N('rightLowerLeg');
+        if (kneeL && kneeR) {
+          kneeL.getWorldPosition(kneeWorld);
+          kneeR.getWorldPosition(kneeWorld2);
+          const knee = kneeWorld.y < kneeWorld2.y ? kneeWorld : kneeWorld2;
+          // Only trust the knees when they really are near seat height (a proper sitting pose).
+          if (Math.abs(hipsWorld.y - knee.y) < 0.16 * MATE_TARGET_HEIGHT) {
+            const depth = Math.max(0.5, CAM_DIST - knee.z);
+            knee.y -= 0.035 * MATE_TARGET_HEIGHT;
+            knee.project(camera);
+            const wantNdc = 1 - 2 * MATE_SEAT_RATIO;
+            const visHAtDepth = 2 * depth * Math.tan(THREE.MathUtils.degToRad(CAM_FOV / 2));
+            desiredSit = sitOffset + ((wantNdc - knee.y) / 2) * visHAtDepth;
+          }
+        }
       }
       sitOffset += (desiredSit - sitOffset) * Math.min(1, dt * 7);
 
@@ -633,6 +654,21 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         av.resetPhysics();
         renderer.render(scene, camera);
         tick();
+        // Headroom while sitting: how far below the sprite top the head is when seated
+        // (lets the buddy skip perches too close to the screen top for this model's proportions).
+        let sitTopRatio = 0.1;
+        try {
+          av.root.updateMatrixWorld(true);
+          const box = new THREE.Box3().setFromObject(av.root);
+          const hipsN = av.humanoid.getNormalizedBoneNode('hips');
+          if (hipsN && Number.isFinite(box.max.y)) {
+            const hipsY = hipsN.getWorldPosition(new THREE.Vector3()).y;
+            const above = Math.max(0.2, box.max.y - hipsY + 0.06 * MATE_TARGET_HEIGHT);
+            sitTopRatio = Math.max(0, Math.min(MATE_SEAT_RATIO, MATE_SEAT_RATIO - above / VIS_H));
+          }
+        } catch {
+          // keep the default
+        }
         onReadyRef.current?.({
           url: modelUrl,
           meshCount: av.report.meshCount,
@@ -644,6 +680,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
           ignoredDummyMorphTargets: 0,
           sitClip: true,
           seatRatio: MATE_SEAT_RATIO,
+          sitTopRatio,
           engine: av.report.kind === 'vrm' ? 'mate-vrm' : 'mate-glb',
         });
       })

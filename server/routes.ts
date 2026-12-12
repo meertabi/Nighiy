@@ -7353,6 +7353,7 @@ export function createApiRouter(): express.Router {
             fileBuffer: req.file?.buffer,
             status: str(body.status),
             isFree: body.isFree === undefined ? undefined : body.isFree === true || body.isFree === 'true',
+            scale: body.scale === undefined || body.scale === '' ? undefined : Number(body.scale),
           })
         );
       } catch (err) {
@@ -7380,6 +7381,7 @@ export function createApiRouter(): express.Router {
             status: str(body.status),
             isFree: body.isFree === undefined ? undefined : body.isFree === true || body.isFree === 'true',
             sortOrder: body.sortOrder === undefined ? undefined : Number(body.sortOrder),
+            scale: body.scale === undefined || body.scale === '' ? undefined : Number(body.scale),
           })
         );
       } catch (err) {

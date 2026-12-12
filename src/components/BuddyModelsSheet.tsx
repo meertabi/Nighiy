@@ -178,7 +178,7 @@ export function BuddyModelsSheet({ open, onClose, focusRedeem = false }: BuddyMo
                 <Loader2 className="w-4 h-4 animate-spin" /> Loading buddies…
               </div>
             )}
-            {models.map((m) => {
+            {models.filter((m) => m.unlocked).map((m) => {
               const isSelected = m.id === selectedId;
               return (
                 <button

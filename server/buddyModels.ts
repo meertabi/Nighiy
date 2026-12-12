@@ -27,7 +27,17 @@ const BUILTIN_MODEL = {
   description: 'Free default buddy for everyone.',
   url: '/buddy/neziko.glb',
   sizeBytes: 251636,
+  scale: 1,
 };
+
+/** Display size of a model (1 = default sprite size). The admin sets it per model. */
+export const MIN_MODEL_SCALE = 0.6;
+export const MAX_MODEL_SCALE = 1.8;
+function clampScale(v: unknown, fallback = 1): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.round(Math.min(MAX_MODEL_SCALE, Math.max(MIN_MODEL_SCALE, n)) * 100) / 100;
+}
 
 const MAX_MODEL_BYTES = 12 * 1024 * 1024;
 const CACHE_DIR = path.join(os.tmpdir(), 'p2p-buddy-models');
@@ -43,6 +53,7 @@ export interface BuddyModelRow {
   status: 'live' | 'hidden';
   is_free: number;
   sort_order: number;
+  scale?: number;
   created_at: string;
   updated_at: string;
 }
@@ -68,6 +79,7 @@ export interface PublicBuddyModel {
   isDefault: boolean;
   isFree: boolean;
   unlocked: boolean;
+  scale: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -117,6 +129,12 @@ db.exec(`
     updated_at TEXT NOT NULL
   );
 `);
+// Per-model display size (added in place for databases created before this column existed).
+try {
+  db.exec('ALTER TABLE buddy_models ADD COLUMN scale REAL NOT NULL DEFAULT 1');
+} catch {
+  // column already exists
+}
 
 // ---------------------------------------------------------------------------
 // Cloud SQL durability (own tables, raw parameterized SQL)
@@ -140,6 +158,7 @@ async function ensurePgTables(): Promise<void> {
       sort_order integer NOT NULL DEFAULT 0, created_at text NOT NULL, updated_at text NOT NULL
     );`)
   );
+  await pgDb.execute(sql.raw('ALTER TABLE buddy_models ADD COLUMN IF NOT EXISTS scale real NOT NULL DEFAULT 1'));
   await pgDb.execute(
     sql.raw(`CREATE TABLE IF NOT EXISTS buddy_model_assets (
       id text PRIMARY KEY, version text NOT NULL, data_b64 text NOT NULL
@@ -185,15 +204,15 @@ export function ensureBuddyHydrated(): Promise<void> {
         pgSelect('SELECT * FROM buddy_user_models'),
       ]);
       const insModel = db.prepare(
-        `INSERT OR REPLACE INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT OR REPLACE INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, scale, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const r of models) {
         insModel.run(
           String(r.id), String(r.name), String(r.description || ''), String(r.source || 'upload'),
           r.source_url ? String(r.source_url) : null, Number(r.size_bytes || 0), String(r.version),
           String(r.status || 'live'), Number(r.is_free || 0), Number(r.sort_order || 0),
-          String(r.created_at), String(r.updated_at)
+          clampScale(r.scale), String(r.created_at), String(r.updated_at)
         );
       }
       const insCode = db.prepare(
@@ -232,11 +251,11 @@ function pgUpsertModel(id: string): void {
   const r = db.prepare('SELECT * FROM buddy_models WHERE id = ?').get(id) as BuddyModelRow | undefined;
   if (!r) return;
   cloudBg(() =>
-    pgDb!.execute(sql`INSERT INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, created_at, updated_at)
-      VALUES (${r.id}, ${r.name}, ${r.description}, ${r.source}, ${r.source_url}, ${r.size_bytes}, ${r.version}, ${r.status}, ${r.is_free}, ${r.sort_order}, ${r.created_at}, ${r.updated_at})
+    pgDb!.execute(sql`INSERT INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, scale, created_at, updated_at)
+      VALUES (${r.id}, ${r.name}, ${r.description}, ${r.source}, ${r.source_url}, ${r.size_bytes}, ${r.version}, ${r.status}, ${r.is_free}, ${r.sort_order}, ${clampScale(r.scale)}, ${r.created_at}, ${r.updated_at})
       ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description, source = EXCLUDED.source,
         source_url = EXCLUDED.source_url, size_bytes = EXCLUDED.size_bytes, version = EXCLUDED.version, status = EXCLUDED.status,
-        is_free = EXCLUDED.is_free, sort_order = EXCLUDED.sort_order, updated_at = EXCLUDED.updated_at`)
+        is_free = EXCLUDED.is_free, sort_order = EXCLUDED.sort_order, scale = EXCLUDED.scale, updated_at = EXCLUDED.updated_at`)
   );
 }
 
@@ -358,6 +377,9 @@ export function getUserBuddyState(userId: string): { models: PublicBuddyModel[];
   for (const r of listModelRows()) {
     if (r.status !== 'live') continue;
     const isFree = Number(r.is_free) === 1;
+    // A model stays invisible to a user until they unlock it with a redeem code
+    // (or the admin marks it "Free for all").
+    if (!isFree && !unlocked.includes(r.id)) continue;
     models.push({
       id: r.id,
       name: r.name,
@@ -366,7 +388,8 @@ export function getUserBuddyState(userId: string): { models: PublicBuddyModel[];
       sizeBytes: Number(r.size_bytes || 0),
       isDefault: false,
       isFree,
-      unlocked: isFree || unlocked.includes(r.id),
+      unlocked: true,
+      scale: clampScale(r.scale),
     });
   }
   const selectedOk = models.find((m) => m.id === selected && m.unlocked);
@@ -462,6 +485,7 @@ export function adminListBuddy() {
     status: r.status,
     isFree: Number(r.is_free) === 1,
     sortOrder: Number(r.sort_order || 0),
+    scale: clampScale(r.scale),
     url: modelFileUrl(r),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -544,6 +568,7 @@ export async function adminSaveBuddyModel(input: {
   status?: string;
   isFree?: boolean;
   sortOrder?: number;
+  scale?: number;
   isUpdate?: boolean;
 }) {
   await ensureBuddyHydrated();
@@ -598,14 +623,18 @@ export async function adminSaveBuddyModel(input: {
       ? Number(existing.sort_order)
       : Number(maxSort.m || 0) + 1;
   const description = String(input.description ?? existing?.description ?? '').trim().slice(0, 120);
+  const scale =
+    input.scale !== undefined && Number.isFinite(input.scale)
+      ? clampScale(input.scale)
+      : clampScale(existing?.scale);
 
   db.prepare(
-    `INSERT INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, scale, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, source = excluded.source,
        source_url = excluded.source_url, size_bytes = excluded.size_bytes, version = excluded.version, status = excluded.status,
-       is_free = excluded.is_free, sort_order = excluded.sort_order, updated_at = excluded.updated_at`
-  ).run(id, name, description, source, sourceUrl, sizeBytes, version, status, isFree, sortOrder, existing?.created_at || now, now);
+       is_free = excluded.is_free, sort_order = excluded.sort_order, scale = excluded.scale, updated_at = excluded.updated_at`
+  ).run(id, name, description, source, sourceUrl, sizeBytes, version, status, isFree, sortOrder, scale, existing?.created_at || now, now);
   pgUpsertModel(id);
   return adminListBuddy();
 }
