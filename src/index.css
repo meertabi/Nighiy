@@ -699,3 +699,161 @@ html.lg-on.dark .lg-strip {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 24px 60px -20px rgba(0, 0, 0, 0.7);
 }
 
+/* ========================================================================== */
+/* LIQUID GLASS 2.2: tuning (light mode, calmer menus, water dock)            */
+/* Appended after 2.0 / 2.1 so these rules win. Only active with html.lg-on.  */
+/* ========================================================================== */
+
+/* ---- 1. Light mode: richer colours behind the glass, clearer glass ---- */
+html.lg-on:not(.dark) .lg-auth-scene { background: #E4EFEA; }
+html.lg-on:not(.dark) .lg-blob-1 { background: radial-gradient(circle, rgba(0, 168, 132, 0.72), rgba(0, 168, 132, 0) 62%); }
+html.lg-on:not(.dark) .lg-blob-2 { background: radial-gradient(circle, rgba(251, 146, 60, 0.6), rgba(251, 146, 60, 0) 62%); }
+html.lg-on:not(.dark) .lg-blob-3 { background: radial-gradient(circle, rgba(99, 102, 241, 0.45), rgba(99, 102, 241, 0) 65%); }
+html.lg-on:not(.dark) .lg-blob-4 { background: radial-gradient(circle, rgba(37, 211, 102, 0.55), rgba(37, 211, 102, 0) 62%); }
+
+html.lg-on:not(.dark) .lg-card,
+html.lg-on:not(.dark) .lg-tile,
+html.lg-on:not(.dark) .lg-strip {
+  background:
+    linear-gradient(160deg, rgba(255, 255, 255, 0.42), rgba(255, 255, 255, 0.16) 55%, rgba(255, 255, 255, 0.3)) padding-box,
+    linear-gradient(140deg, #fff, rgba(255, 255, 255, 0.25) 30%, rgba(255, 255, 255, 0.04) 55%, rgba(255, 255, 255, 0.6) 85%, #fff) border-box;
+  box-shadow:
+    0 0 0 0.5px rgba(10, 60, 40, 0.08),
+    0 28px 64px -26px rgba(10, 60, 40, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.45),
+    inset 0 22px 40px -28px rgba(255, 255, 255, 0.9);
+}
+html.lg-on:not(.dark) .lg-field { background: rgba(255, 255, 255, 0.38); border-color: rgba(10, 60, 40, 0.12); }
+html.lg-on:not(.dark) .lg-field:focus { background: rgba(255, 255, 255, 0.62); }
+html.lg-on:not(.dark) .lg-bubble { background: rgba(255, 255, 255, 0.36); }
+html.lg-on:not(.dark) .lg-pill-btn {
+  background:
+    linear-gradient(rgba(255, 255, 255, 0.36), rgba(255, 255, 255, 0.36)) padding-box,
+    linear-gradient(140deg, #fff, rgba(255, 255, 255, 0.2) 45%, rgba(255, 255, 255, 0.75)) border-box;
+  box-shadow: 0 0 0 0.5px rgba(10, 60, 40, 0.08), inset 0 1px 0 #fff, 0 8px 20px -10px rgba(10, 60, 40, 0.35);
+}
+html.lg-on:not(.dark) .lg-nav-glass { background: rgba(255, 255, 255, 0.4); }
+html.lg-on:not(.dark) .lg-footer-glass { background: rgba(255, 255, 255, 0.36); }
+html.lg-on:not(.dark) .lg-section { background: rgba(255, 255, 255, 0.06); }
+
+/* In-app light glass: more see-through + visible edge and shadow so it reads as glass */
+html.lg-on:not(.dark) .ios-glass-bar {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.62), rgba(255, 255, 255, 0.42));
+  box-shadow: inset 0 -0.5px 0 rgba(0, 0, 0, 0.08), 0 6px 20px -14px rgba(0, 0, 0, 0.25);
+}
+html.lg-on:not(.dark) .ios-glass-pill {
+  background:
+    linear-gradient(170deg, rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.28)) padding-box,
+    linear-gradient(140deg, #fff, rgba(255, 255, 255, 0.3) 35%, rgba(255, 255, 255, 0.1) 60%, rgba(255, 255, 255, 0.85)) border-box;
+  box-shadow:
+    0 0 0 0.5px rgba(0, 0, 0, 0.07),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.4),
+    0 12px 30px -12px rgba(0, 0, 0, 0.25);
+}
+html.lg-on:not(.dark) .ios-glass-btn {
+  background: linear-gradient(170deg, rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.25));
+  border-color: rgba(255, 255, 255, 0.8);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.08), inset 0 1px 0 #fff, 0 6px 14px -8px rgba(0, 0, 0, 0.3);
+}
+html.lg-on:not(.dark) .ios-glass-btn:hover { background: rgba(255, 255, 255, 0.6); }
+html.lg-on:not(.dark) .lg-toast { background: rgba(255, 255, 255, 0.62); box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.07), inset 0 1px 0 #fff, 0 16px 40px -14px rgba(0, 0, 0, 0.35); }
+
+/* ---- 2. Menus / sheets (3-dot menu, context menus, sheets): calmer, easy to read ---- */
+html.lg-on .ios-glass-sheet {
+  background:
+    linear-gradient(rgba(250, 250, 252, 0.93), rgba(250, 250, 252, 0.93)) padding-box,
+    linear-gradient(140deg, rgba(255, 255, 255, 0.95), rgba(255, 255, 255, 0.5) 50%, rgba(255, 255, 255, 0.95)) border-box;
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.06), inset 0 1px 0 #fff, 0 22px 56px -16px rgba(0, 0, 0, 0.3);
+}
+html.lg-on.dark .ios-glass-sheet {
+  background:
+    linear-gradient(rgba(30, 31, 35, 0.92), rgba(30, 31, 35, 0.92)) padding-box,
+    linear-gradient(140deg, rgba(255, 255, 255, 0.2), rgba(255, 255, 255, 0.05) 50%, rgba(255, 255, 255, 0.14)) border-box;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 26px 64px -16px rgba(0, 0, 0, 0.8);
+}
+
+/* ---- 3. Bottom dock (Translate / Calls / Chats / You): soft "water" glass ---- */
+html.lg-on .ios-glass-pill.lg-dock {
+  position: relative;
+  border: 0;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.34), rgba(255, 255, 255, 0.14));
+  -webkit-backdrop-filter: blur(9px) saturate(210%) brightness(1.04);
+  backdrop-filter: blur(9px) saturate(210%) brightness(1.04);
+  box-shadow:
+    inset 0 0 0 0.6px rgba(255, 255, 255, 0.55),
+    inset 0 1.5px 1px -0.5px rgba(255, 255, 255, 0.95),
+    inset 0 8px 16px -12px rgba(255, 255, 255, 0.75),
+    inset 0 -10px 18px -12px rgba(255, 255, 255, 0.6),
+    0 0 0 0.5px rgba(0, 0, 0, 0.06),
+    0 12px 30px -12px rgba(0, 0, 0, 0.28);
+}
+html.lg-on.dark .ios-glass-pill.lg-dock {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.11), rgba(255, 255, 255, 0.035));
+  box-shadow:
+    inset 0 0 0 0.6px rgba(255, 255, 255, 0.2),
+    inset 0 1.5px 1px -0.5px rgba(255, 255, 255, 0.4),
+    inset 0 8px 16px -12px rgba(255, 255, 255, 0.25),
+    inset 0 -10px 18px -12px rgba(255, 255, 255, 0.18),
+    0 14px 34px -12px rgba(0, 0, 0, 0.7);
+}
+/* soft caustic light on top of the water */
+html.lg-on .lg-dock::before {
+  content: '';
+  position: absolute;
+  left: 9%;
+  right: 9%;
+  top: 2px;
+  height: 46%;
+  border-radius: 9999px;
+  background: radial-gradient(ellipse at 50% 0%, rgba(255, 255, 255, 0.6), rgba(255, 255, 255, 0) 70%);
+  filter: blur(2px);
+  opacity: 0.75;
+  pointer-events: none;
+}
+html.lg-on.dark .lg-dock::before { opacity: 0.28; }
+
+/* active lens = a water droplet: clear centre, bright soft edges, jelly wobble on every move */
+@keyframes lg-water-wobble {
+  0% { scale: 1.2 0.84; }
+  30% { scale: 0.93 1.07; }
+  55% { scale: 1.04 0.97; }
+  78% { scale: 0.99 1.01; }
+  100% { scale: 1 1; }
+}
+html.lg-on .lg-lens-dock {
+  border: 0;
+  background:
+    radial-gradient(120% 90% at 50% 112%, rgba(255, 255, 255, 0.5), rgba(255, 255, 255, 0) 60%),
+    radial-gradient(130% 100% at 50% -12%, rgba(255, 255, 255, 0.72), rgba(220, 245, 236, 0.22) 55%, rgba(0, 168, 132, 0.06));
+  -webkit-backdrop-filter: blur(1px) saturate(250%) brightness(1.1) contrast(1.05);
+  backdrop-filter: blur(1px) saturate(250%) brightness(1.1) contrast(1.05);
+  box-shadow:
+    inset 0 0 0 0.6px rgba(255, 255, 255, 0.75),
+    inset 0 1.5px 1px -0.5px #fff,
+    inset 0 -1.5px 2px -0.5px rgba(255, 255, 255, 0.65),
+    inset 0 0 14px rgba(255, 255, 255, 0.35),
+    inset 0 -6px 12px -6px rgba(0, 168, 132, 0.28),
+    0 0 0 0.5px rgba(0, 0, 0, 0.07),
+    0 6px 16px -8px rgba(0, 0, 0, 0.28);
+  animation: lg-water-wobble 0.62s cubic-bezier(0.3, 0.7, 0.4, 1) both;
+}
+html.lg-on.dark .lg-lens-dock {
+  background:
+    radial-gradient(120% 90% at 50% 112%, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0) 60%),
+    radial-gradient(130% 100% at 50% -12%, rgba(255, 255, 255, 0.17), rgba(255, 255, 255, 0.04) 55%, rgba(255, 255, 255, 0.02));
+  box-shadow:
+    inset 0 0 0 0.6px rgba(255, 255, 255, 0.28),
+    inset 0 1.5px 1px -0.5px rgba(255, 255, 255, 0.55),
+    inset 0 -1.5px 2px -0.5px rgba(255, 255, 255, 0.2),
+    inset 0 0 14px rgba(255, 255, 255, 0.1),
+    inset 0 -6px 10px -6px rgba(37, 211, 102, 0.22),
+    0 6px 16px -8px rgba(0, 0, 0, 0.6);
+}
+@media (prefers-reduced-motion: reduce) {
+  html.lg-on .lg-lens-dock { animation: none; }
+}
+

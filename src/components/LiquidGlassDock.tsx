@@ -111,7 +111,7 @@ export function LiquidGlassDock({
           onPointerCancel={handlePointerCancel}
           role="tablist"
           aria-label="Primary navigation"
-          className="pointer-events-auto ios-glass-pill w-full max-w-[392px] h-[56px] p-1 rounded-full grid grid-cols-4 items-stretch select-none touch-none"
+          className="lg-dock pointer-events-auto ios-glass-pill w-full max-w-[392px] h-[56px] p-1 rounded-full grid grid-cols-4 items-stretch select-none touch-none"
         >
           {TABS.map((tab) => {
             const isActive = visualActive === tab.id;

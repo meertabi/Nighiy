@@ -48,7 +48,6 @@ export function RegisterPage({
 
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
-  const [contactEmail, setContactEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -160,7 +159,6 @@ export function RegisterPage({
         displayName: displayName.trim() || username.trim(),
         password,
         confirmPassword,
-        contactEmail: contactEmail.trim() || undefined,
         ...(turnstileSiteKey ? { turnstileToken } : {}),
       });
       showToast('Account created and E2EE device keys initialized.', 'success');
@@ -245,22 +243,6 @@ export function RegisterPage({
                 placeholder="Your name shown in chats"
                 className="lg-field w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-[#00A884]"
               />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                Private Contact Email (Optional)
-              </label>
-              <input
-                type="email"
-                value={contactEmail}
-                onChange={(e) => setContactEmail(e.target.value)}
-                placeholder="Optional contact notice email"
-                className="lg-field w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-[#00A884]"
-              />
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Stored privately for account contact only. Not used for login or password resets.
-              </p>
             </div>
 
             <div className="space-y-1.5">

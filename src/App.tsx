@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, startTransition, useCallback, useEffect, useState } from 'react';
 import { ThemeProvider } from './context/ThemeContext.tsx';
 import { ToastProvider, useToast } from './context/ToastContext.tsx';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
@@ -97,6 +97,20 @@ if (typeof window !== 'undefined') {
       void import('./components/ChatWorkspace.tsx');
     } else {
       void import('./pages/LandingPage.tsx');
+      // Warm up the small public pages in the background so the first tap on
+      // Sign In / Create Account / About / Calculator never shows a blank screen.
+      const warmPublicPages = () => {
+        void import('./pages/LoginPage.tsx');
+        void import('./pages/RegisterPage.tsx');
+        void import('./pages/AboutPage.tsx');
+        void import('./pages/SaleCalculatorPage.tsx');
+      };
+      const ric = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number })
+        .requestIdleCallback;
+      window.setTimeout(() => {
+        if (ric) ric(warmPublicPages, { timeout: 2500 });
+        else warmPublicPages();
+      }, 1200);
     }
   }
 }
@@ -134,9 +148,24 @@ function AppRouter() {
   useEffect(() => {
     setNavSnap(getNavigationState());
     return subscribeNavigation((snap) => {
-      setNavSnap(snap);
+      // Transition: if the next page's code is still downloading, React keeps the
+      // current page on screen instead of flashing the blank Suspense fallback.
+      startTransition(() => {
+        setNavSnap(snap);
+      });
     });
   }, []);
+
+  // On Sign In / Create Account, quietly preload the chat workspace so the jump
+  // into the app after login/registration is instant.
+  useEffect(() => {
+    const p = navSnap.currentPath.split('?')[0];
+    if (p !== '/login' && p !== '/register') return;
+    const t = window.setTimeout(() => {
+      void import('./components/ChatWorkspace.tsx');
+    }, 1500);
+    return () => window.clearTimeout(t);
+  }, [navSnap.currentPath]);
 
   const navigate = useCallback((nextPath: string, opts?: AppNavigateOptions) => {
     if (opts?.resetStack) {

@@ -3,6 +3,7 @@ import { Lock, Shield, Server, HeartHandshake } from 'lucide-react';
 import { Navbar } from '../components/Navbar.tsx';
 import { Footer } from '../components/Footer.tsx';
 import { TelegramIcon } from '../components/TelegramIcon.tsx';
+import { GlassAuthBackdrop } from '../components/GlassAuthBackdrop.tsx';
 
 interface AboutPageProps {
   onNavigate: (
@@ -14,10 +15,11 @@ interface AboutPageProps {
 
 export function AboutPage({ onNavigate, onPopToRoot }: AboutPageProps) {
   return (
-    <div className="min-h-screen flex flex-col bg-white dark:bg-[#0B141A] text-slate-900 dark:text-slate-100">
+    <div className="relative min-h-screen flex flex-col bg-white dark:bg-[#0B141A] text-slate-900 dark:text-slate-100">
+      <GlassAuthBackdrop decorations={false} />
       <Navbar onNavigate={onNavigate} onPopToRoot={onPopToRoot} currentPath="/about" />
 
-      <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-12 space-y-10">
+      <main className="relative z-10 flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-12 space-y-10">
         <div className="space-y-3">
           <h1 className="text-3xl font-display font-bold tracking-tight text-slate-900 dark:text-white">
             About p2p chats
@@ -30,7 +32,7 @@ export function AboutPage({ onNavigate, onPopToRoot }: AboutPageProps) {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          <div className="p-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#111B21] space-y-2.5">
+          <div className="lg-tile p-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#111B21] space-y-2.5">
             <div className="flex items-center gap-2 text-[#00A884] font-semibold text-sm">
               <Lock className="w-4 h-4" />
               End-to-End Encryption Architecture
@@ -42,7 +44,7 @@ export function AboutPage({ onNavigate, onPopToRoot }: AboutPageProps) {
             </p>
           </div>
 
-          <div className="p-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#111B21] space-y-2.5">
+          <div className="lg-tile p-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#111B21] space-y-2.5">
             <div className="flex items-center gap-2 text-[#00A884] font-semibold text-sm">
               <Shield className="w-4 h-4" />
               Seamless Multi-Device Key Sync
@@ -54,7 +56,7 @@ export function AboutPage({ onNavigate, onPopToRoot }: AboutPageProps) {
             </p>
           </div>
 
-          <div className="p-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#111B21] space-y-2.5">
+          <div className="lg-tile p-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#111B21] space-y-2.5">
             <div className="flex items-center gap-2 text-[#00A884] font-semibold text-sm">
               <Server className="w-4 h-4" />
               Free-Tier Transparency
@@ -65,7 +67,7 @@ export function AboutPage({ onNavigate, onPopToRoot }: AboutPageProps) {
             </p>
           </div>
 
-          <div className="p-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#111B21] space-y-2.5">
+          <div className="lg-tile p-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#111B21] space-y-2.5">
             <div className="flex items-center gap-2 text-[#00A884] font-semibold text-sm">
               <HeartHandshake className="w-4 h-4" />
               Creator Attribution
