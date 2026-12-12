@@ -1,0 +1,723 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { Request, Response } from 'express';
+import { sql } from 'drizzle-orm';
+import { db } from './db.ts';
+import { pgDb } from '../src/db/index.ts';
+
+/**
+ * P2P Buddy model catalog + public redeem codes.
+ *
+ *  - "neziko" (Nezuko) is BUILT-IN: free, default, always unlocked for everyone.
+ *  - Admin adds more models (upload a .vrm / .glb ≤ 12 MB, or an https link such as a Dropbox dl=1 link).
+ *  - Admin creates redeem codes (shared publicly). A code unlocks one or more models,
+ *    with optional max uses and expiry. Users redeem it in Settings → Buddy Model.
+ *  - Local SQLite is the working store; Cloud SQL (if configured) is the durable copy
+ *    (own tables, created additively, write-through, hydrated once on first use).
+ *  - Model files are served from /buddy/models/<id>.glb?v=<version> with a disk cache,
+ *    so they are downloaded lazily, once, and never slow the first page load.
+ */
+
+export const BUILTIN_MODEL_ID = 'neziko';
+const BUILTIN_MODEL = {
+  id: BUILTIN_MODEL_ID,
+  name: 'Nezuko',
+  description: 'Free default buddy for everyone.',
+  url: '/buddy/neziko.glb',
+  sizeBytes: 251636,
+};
+
+const MAX_MODEL_BYTES = 12 * 1024 * 1024;
+const CACHE_DIR = path.join(os.tmpdir(), 'p2p-buddy-models');
+
+export interface BuddyModelRow {
+  id: string;
+  name: string;
+  description: string;
+  source: 'upload' | 'url';
+  source_url: string | null;
+  size_bytes: number;
+  version: string;
+  status: 'live' | 'hidden';
+  is_free: number;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BuddyCodeRow {
+  id: string;
+  code: string;
+  label: string;
+  model_ids: string;
+  max_uses: number;
+  expires_at: string | null;
+  status: 'live' | 'revoked';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicBuddyModel {
+  id: string;
+  name: string;
+  description: string;
+  url: string;
+  sizeBytes: number;
+  isDefault: boolean;
+  isFree: boolean;
+  unlocked: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Local SQLite schema (self-contained; does not touch server/db.ts)
+// ---------------------------------------------------------------------------
+db.exec(`
+  CREATE TABLE IF NOT EXISTS buddy_models (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'upload',
+    source_url TEXT,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    version TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'live',
+    is_free INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS buddy_model_assets (
+    id TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    data BLOB NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS buddy_redeem_codes (
+    id TEXT PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL DEFAULT '',
+    model_ids TEXT NOT NULL,
+    max_uses INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT,
+    status TEXT NOT NULL DEFAULT 'live',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS buddy_code_redemptions (
+    code_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    redeemed_at TEXT NOT NULL,
+    PRIMARY KEY (code_id, user_id)
+  );
+  CREATE TABLE IF NOT EXISTS buddy_user_models (
+    user_id TEXT PRIMARY KEY,
+    unlocked_json TEXT NOT NULL DEFAULT '[]',
+    selected_model_id TEXT,
+    updated_at TEXT NOT NULL
+  );
+`);
+
+// ---------------------------------------------------------------------------
+// Cloud SQL durability (own tables, raw parameterized SQL)
+// ---------------------------------------------------------------------------
+let hydratePromise: Promise<void> | null = null;
+
+function cloudBg(task: () => Promise<unknown>): void {
+  if (!pgDb) return;
+  void task().catch((err) => {
+    console.warn('[buddy-models] Cloud SQL write failed:', err instanceof Error ? err.message : err);
+  });
+}
+
+async function ensurePgTables(): Promise<void> {
+  if (!pgDb) return;
+  await pgDb.execute(
+    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_models (
+      id text PRIMARY KEY, name text NOT NULL, description text NOT NULL DEFAULT '',
+      source text NOT NULL DEFAULT 'upload', source_url text, size_bytes integer NOT NULL DEFAULT 0,
+      version text NOT NULL, status text NOT NULL DEFAULT 'live', is_free integer NOT NULL DEFAULT 0,
+      sort_order integer NOT NULL DEFAULT 0, created_at text NOT NULL, updated_at text NOT NULL
+    );`)
+  );
+  await pgDb.execute(
+    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_model_assets (
+      id text PRIMARY KEY, version text NOT NULL, data_b64 text NOT NULL
+    );`)
+  );
+  await pgDb.execute(
+    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_redeem_codes (
+      id text PRIMARY KEY, code text NOT NULL UNIQUE, label text NOT NULL DEFAULT '',
+      model_ids text NOT NULL, max_uses integer NOT NULL DEFAULT 0, expires_at text,
+      status text NOT NULL DEFAULT 'live', created_at text NOT NULL, updated_at text NOT NULL
+    );`)
+  );
+  await pgDb.execute(
+    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_code_redemptions (
+      code_id text NOT NULL, user_id text NOT NULL, redeemed_at text NOT NULL,
+      PRIMARY KEY (code_id, user_id)
+    );`)
+  );
+  await pgDb.execute(
+    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_user_models (
+      user_id text PRIMARY KEY, unlocked_json text NOT NULL DEFAULT '[]',
+      selected_model_id text, updated_at text NOT NULL
+    );`)
+  );
+}
+
+type PgRows = Array<Record<string, unknown>>;
+async function pgSelect(query: string): Promise<PgRows> {
+  if (!pgDb) return [];
+  const res = await pgDb.execute(sql.raw(query));
+  return ((res as unknown as { rows?: PgRows }).rows || []) as PgRows;
+}
+
+export function ensureBuddyHydrated(): Promise<void> {
+  if (!pgDb) return Promise.resolve();
+  if (!hydratePromise) {
+    hydratePromise = (async () => {
+      await ensurePgTables();
+      const [models, codes, redemptions, users] = await Promise.all([
+        pgSelect('SELECT * FROM buddy_models'),
+        pgSelect('SELECT * FROM buddy_redeem_codes'),
+        pgSelect('SELECT * FROM buddy_code_redemptions'),
+        pgSelect('SELECT * FROM buddy_user_models'),
+      ]);
+      const insModel = db.prepare(
+        `INSERT OR REPLACE INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of models) {
+        insModel.run(
+          String(r.id), String(r.name), String(r.description || ''), String(r.source || 'upload'),
+          r.source_url ? String(r.source_url) : null, Number(r.size_bytes || 0), String(r.version),
+          String(r.status || 'live'), Number(r.is_free || 0), Number(r.sort_order || 0),
+          String(r.created_at), String(r.updated_at)
+        );
+      }
+      const insCode = db.prepare(
+        `INSERT OR REPLACE INTO buddy_redeem_codes (id, code, label, model_ids, max_uses, expires_at, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of codes) {
+        insCode.run(
+          String(r.id), String(r.code), String(r.label || ''), String(r.model_ids || '[]'),
+          Number(r.max_uses || 0), r.expires_at ? String(r.expires_at) : null, String(r.status || 'live'),
+          String(r.created_at), String(r.updated_at)
+        );
+      }
+      const insRed = db.prepare(
+        'INSERT OR IGNORE INTO buddy_code_redemptions (code_id, user_id, redeemed_at) VALUES (?, ?, ?)'
+      );
+      for (const r of redemptions) insRed.run(String(r.code_id), String(r.user_id), String(r.redeemed_at));
+      const insUser = db.prepare(
+        `INSERT OR REPLACE INTO buddy_user_models (user_id, unlocked_json, selected_model_id, updated_at) VALUES (?, ?, ?, ?)`
+      );
+      for (const r of users) {
+        insUser.run(
+          String(r.user_id), String(r.unlocked_json || '[]'),
+          r.selected_model_id ? String(r.selected_model_id) : null, String(r.updated_at)
+        );
+      }
+    })().catch((err) => {
+      hydratePromise = null; // retry on next request
+      console.warn('[buddy-models] Cloud SQL hydrate failed:', err instanceof Error ? err.message : err);
+    });
+  }
+  return hydratePromise;
+}
+
+function pgUpsertModel(id: string): void {
+  const r = db.prepare('SELECT * FROM buddy_models WHERE id = ?').get(id) as BuddyModelRow | undefined;
+  if (!r) return;
+  cloudBg(() =>
+    pgDb!.execute(sql`INSERT INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, created_at, updated_at)
+      VALUES (${r.id}, ${r.name}, ${r.description}, ${r.source}, ${r.source_url}, ${r.size_bytes}, ${r.version}, ${r.status}, ${r.is_free}, ${r.sort_order}, ${r.created_at}, ${r.updated_at})
+      ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description, source = EXCLUDED.source,
+        source_url = EXCLUDED.source_url, size_bytes = EXCLUDED.size_bytes, version = EXCLUDED.version, status = EXCLUDED.status,
+        is_free = EXCLUDED.is_free, sort_order = EXCLUDED.sort_order, updated_at = EXCLUDED.updated_at`)
+  );
+}
+
+function pgUpsertCode(id: string): void {
+  const r = db.prepare('SELECT * FROM buddy_redeem_codes WHERE id = ?').get(id) as BuddyCodeRow | undefined;
+  if (!r) return;
+  cloudBg(() =>
+    pgDb!.execute(sql`INSERT INTO buddy_redeem_codes (id, code, label, model_ids, max_uses, expires_at, status, created_at, updated_at)
+      VALUES (${r.id}, ${r.code}, ${r.label}, ${r.model_ids}, ${r.max_uses}, ${r.expires_at}, ${r.status}, ${r.created_at}, ${r.updated_at})
+      ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, model_ids = EXCLUDED.model_ids, max_uses = EXCLUDED.max_uses,
+        expires_at = EXCLUDED.expires_at, status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`)
+  );
+}
+
+function pgUpsertUser(userId: string): void {
+  const r = db.prepare('SELECT * FROM buddy_user_models WHERE user_id = ?').get(userId) as
+    | { user_id: string; unlocked_json: string; selected_model_id: string | null; updated_at: string }
+    | undefined;
+  if (!r) return;
+  cloudBg(() =>
+    pgDb!.execute(sql`INSERT INTO buddy_user_models (user_id, unlocked_json, selected_model_id, updated_at)
+      VALUES (${r.user_id}, ${r.unlocked_json}, ${r.selected_model_id}, ${r.updated_at})
+      ON CONFLICT (user_id) DO UPDATE SET unlocked_json = EXCLUDED.unlocked_json,
+        selected_model_id = EXCLUDED.selected_model_id, updated_at = EXCLUDED.updated_at`)
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function isGlb(buf: Buffer): boolean {
+  return buf.length > 20 && buf.readUInt32LE(0) === 0x46546c67; // "glTF"
+}
+
+function slugify(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+}
+
+export function normalizeRedeemCode(raw: string): string {
+  return String(raw || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, '')
+    .slice(0, 40);
+}
+
+function randomCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(10);
+  let out = '';
+  for (let i = 0; i < 10; i += 1) out += alphabet[bytes[i] % alphabet.length];
+  return `P2P-${out.slice(0, 5)}-${out.slice(5)}`;
+}
+
+/** Dropbox share links → direct download (dl=1). */
+function normalizeSourceUrl(raw: string): string {
+  const url = new URL(String(raw || '').trim());
+  if (url.protocol !== 'https:') throw new Error('Model link must start with https://');
+  if (/(^|\.)dropbox\.com$/i.test(url.hostname)) {
+    url.searchParams.delete('raw');
+    url.searchParams.set('dl', '1');
+  }
+  return url.toString();
+}
+
+function modelFileUrl(r: Pick<BuddyModelRow, 'id' | 'version'>): string {
+  return `/buddy/models/${encodeURIComponent(r.id)}.glb?v=${encodeURIComponent(r.version)}`;
+}
+
+function listModelRows(): BuddyModelRow[] {
+  return db
+    .prepare('SELECT * FROM buddy_models ORDER BY sort_order ASC, created_at ASC')
+    .all() as unknown as BuddyModelRow[];
+}
+
+function readUserRow(userId: string): { unlocked: string[]; selected: string | null } {
+  const r = db
+    .prepare('SELECT unlocked_json, selected_model_id FROM buddy_user_models WHERE user_id = ?')
+    .get(userId) as { unlocked_json?: string; selected_model_id?: string | null } | undefined;
+  let unlocked: string[] = [];
+  try {
+    const parsed = JSON.parse(r?.unlocked_json || '[]');
+    if (Array.isArray(parsed)) unlocked = parsed.map(String);
+  } catch {
+    unlocked = [];
+  }
+  return { unlocked, selected: r?.selected_model_id || null };
+}
+
+function writeUserRow(userId: string, unlocked: string[], selected: string | null): void {
+  db.prepare(
+    `INSERT INTO buddy_user_models (user_id, unlocked_json, selected_model_id, updated_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET unlocked_json = excluded.unlocked_json,
+       selected_model_id = excluded.selected_model_id, updated_at = excluded.updated_at`
+  ).run(userId, JSON.stringify(Array.from(new Set(unlocked))), selected, nowIso());
+  pgUpsertUser(userId);
+}
+
+// ---------------------------------------------------------------------------
+// User API
+// ---------------------------------------------------------------------------
+export function getUserBuddyState(userId: string): { models: PublicBuddyModel[]; selectedId: string } {
+  const { unlocked, selected } = readUserRow(userId);
+  const models: PublicBuddyModel[] = [
+    {
+      ...BUILTIN_MODEL,
+      isDefault: true,
+      isFree: true,
+      unlocked: true,
+    },
+  ];
+  for (const r of listModelRows()) {
+    if (r.status !== 'live') continue;
+    const isFree = Number(r.is_free) === 1;
+    models.push({
+      id: r.id,
+      name: r.name,
+      description: r.description,
+      url: modelFileUrl(r),
+      sizeBytes: Number(r.size_bytes || 0),
+      isDefault: false,
+      isFree,
+      unlocked: isFree || unlocked.includes(r.id),
+    });
+  }
+  const selectedOk = models.find((m) => m.id === selected && m.unlocked);
+  return { models, selectedId: selectedOk ? selectedOk.id : BUILTIN_MODEL_ID };
+}
+
+export function selectUserBuddyModel(userId: string, modelId: string) {
+  const state = getUserBuddyState(userId);
+  const target = state.models.find((m) => m.id === modelId);
+  if (!target) throw new Error('This buddy model is not available.');
+  if (!target.unlocked) throw new Error('This buddy model is locked. Redeem a code to unlock it.');
+  const { unlocked } = readUserRow(userId);
+  writeUserRow(userId, unlocked, target.id === BUILTIN_MODEL_ID ? null : target.id);
+  return getUserBuddyState(userId);
+}
+
+export function redeemBuddyCode(userId: string, rawCode: string) {
+  const code = normalizeRedeemCode(rawCode);
+  if (code.length < 4) throw new Error('Please enter a valid code.');
+  const row = db.prepare('SELECT * FROM buddy_redeem_codes WHERE code = ?').get(code) as BuddyCodeRow | undefined;
+  if (!row || row.status !== 'live') throw new Error('This code is invalid or no longer active.');
+  if (row.expires_at && Date.parse(row.expires_at) <= Date.now()) throw new Error('This code has expired.');
+
+  let modelIds: string[] = [];
+  try {
+    const parsed = JSON.parse(row.model_ids || '[]');
+    if (Array.isArray(parsed)) modelIds = parsed.map(String);
+  } catch {
+    modelIds = [];
+  }
+  const liveIds = new Set(listModelRows().filter((m) => m.status === 'live').map((m) => m.id));
+  modelIds = modelIds.filter((id) => liveIds.has(id));
+  if (modelIds.length === 0) throw new Error('The model for this code is not available right now.');
+
+  const already = db
+    .prepare('SELECT 1 AS x FROM buddy_code_redemptions WHERE code_id = ? AND user_id = ?')
+    .get(row.id, userId);
+  const { unlocked, selected } = readUserRow(userId);
+  const newlyUnlocked = modelIds.filter((id) => !unlocked.includes(id));
+
+  if (!already) {
+    if (newlyUnlocked.length === 0) {
+      return { ...getUserBuddyState(userId), unlockedIds: [] as string[], message: 'You already have this buddy.' };
+    }
+    if (Number(row.max_uses) > 0) {
+      const used = db
+        .prepare('SELECT COUNT(*) AS n FROM buddy_code_redemptions WHERE code_id = ?')
+        .get(row.id) as { n: number };
+      if (Number(used.n) >= Number(row.max_uses)) throw new Error('This code has reached its usage limit.');
+    }
+    const at = nowIso();
+    db.prepare('INSERT OR IGNORE INTO buddy_code_redemptions (code_id, user_id, redeemed_at) VALUES (?, ?, ?)').run(
+      row.id,
+      userId,
+      at
+    );
+    cloudBg(() =>
+      pgDb!.execute(sql`INSERT INTO buddy_code_redemptions (code_id, user_id, redeemed_at)
+        VALUES (${row.id}, ${userId}, ${at}) ON CONFLICT DO NOTHING`)
+    );
+  }
+
+  writeUserRow(userId, [...unlocked, ...modelIds], selected);
+  const names = listModelRows()
+    .filter((m) => newlyUnlocked.includes(m.id))
+    .map((m) => m.name);
+  return {
+    ...getUserBuddyState(userId),
+    unlockedIds: newlyUnlocked,
+    message: names.length > 0 ? `Unlocked: ${names.join(', ')}` : 'You already have this buddy.',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Admin API
+// ---------------------------------------------------------------------------
+function codeUses(codeId: string): number {
+  const r = db.prepare('SELECT COUNT(*) AS n FROM buddy_code_redemptions WHERE code_id = ?').get(codeId) as {
+    n: number;
+  };
+  return Number(r?.n || 0);
+}
+
+export function adminListBuddy() {
+  const models = listModelRows().map((r) => ({
+    id: r.id,
+    name: r.name,
+    description: r.description,
+    source: r.source,
+    sourceUrl: r.source_url,
+    sizeBytes: Number(r.size_bytes || 0),
+    version: r.version,
+    status: r.status,
+    isFree: Number(r.is_free) === 1,
+    sortOrder: Number(r.sort_order || 0),
+    url: modelFileUrl(r),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }));
+  const codes = (
+    db.prepare('SELECT * FROM buddy_redeem_codes ORDER BY created_at DESC').all() as unknown as BuddyCodeRow[]
+  ).map((r) => {
+    let modelIds: string[] = [];
+    try {
+      modelIds = JSON.parse(r.model_ids || '[]');
+    } catch {
+      modelIds = [];
+    }
+    const expired = Boolean(r.expires_at && Date.parse(r.expires_at) <= Date.now());
+    return {
+      id: r.id,
+      code: r.code,
+      label: r.label,
+      modelIds,
+      maxUses: Number(r.max_uses || 0),
+      uses: codeUses(r.id),
+      expiresAt: r.expires_at,
+      isExpired: expired,
+      status: r.status,
+      createdAt: r.created_at,
+    };
+  });
+  return {
+    builtin: { ...BUILTIN_MODEL, isDefault: true, isFree: true },
+    models,
+    codes,
+  };
+}
+
+async function downloadGlb(url: string): Promise<Buffer> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30_000);
+  try {
+    const res = await fetch(url, { redirect: 'follow', signal: ctrl.signal });
+    if (!res.ok) throw new Error(`Model link returned HTTP ${res.status}`);
+    const len = Number(res.headers.get('content-length') || 0);
+    if (len > MAX_MODEL_BYTES) throw new Error('Model is larger than 12 MB.');
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > MAX_MODEL_BYTES) throw new Error('Model is larger than 12 MB.');
+    if (!isGlb(buf)) throw new Error('The link did not return a .vrm / .glb file (use a direct download link).');
+    return buf;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function cachePath(id: string, version: string): string {
+  return path.join(CACHE_DIR, `${slugify(id)}-${slugify(version)}.glb`);
+}
+
+async function writeCache(id: string, version: string, buf: Buffer): Promise<string> {
+  await fs.promises.mkdir(CACHE_DIR, { recursive: true });
+  const target = cachePath(id, version);
+  const tmp = `${target}.${process.pid}.${Date.now()}.part`;
+  await fs.promises.writeFile(tmp, buf);
+  await fs.promises.rename(tmp, target);
+  return target;
+}
+
+function storeAsset(id: string, version: string, buf: Buffer): void {
+  db.prepare('INSERT OR REPLACE INTO buddy_model_assets (id, version, data) VALUES (?, ?, ?)').run(id, version, buf);
+  const b64 = buf.toString('base64');
+  cloudBg(() =>
+    pgDb!.execute(sql`INSERT INTO buddy_model_assets (id, version, data_b64) VALUES (${id}, ${version}, ${b64})
+      ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, data_b64 = EXCLUDED.data_b64`)
+  );
+}
+
+export async function adminSaveBuddyModel(input: {
+  id?: string;
+  name?: string;
+  description?: string;
+  sourceUrl?: string;
+  fileBuffer?: Buffer;
+  status?: string;
+  isFree?: boolean;
+  sortOrder?: number;
+  isUpdate?: boolean;
+}) {
+  await ensureBuddyHydrated();
+  const existing = input.id
+    ? (db.prepare('SELECT * FROM buddy_models WHERE id = ?').get(input.id) as BuddyModelRow | undefined)
+    : undefined;
+  if (input.isUpdate && !existing) throw new Error('Model not found.');
+
+  const name = String(input.name ?? existing?.name ?? '').trim().slice(0, 40);
+  if (!name) throw new Error('Model name is required.');
+  let id = existing?.id || slugify(input.id || name);
+  if (!id) throw new Error('Model id is required.');
+  if (id === BUILTIN_MODEL_ID) throw new Error('"neziko" is the built-in default model id.');
+  if (!existing && db.prepare('SELECT 1 AS x FROM buddy_models WHERE id = ?').get(id)) {
+    id = `${id}-${crypto.randomBytes(2).toString('hex')}`;
+  }
+
+  let source: 'upload' | 'url' = existing?.source || 'upload';
+  let sourceUrl: string | null = existing?.source_url || null;
+  let sizeBytes = Number(existing?.size_bytes || 0);
+  let version = existing?.version || '';
+  let newBuf: Buffer | null = null;
+
+  if (input.fileBuffer && input.fileBuffer.length > 0) {
+    if (input.fileBuffer.length > MAX_MODEL_BYTES) throw new Error('Model is larger than 12 MB.');
+    if (!isGlb(input.fileBuffer)) throw new Error('Please upload a .vrm or binary .glb file.');
+    newBuf = input.fileBuffer;
+    source = 'upload';
+    sourceUrl = null;
+  } else if (input.sourceUrl && input.sourceUrl.trim() && input.sourceUrl.trim() !== existing?.source_url) {
+    sourceUrl = normalizeSourceUrl(input.sourceUrl);
+    newBuf = await downloadGlb(sourceUrl);
+    source = 'url';
+  } else if (!existing) {
+    throw new Error('Upload a .vrm / .glb file or paste a direct https link.');
+  }
+
+  if (newBuf) {
+    sizeBytes = newBuf.length;
+    version = crypto.createHash('sha1').update(newBuf).digest('hex').slice(0, 12);
+    await writeCache(id, version, newBuf);
+    if (source === 'upload') storeAsset(id, version, newBuf);
+  }
+
+  const now = nowIso();
+  const status = input.status === 'hidden' ? 'hidden' : input.status === 'live' ? 'live' : existing?.status || 'live';
+  const isFree = typeof input.isFree === 'boolean' ? (input.isFree ? 1 : 0) : Number(existing?.is_free || 0);
+  const maxSort = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM buddy_models').get() as { m: number };
+  const sortOrder = Number.isFinite(input.sortOrder)
+    ? Number(input.sortOrder)
+    : existing
+      ? Number(existing.sort_order)
+      : Number(maxSort.m || 0) + 1;
+  const description = String(input.description ?? existing?.description ?? '').trim().slice(0, 120);
+
+  db.prepare(
+    `INSERT INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, source = excluded.source,
+       source_url = excluded.source_url, size_bytes = excluded.size_bytes, version = excluded.version, status = excluded.status,
+       is_free = excluded.is_free, sort_order = excluded.sort_order, updated_at = excluded.updated_at`
+  ).run(id, name, description, source, sourceUrl, sizeBytes, version, status, isFree, sortOrder, existing?.created_at || now, now);
+  pgUpsertModel(id);
+  return adminListBuddy();
+}
+
+export async function adminDeleteBuddyModel(id: string) {
+  await ensureBuddyHydrated();
+  db.prepare('DELETE FROM buddy_models WHERE id = ?').run(id);
+  db.prepare('DELETE FROM buddy_model_assets WHERE id = ?').run(id);
+  cloudBg(async () => {
+    await pgDb!.execute(sql`DELETE FROM buddy_models WHERE id = ${id}`);
+    await pgDb!.execute(sql`DELETE FROM buddy_model_assets WHERE id = ${id}`);
+  });
+  return adminListBuddy();
+}
+
+export async function adminCreateBuddyCode(input: {
+  code?: string;
+  label?: string;
+  modelIds?: unknown;
+  maxUses?: unknown;
+  expiresInDays?: unknown;
+}) {
+  await ensureBuddyHydrated();
+  const ids = Array.isArray(input.modelIds) ? input.modelIds.map(String) : [];
+  const known = new Set(listModelRows().map((m) => m.id));
+  const modelIds = Array.from(new Set(ids.filter((id) => known.has(id))));
+  if (modelIds.length === 0) throw new Error('Select at least one model for this code.');
+  const code = normalizeRedeemCode(input.code || '') || randomCode();
+  if (code.length < 4) throw new Error('Code must be at least 4 characters (A-Z, 0-9, -).');
+  if (db.prepare('SELECT 1 AS x FROM buddy_redeem_codes WHERE code = ?').get(code)) {
+    throw new Error('This code already exists.');
+  }
+  const maxUses = Math.max(0, Math.min(1_000_000, Math.floor(Number(input.maxUses) || 0)));
+  const days = Math.max(0, Math.min(3650, Number(input.expiresInDays) || 0));
+  const expiresAt = days > 0 ? new Date(Date.now() + days * 86_400_000).toISOString() : null;
+  const id = crypto.randomUUID();
+  const now = nowIso();
+  db.prepare(
+    `INSERT INTO buddy_redeem_codes (id, code, label, model_ids, max_uses, expires_at, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'live', ?, ?)`
+  ).run(id, code, String(input.label || '').trim().slice(0, 60), JSON.stringify(modelIds), maxUses, expiresAt, now, now);
+  pgUpsertCode(id);
+  return adminListBuddy();
+}
+
+export async function adminUpdateBuddyCode(id: string, status: string) {
+  await ensureBuddyHydrated();
+  const next = status === 'revoked' ? 'revoked' : 'live';
+  db.prepare('UPDATE buddy_redeem_codes SET status = ?, updated_at = ? WHERE id = ?').run(next, nowIso(), id);
+  pgUpsertCode(id);
+  return adminListBuddy();
+}
+
+export async function adminDeleteBuddyCode(id: string) {
+  await ensureBuddyHydrated();
+  db.prepare('DELETE FROM buddy_redeem_codes WHERE id = ?').run(id);
+  cloudBg(() => pgDb!.execute(sql`DELETE FROM buddy_redeem_codes WHERE id = ${id}`));
+  return adminListBuddy();
+}
+
+// ---------------------------------------------------------------------------
+// GET /buddy/models/:file  (e.g. /buddy/models/rem.glb?v=abc123)
+// ---------------------------------------------------------------------------
+const inflight = new Map<string, Promise<string>>();
+
+async function resolveModelFile(r: BuddyModelRow): Promise<string> {
+  const target = cachePath(r.id, r.version);
+  if (fs.existsSync(target)) return target;
+  if (r.source === 'url' && r.source_url) {
+    return writeCache(r.id, r.version, await downloadGlb(r.source_url));
+  }
+  const local = db.prepare('SELECT version, data FROM buddy_model_assets WHERE id = ?').get(r.id) as
+    | { version: string; data: Uint8Array }
+    | undefined;
+  if (local?.data) return writeCache(r.id, r.version, Buffer.from(local.data));
+  if (pgDb) {
+    const rows = await pgSelect(
+      `SELECT data_b64 FROM buddy_model_assets WHERE id = '${r.id.replace(/'/g, "''")}'`
+    );
+    const b64 = rows[0]?.data_b64;
+    if (typeof b64 === 'string' && b64.length > 0) {
+      const buf = Buffer.from(b64, 'base64');
+      if (isGlb(buf)) return writeCache(r.id, r.version, buf);
+    }
+  }
+  throw new Error('model file missing');
+}
+
+export async function serveAdminBuddyModel(req: Request, res: Response): Promise<void> {
+  const file = path.basename(String(req.params.file || ''));
+  const id = file.replace(/\.glb$/i, '');
+  await ensureBuddyHydrated();
+  const r = db.prepare('SELECT * FROM buddy_models WHERE id = ?').get(id) as BuddyModelRow | undefined;
+  if (!file.toLowerCase().endsWith('.glb') || !r) {
+    res.status(404).type('text/plain').send('Not Found');
+    return;
+  }
+  try {
+    const key = `${r.id}@${r.version}`;
+    let job = inflight.get(key);
+    if (!job) {
+      job = resolveModelFile(r).finally(() => inflight.delete(key));
+      inflight.set(key, job);
+    }
+    const filePath = await job;
+    res.setHeader('Content-Type', 'model/gltf-binary');
+    // URL carries ?v=<content hash>, so a long immutable cache is safe.
+    res.setHeader('Cache-Control', req.query.v ? 'public, max-age=31536000, immutable' : 'public, max-age=3600');
+    res.sendFile(filePath);
+  } catch (err) {
+    console.warn(`[buddy-models] ${file}:`, err instanceof Error ? err.message : err);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(502).type('text/plain').send('Model temporarily unavailable');
+  }
+}

@@ -2,6 +2,7 @@ import React, { Component, Suspense, lazy, useCallback, useEffect, useRef, useSt
 import { apiRequest } from '../lib/api.ts';
 import { playBuddySfx } from '../lib/buddySfx.ts';
 import { shouldYieldToScroll } from '../lib/perf.ts';
+import { DEFAULT_BUDDY_MODEL_URL, useSelectedBuddyModelUrl } from '../lib/buddyModels.ts';
 import { useCalls } from '../context/CallContext.tsx';
 import {
   incrementBuddyPetCount,
@@ -20,6 +21,8 @@ import {
 } from '../types/buddy.ts';
 
 const LazyChitandaGlbMate = lazy(() => import('./ChitandaGlbMate.tsx'));
+// Desktop-mate engine: one shared animation library drives every VRM / humanoid GLB model.
+const LazyMateBuddy3D = lazy(() => import('./MateBuddy3D.tsx'));
 
 class GlbErrorBoundary extends Component<
   { onError: () => void; children: React.ReactNode },
@@ -142,6 +145,35 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   const containerRef = useRef<HTMLDivElement | null>(null);
   const glb3DRef = useRef<BuddyMateHandle | null>(null);
   const [glbStatus, setGlbStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  // Selected buddy model (Nezuko by default). If an extra model fails to load, fall back to Nezuko.
+  const selectedModelUrl = useSelectedBuddyModelUrl(adminEnabled);
+  const [failedModelUrl, setFailedModelUrl] = useState<string | null>(null);
+  const activeModelUrl =
+    failedModelUrl && failedModelUrl === selectedModelUrl ? DEFAULT_BUDDY_MODEL_URL : selectedModelUrl;
+  const prevModelUrlRef = useRef(activeModelUrl);
+  useEffect(() => {
+    if (prevModelUrlRef.current !== activeModelUrl) {
+      prevModelUrlRef.current = activeModelUrl;
+      setGlbStatus('loading');
+    }
+  }, [activeModelUrl]);
+  // Models that sit with their own Sit clip rest ON the message box (seat line = input top).
+  const sitClipSeatRef = useRef(false);
+  // Seat height inside the sprite while sitting on the message box (mate engine reports it).
+  const sitSeatRatioRef = useRef(0.94);
+  // Models the mate engine could not drive (no humanoid skeleton) use the legacy renderer.
+  const [legacyModelUrl, setLegacyModelUrl] = useState<string | null>(null);
+  const handleMateFailure = useCallback(() => {
+    setLegacyModelUrl(activeModelUrl);
+  }, [activeModelUrl]);
+  const handleModelFailure = useCallback(() => {
+    if (activeModelUrl !== DEFAULT_BUDDY_MODEL_URL) {
+      setFailedModelUrl(activeModelUrl);
+      setGlbStatus('loading');
+    } else {
+      setGlbStatus('error');
+    }
+  }, [activeModelUrl]);
 
   const [speech, setSpeech] = useState<string | null>(null);
   const [particles, setParticles] = useState<FloatingParticle[]>([]);
@@ -407,8 +439,13 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     }
 
     const s = simRef.current;
-    const seatYInContainer = 0.74 * s.spriteH;
-    const perchY = Math.max(52, barRect.top - seatYInContainer + 2);
+    // Own Sit clip (Nezuko): she sits ON the message box itself — her seat (≈94% of the sprite
+    // height, the model's floor line) rests on the input's top edge, legs in front of the box.
+    // Procedural ledge sit (models without a Sit clip): legs dangle over the composer bar edge.
+    const sitOnInput = sitClipSeatRef.current;
+    const seatYInContainer = (sitOnInput ? sitSeatRatioRef.current : 0.74) * s.spriteH;
+    const seatLine = sitOnInput ? inputRect.top + 3 : barRect.top + 2;
+    const perchY = Math.max(52, seatLine - seatYInContainer);
     const safeMinX = Math.max(barRect.left + 96, inputRect.left + 32);
     const safeMaxX = Math.max(safeMinX + 4, inputRect.right - s.spriteW * 0.85);
     const perchX = Math.max(
@@ -1465,7 +1502,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         ))}
 
         {glbStatus !== 'error' && (
-          <GlbErrorBoundary onError={() => setGlbStatus('error')}>
+          <GlbErrorBoundary key={activeModelUrl} onError={handleModelFailure}>
             <Suspense fallback={null}>
               <div
                 className={
@@ -1474,13 +1511,35 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
                     : 'w-full h-full opacity-0 pointer-events-none'
                 }
               >
-                <LazyChitandaGlbMate
-                  ref={glb3DRef}
-                  modelUrl="/buddy/Chibi_catgirl.glb"
-                  paused={!isVisible}
-                  onReady={() => setGlbStatus('ready')}
-                  onFallbackRequired={() => setGlbStatus('error')}
-                />
+                {legacyModelUrl === activeModelUrl ? (
+                  <LazyChitandaGlbMate
+                    key={`legacy:${activeModelUrl}`}
+                    ref={glb3DRef}
+                    modelUrl={activeModelUrl}
+                    paused={!isVisible}
+                    onReady={(report) => {
+                      sitClipSeatRef.current = Boolean(report.sitClip);
+                      sitSeatRatioRef.current = 0.94;
+                      composerGeoCacheRef.current.at = 0;
+                      setGlbStatus('ready');
+                    }}
+                    onFallbackRequired={handleModelFailure}
+                  />
+                ) : (
+                  <LazyMateBuddy3D
+                    key={`mate:${activeModelUrl}`}
+                    ref={glb3DRef}
+                    modelUrl={activeModelUrl}
+                    paused={!isVisible}
+                    onReady={(report) => {
+                      sitClipSeatRef.current = Boolean(report.sitClip);
+                      sitSeatRatioRef.current = report.seatRatio ?? 0.94;
+                      composerGeoCacheRef.current.at = 0;
+                      setGlbStatus('ready');
+                    }}
+                    onFallbackRequired={handleMateFailure}
+                  />
+                )}
               </div>
             </Suspense>
           </GlbErrorBoundary>

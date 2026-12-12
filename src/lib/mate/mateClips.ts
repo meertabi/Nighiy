@@ -1,0 +1,259 @@
+/**
+ * Mate clip library — ONE shared animation set that drives EVERY buddy model.
+ *
+ * Clips live on the normalized VRM humanoid skeleton (the same idea as .vrma files), so
+ * any VRM, or any plain humanoid GLB that mateAvatar.ts maps onto a humanoid, can play them.
+ * No per-model animation work is ever needed again.
+ *
+ *  - Motion-captured clips come from a compact pack served at /buddy/mate-clips.json
+ *    (≈ 240 KB gzip, fetched lazily once, cached by the browser / Cache API).
+ *  - A few extra clips (drag-hang, jump, stretch) are authored right here in code.
+ */
+import * as THREE from 'three';
+import type { VRMHumanBoneName, VRMHumanoid } from '@pixiv/three-vrm';
+
+export const MATE_CLIPS_URL = '/buddy/mate-clips.json?v=1';
+const CACHE_STORAGE_NAME = 'p2p-buddy-glb-v1';
+
+interface PackedClip {
+  d: number; // duration (s)
+  n: number; // frame count at pack fps
+  hy: number; // rest hips height of the source animation
+  b: Record<string, [string, string]>; // bone -> [Uint16 frame idx b64, Int16 xyzw b64]
+  h: [string, string] | null; // hips translation [idx, Int16 mm]
+}
+interface ClipPack {
+  v: number;
+  fps: number;
+  clips: Record<string, PackedClip>;
+}
+
+export interface MateClipData {
+  id: string;
+  duration: number;
+  restHipsY: number;
+  rotations: Map<VRMHumanBoneName, { times: Float32Array; values: Float32Array }>;
+  hips: { times: Float32Array; values: Float32Array } | null;
+  /** Hips translation is relative (procedural clips): add to the model's own rest hips. */
+  hipsRelative?: boolean;
+}
+
+function b64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function u16(b64: string): Uint16Array {
+  const bytes = b64ToBytes(b64);
+  return new Uint16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
+}
+function i16(b64: string): Int16Array {
+  const bytes = b64ToBytes(b64);
+  return new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
+}
+
+async function fetchJsonCached(url: string): Promise<ClipPack> {
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(CACHE_STORAGE_NAME);
+      const hit = await cache.match(url);
+      if (hit && hit.ok) return (await hit.json()) as ClipPack;
+      const res = await fetch(url, { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await cache.put(url, res.clone());
+      return (await res.json()) as ClipPack;
+    } catch {
+      // Cache API blocked (private mode / WebView) -> plain fetch below
+    }
+  }
+  const res = await fetch(url, { credentials: 'same-origin' });
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
+  return (await res.json()) as ClipPack;
+}
+
+let packPromise: Promise<Map<string, MateClipData>> | null = null;
+
+/** Loads + decodes the shared clip pack once per page. */
+export function loadMateClips(): Promise<Map<string, MateClipData>> {
+  if (packPromise) return packPromise;
+  packPromise = (async () => {
+    const pack = await fetchJsonCached(MATE_CLIPS_URL);
+    const out = new Map<string, MateClipData>();
+    const fps = pack.fps || 20;
+    for (const [id, c] of Object.entries(pack.clips)) {
+      const step = c.d / Math.max(1, c.n - 1);
+      const rotations = new Map<VRMHumanBoneName, { times: Float32Array; values: Float32Array }>();
+      for (const [bone, [idxB64, valB64]] of Object.entries(c.b)) {
+        const idx = u16(idxB64);
+        const raw = i16(valB64);
+        const times = new Float32Array(idx.length);
+        for (let i = 0; i < idx.length; i++) times[i] = idx[i] * step;
+        const values = new Float32Array(raw.length);
+        for (let i = 0; i < raw.length; i++) values[i] = raw[i] / 32767;
+        rotations.set(bone as VRMHumanBoneName, { times, values });
+      }
+      let hips: MateClipData['hips'] = null;
+      if (c.h) {
+        const idx = u16(c.h[0]);
+        const raw = i16(c.h[1]);
+        const times = new Float32Array(idx.length);
+        for (let i = 0; i < idx.length; i++) times[i] = idx[i] * step;
+        const values = new Float32Array(raw.length);
+        for (let i = 0; i < raw.length; i++) values[i] = raw[i] / 1000;
+        hips = { times, values };
+      }
+      void fps;
+      out.set(id, { id, duration: c.d, restHipsY: c.hy, rotations, hips });
+    }
+    for (const proc of buildProceduralClips()) out.set(proc.id, proc);
+    return out;
+  })().catch((err) => {
+    packPromise = null;
+    throw err;
+  });
+  return packPromise;
+}
+
+/* ------------------------------------------------------------------ */
+/* Procedural clips authored once on the humanoid — work on all models */
+/* ------------------------------------------------------------------ */
+
+const _e = new THREE.Euler();
+const _q = new THREE.Quaternion();
+function qe(x: number, y: number, z: number): number[] {
+  _q.setFromEuler(_e.set(x, y, z, 'XYZ'));
+  return [_q.x, _q.y, _q.z, _q.w];
+}
+
+type KeyPose = Partial<Record<VRMHumanBoneName, [number, number, number]>>;
+
+function authorClip(
+  id: string,
+  keys: Array<{ t: number; pose: KeyPose; hipsY?: number }>,
+  duration: number
+): MateClipData {
+  const bones = new Set<VRMHumanBoneName>();
+  keys.forEach((k) => Object.keys(k.pose).forEach((b) => bones.add(b as VRMHumanBoneName)));
+  const rotations = new Map<VRMHumanBoneName, { times: Float32Array; values: Float32Array }>();
+  bones.forEach((bone) => {
+    const times: number[] = [];
+    const values: number[] = [];
+    keys.forEach((k) => {
+      const e = k.pose[bone] || [0, 0, 0];
+      times.push(k.t);
+      values.push(...qe(e[0], e[1], e[2]));
+    });
+    rotations.set(bone, { times: Float32Array.from(times), values: Float32Array.from(values) });
+  });
+  const hasHips = keys.some((k) => k.hipsY !== undefined);
+  const hips = hasHips
+    ? {
+        times: Float32Array.from(keys.map((k) => k.t)),
+        values: Float32Array.from(keys.flatMap((k) => [0, k.hipsY || 0, 0])),
+      }
+    : null;
+  return { id, duration, restHipsY: 1, rotations, hips, hipsRelative: true };
+}
+
+// Normalized humanoid axes (VRM 1.0, model faces +Z, its left is +X):
+//  arms hang down = upperArm z: L -1.25 / R +1.25 ; legs forward = upperLeg x: -1.4
+function buildProceduralClips(): MateClipData[] {
+  const hangA: KeyPose = {
+    leftUpperArm: [0, 0.15, 0.5], rightUpperArm: [0, -0.15, -0.5],
+    leftLowerArm: [0, -0.25, 0.2], rightLowerArm: [0, 0.25, -0.2],
+    leftUpperLeg: [-0.18, 0, 0.04], rightUpperLeg: [0.12, 0, -0.04],
+    leftLowerLeg: [0.35, 0, 0], rightLowerLeg: [0.2, 0, 0],
+    spine: [0.06, 0, 0], head: [0.1, 0, 0],
+  };
+  const hangB: KeyPose = {
+    ...hangA,
+    leftUpperLeg: [0.12, 0, 0.04], rightUpperLeg: [-0.18, 0, -0.04],
+    leftLowerLeg: [0.2, 0, 0], rightLowerLeg: [0.38, 0, 0],
+  };
+  const drag = authorClip('drag', [
+    { t: 0, pose: hangA }, { t: 0.55, pose: hangB }, { t: 1.1, pose: hangA },
+  ], 1.1);
+
+  const stand: KeyPose = {
+    leftUpperArm: [0, 0, -1.2], rightUpperArm: [0, 0, 1.2],
+    leftLowerArm: [0, -0.15, 0], rightLowerArm: [0, 0.15, 0],
+  };
+  const crouch: KeyPose = {
+    ...stand,
+    spine: [0.32, 0, 0],
+    leftUpperLeg: [-0.95, 0, 0], rightUpperLeg: [-0.95, 0, 0],
+    leftLowerLeg: [1.5, 0, 0], rightLowerLeg: [1.5, 0, 0],
+    leftFoot: [-0.55, 0, 0], rightFoot: [-0.55, 0, 0],
+    leftUpperArm: [0.4, 0, -1.0], rightUpperArm: [0.4, 0, 1.0],
+  };
+  const air: KeyPose = {
+    spine: [-0.1, 0, 0],
+    leftUpperArm: [0, 0, 0.6], rightUpperArm: [0, 0, -0.6],
+    leftLowerArm: [0, -0.3, 0], rightLowerArm: [0, 0.3, 0],
+    leftUpperLeg: [-0.5, 0, 0], rightUpperLeg: [-0.2, 0, 0],
+    leftLowerLeg: [0.9, 0, 0], rightLowerLeg: [0.5, 0, 0],
+  };
+  const jump = authorClip('jump', [
+    { t: 0, pose: stand, hipsY: 0 },
+    { t: 0.16, pose: crouch, hipsY: -0.22 },
+    { t: 0.36, pose: air, hipsY: 0.02 },
+    { t: 0.62, pose: crouch, hipsY: -0.18 },
+    { t: 0.85, pose: stand, hipsY: 0 },
+  ], 0.85);
+
+  const reach: KeyPose = {
+    spine: [-0.12, 0, 0], chest: [-0.1, 0, 0], head: [-0.25, 0, 0.08],
+    leftUpperArm: [0, 0, 1.25], rightUpperArm: [0, 0, -1.25],
+    leftLowerArm: [0, -0.5, 0], rightLowerArm: [0, 0.5, 0],
+  };
+  const stretch = authorClip('stretch', [
+    { t: 0, pose: stand }, { t: 0.7, pose: reach }, { t: 1.6, pose: reach },
+    { t: 2.3, pose: stand },
+  ], 2.3);
+
+  return [drag, jump, stretch];
+}
+
+/* ------------------------------------------------------------------ */
+/* Bind clip data to a concrete model                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Creates a THREE.AnimationClip targeting the model's normalized humanoid bones.
+ * metaVersion '0' (VRM 0.x) mirrors X/Z exactly like @pixiv/three-vrm-animation does.
+ */
+export function bindMateClip(data: MateClipData, humanoid: VRMHumanoid, metaVersion: '0' | '1'): THREE.AnimationClip {
+  const tracks: THREE.KeyframeTrack[] = [];
+  const flip = metaVersion === '0';
+  data.rotations.forEach((tr, bone) => {
+    const node = humanoid.getNormalizedBoneNode(bone);
+    if (!node) return;
+    const values = flip ? tr.values.map((v, i) => (i % 2 === 0 ? -v : v)) : tr.values;
+    tracks.push(new THREE.QuaternionKeyframeTrack(`${node.name}.quaternion`, tr.times, values));
+  });
+  if (data.hips) {
+    const node = humanoid.getNormalizedBoneNode('hips');
+    const rest = humanoid.normalizedRestPose.hips?.position;
+    if (node && rest) {
+      const restY = rest[1];
+      const values = new Float32Array(data.hips.values.length);
+      if (data.hipsRelative) {
+        const s = restY; // offsets are in "hips heights"
+        for (let i = 0; i < values.length; i += 3) {
+          values[i] = rest[0];
+          values[i + 1] = restY + data.hips.values[i + 1] * s;
+          values[i + 2] = rest[2];
+        }
+      } else {
+        const scale = restY / (data.restHipsY || 1);
+        for (let i = 0; i < values.length; i++) {
+          const v = data.hips.values[i] * scale;
+          values[i] = flip && i % 3 !== 1 ? -v : v;
+        }
+      }
+      tracks.push(new THREE.VectorKeyframeTrack(`${node.name}.position`, data.hips.times, values));
+    }
+  }
+  return new THREE.AnimationClip(data.id, data.duration, tracks);
+}

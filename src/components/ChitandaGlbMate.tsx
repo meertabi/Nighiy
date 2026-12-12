@@ -6,9 +6,11 @@ import React, {
 } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { isPerfLite, shouldYieldToScroll } from '../lib/perf.ts';
+import { detectHumanoidRig, type DetectedRig, type RigBoneInput, type RigSlot } from '../lib/buddyRig.ts';
 import {
   DEFAULT_BUDDY_POSE,
   type BadgeMode,
@@ -25,6 +27,12 @@ export interface GlbModelReport {
   staticPoseClips: string[];
   usableMorphTargets: string[];
   ignoredDummyMorphTargets: number;
+  /** True when the model sits on the chat composer with its OWN Sit clip (floor-style sit). */
+  sitClip?: boolean;
+  /** Mate engine: seat height inside the sprite while sitting on the chat box (0 top .. 1 bottom). */
+  seatRatio?: number;
+  /** Which renderer drew the model. */
+  engine?: 'mate-vrm' | 'mate-glb' | 'legacy';
 }
 
 export interface ChitandaGlbMateProps {
@@ -35,7 +43,7 @@ export interface ChitandaGlbMateProps {
   className?: string;
 }
 
-const DEFAULT_GLB_URL = '/buddy/Chibi_catgirl.glb';
+const DEFAULT_GLB_URL = '/buddy/neziko.glb';
 const CACHE_STORAGE_NAME = 'p2p-buddy-glb-v1';
 
 const glbCache = new Map<string, Promise<GLTF>>();
@@ -87,6 +95,8 @@ function loadGlbCached(url: string): Promise<GLTF> {
 
   const promise = (async () => {
     const loader = new GLTFLoader();
+    // neziko.glb is meshopt-compressed (EXT_meshopt_compression); decoder is bundled inside `three`.
+    loader.setMeshoptDecoder(MeshoptDecoder);
     try {
       const buffer = await fetchGlbBufferWithCache(url);
       return await new Promise<GLTF>((resolve, reject) => {
@@ -148,11 +158,73 @@ function classifyAnimationClip(name: string): ClipBucket | null {
 interface MorphBinding {
   mesh: THREE.Mesh;
   index: number;
-  kind: 'blinkL' | 'blinkR' | 'blink' | 'happy' | 'surprised' | 'mouthOpen';
+  kind:
+    | 'blinkL'
+    | 'blinkR'
+    | 'blink'
+    | 'happy'
+    | 'surprised'
+    | 'mouthOpen'
+    | 'laugh'
+    | 'winkSmileL'
+    | 'winkSmileR'
+    | 'browAngry'
+    | 'browSad'
+    | 'shock'
+    | 'xEyes';
+}
+
+/** Exact face-morph names baked into /buddy/neziko.glb (eye shapes swap, so only one eye shape at a time). */
+const EXACT_MORPH_KINDS: Record<string, MorphBinding['kind']> = {
+  blink: 'blink',
+  blink_L: 'blinkL',
+  blink_R: 'blinkR',
+  eyes_happy: 'happy',
+  eyes_surprised: 'surprised',
+  eyes_laugh: 'laugh',
+  wink_smile_L: 'winkSmileL',
+  wink_smile_R: 'winkSmileR',
+  brows_angry: 'browAngry',
+  brows_sad: 'browSad',
+  eyes_shock: 'shock',
+  eyes_xx: 'xEyes',
+};
+
+type EyeShapeKind = 'happy' | 'surprised' | 'laugh' | 'winkSmileL' | 'winkSmileR' | 'shock' | 'xEyes' | 'closed';
+
+/** Expression -> (eye shape, brow shape) for models with a rich anime face (Neziko). */
+function richFaceFor(expr: string): { eye: EyeShapeKind | null; brow: 'browAngry' | 'browSad' | null } {
+  switch (expr) {
+    case 'happy':
+    case 'pet':
+    case 'blush':
+      return { eye: 'happy', brow: null };
+    case 'love':
+    case 'excited':
+      return { eye: 'laugh', brow: null };
+    case 'flirt':
+      return { eye: 'winkSmileL', brow: null };
+    case 'secret':
+      return { eye: 'winkSmileR', brow: null };
+    case 'flustered':
+      return { eye: 'shock', brow: null };
+    case 'cry':
+      return { eye: 'xEyes', brow: 'browSad' };
+    case 'sad':
+      return { eye: null, brow: 'browSad' };
+    case 'angry':
+    case 'pout':
+      return { eye: null, brow: 'browAngry' };
+    case 'sleeping':
+      return { eye: 'closed', brow: null };
+    default:
+      return { eye: null, brow: null };
+  }
 }
 
 function classifyMorphTarget(name: string): MorphBinding['kind'] | null {
   if (!name || /^v_none/i.test(name)) return null;
+  if (Object.prototype.hasOwnProperty.call(EXACT_MORPH_KINDS, name)) return EXACT_MORPH_KINDS[name];
   const n = name.toLowerCase();
   if (/blink.*l|wink.*l|eye.*close.*l/.test(n)) return 'blinkL';
   if (/blink.*r|wink.*r|eye.*close.*r/.test(n)) return 'blinkR';
@@ -165,6 +237,7 @@ function classifyMorphTarget(name: string): MorphBinding['kind'] | null {
 
 interface CalibratedBone {
   bone: THREE.Bone;
+  restPos: THREE.Vector3;
   restLocalQ: THREE.Quaternion;
   restWorldQInv: THREE.Quaternion;
   restWorldQ: THREE.Quaternion;
@@ -195,6 +268,32 @@ interface RigSkeleton {
   eyeR?: CalibratedBone;
   hairL: CalibratedBone[];
   hairR: CalibratedBone[];
+  /** World-up expressed in the hip's parent space (models whose hip bone is not at local y=0). */
+  hipUpLocal?: THREE.Vector3;
+  /** Converts the procedural hip drop (tuned for a ~0.75 hip height) to this model's units. */
+  hipDropScale?: number;
+}
+
+/** Bone lookup that ignores the punctuation GLTFLoader strips from node names (e.g. "upper_arm.L_028"). */
+function normBoneName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function findBone(bones: Map<string, THREE.Bone>, name: string): THREE.Bone | undefined {
+  const direct = bones.get(name);
+  if (direct) return direct;
+  const want = normBoneName(name);
+  for (const [k, b] of bones) {
+    if (normBoneName(k) === want) return b;
+  }
+  return undefined;
+}
+
+interface BoneRestSnapshot {
+  bone: THREE.Bone;
+  pos: THREE.Vector3;
+  quat: THREE.Quaternion;
+  scale: THREE.Vector3;
 }
 
 // Reusable scratch math objects (zero GC churn inside render loop)
@@ -243,11 +342,12 @@ function alignBoneSegment(
 
 function captureCalibratedBone(bone: THREE.Bone | undefined): CalibratedBone | undefined {
   if (!bone) return undefined;
+  const restPos = bone.position.clone();
   const restLocalQ = bone.quaternion.clone();
   const restWorldQ = new THREE.Quaternion();
   bone.getWorldQuaternion(restWorldQ);
   const restWorldQInv = restWorldQ.clone().invert();
-  return { bone, restLocalQ, restWorldQ, restWorldQInv };
+  return { bone, restPos, restLocalQ, restWorldQ, restWorldQInv };
 }
 
 function applyCharacterRotation(
@@ -278,7 +378,7 @@ function applyCharacterRotation(
 }
 
 /**
- * Lazy-loaded Three.js + GLTFLoader 3D Companion renderer for `/buddy/Chibi_catgirl.glb`.
+ * Lazy-loaded Three.js + GLTFLoader 3D Companion renderer for `/buddy/neziko.glb` (Chibi Neziko).
  * Drives natural procedural skeletal animation across all 45 Rigify deform + hair bones,
  * supports blinking, eye-tracking, hair physics, reduced rendering when hidden/idle, and reactive badges.
  */
@@ -463,8 +563,20 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       let activeAction: THREE.AnimationAction | null = null;
       const bucketActions = new Map<ClipBucket, THREE.AnimationAction>();
       const morphBindings: MorphBinding[] = [];
+      let richFace = false;
       let rig: RigSkeleton | null = null;
       let hasDynamicClip = false;
+      // Neziko: procedural bones by default, her OWN 'Run' / 'Sit' clips only for run / sit.
+      let hybridClips = false;
+      let clipMode = false;
+      const restSnapshot: BoneRestSnapshot[] = [];
+      const restoreRestPose = () => {
+        for (const r of restSnapshot) {
+          r.bone.position.copy(r.pos);
+          r.bone.quaternion.copy(r.quat);
+          r.bone.scale.copy(r.scale);
+        }
+      };
       let lastAppliedBehavior = '';
       let smoothYaw = 0;
 
@@ -498,6 +610,32 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       };
 
       const switchActionForBehavior = (behavior: string) => {
+        if (hybridClips) {
+          // Own clips only (never borrowed from another model). Sitting on the chat composer
+          // (ledgeSit) uses the model's own Sit clip; running to the composer uses Walk or Run.
+          let bucket: ClipBucket | null = null;
+          if (behavior === 'run') bucket = 'run';
+          else if (behavior === 'sit' || behavior === 'sleep' || behavior === 'ledgeSit') bucket = 'sit';
+          else if (behavior === 'approachComposer') bucket = bucketActions.has('walk') ? 'walk' : 'run';
+          else if (behavior === 'walk' && bucketActions.has('walk')) bucket = 'walk';
+          else if (behavior === 'idle' && bucketActions.has('idle')) bucket = 'idle';
+          const clipAction = bucket ? bucketActions.get(bucket) : undefined;
+          if (clipAction) {
+            if (clipAction !== activeAction) {
+              activeAction?.stop();
+              restoreRestPose();
+              clipAction.reset().play();
+              activeAction = clipAction;
+            }
+            clipMode = true;
+          } else if (clipMode) {
+            activeAction?.stop();
+            activeAction = null;
+            clipMode = false;
+            restoreRestPose();
+          }
+          return;
+        }
         if (!hasDynamicClip || (!activeAction && bucketActions.size === 0)) return;
         let bucket: ClipBucket = 'idle';
         if (behavior === 'walk' || behavior === 'approachComposer' || behavior === 'edgePeek') {
@@ -707,7 +845,13 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
 
         // Apply calibrated transforms cleanly
         if (rig.hip) {
-          rig.hip.bone.position.y = hipDropY;
+          if (rig.hipUpLocal) {
+            rig.hip.bone.position
+              .copy(rig.hip.restPos)
+              .addScaledVector(rig.hipUpLocal, hipDropY * (rig.hipDropScale ?? 1));
+          } else {
+            rig.hip.bone.position.y = hipDropY;
+          }
           applyCharacterRotation(rig.hip, hipPitch, 0, 0);
         }
         applyCharacterRotation(rig.spineLow, spinePitch * 0.35, spineYaw * 0.4, spineRoll * 0.4);
@@ -815,8 +959,14 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
           dirtyRef.current = true;
         }
 
-        if (mixer && hasDynamicClip) {
+        if (mixer && (hasDynamicClip || clipMode)) {
           mixer.update(dt);
+          if (clipMode && behavior === 'sleep' && rig) {
+            // Neziko dozes off sitting: gentle head droop on top of her own Sit clip.
+            const doze = Math.sin(pose.windTime * 1.6) * 0.03;
+            applyCharacterRotation(rig.neck, 0.12 + doze, 0, 0.1);
+            applyCharacterRotation(rig.head, 0.2 + doze, 0, 0.22);
+          }
         } else {
           applyProceduralSkeleton(pose, behavior, dt);
         }
@@ -844,7 +994,37 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
           shadowMesh.position.x = actorRoot.position.x;
         }
 
-        if (morphBindings.length > 0) {
+        if (morphBindings.length > 0 && richFace) {
+          // Neziko: eye shapes replace the eyes, so exactly one eye shape (or blink) at a time.
+          const face = richFaceFor(pose.expression);
+          const eye = face.eye;
+          for (const mb of morphBindings) {
+            const influences = mb.mesh.morphTargetInfluences;
+            if (!influences) continue;
+            let val = 0;
+            switch (mb.kind) {
+              case 'blink':
+                val = eye === 'closed' ? 1 : eye ? 0 : Math.min(pose.blinkL, pose.blinkR) > 0.55 ? 1 : 0;
+                break;
+              case 'blinkL':
+                val = !eye && pose.blinkL > 0.55 && pose.blinkR <= 0.55 ? 1 : 0;
+                break;
+              case 'blinkR':
+                val = !eye && pose.blinkR > 0.55 && pose.blinkL <= 0.55 ? 1 : 0;
+                break;
+              case 'browAngry':
+              case 'browSad':
+                val = face.brow === mb.kind ? 1 : 0;
+                break;
+              case 'mouthOpen':
+                val = 0;
+                break;
+              default:
+                val = eye === mb.kind ? 1 : 0;
+            }
+            influences[mb.index] = val;
+          }
+        } else if (morphBindings.length > 0) {
           for (const mb of morphBindings) {
             const influences = mb.mesh.morphTargetInfluences;
             if (!influences) continue;
@@ -944,10 +1124,72 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
             }
           });
 
+          richFace = morphBindings.some((mb) => mb.kind === 'laugh' || mb.kind === 'xEyes');
+          const isNezikoRig =
+            Boolean(findBone(bonesByName, 'Hips_01')) && Boolean(findBone(bonesByName, 'upper_arm.L_028'));
+          const isCatgirlRig = Boolean(bonesByName.get('DEF-upper_arm.L_0217'));
+
+          // Admin-added models: auto-detect a humanoid skeleton from the RAW glTF node names
+          // (GLTFLoader strips '.' and ':' from Object3D names, which would lose the .L/.R sides).
+          const boneByRaw = new Map<string, THREE.Bone>();
+          let genericRig: DetectedRig | null = null;
+          if (!isNezikoRig && !isCatgirlRig) {
+            const rawBySanitized = new Map<string, string>();
+            const jsonNodes = ((gltf.parser as unknown as { json?: { nodes?: Array<{ name?: string }> } }).json
+              ?.nodes || []) as Array<{ name?: string }>;
+            jsonNodes.forEach((n) => {
+              if (n && typeof n.name === 'string' && n.name) {
+                const key = THREE.PropertyBinding.sanitizeNodeName(n.name);
+                if (!rawBySanitized.has(key)) rawBySanitized.set(key, n.name);
+              }
+            });
+            const inputs: RigBoneInput[] = [];
+            bonesByName.forEach((bone, name) => {
+              let depth = 0;
+              let p = bone.parent;
+              while (p && (p as THREE.Bone).isBone) {
+                depth += 1;
+                p = p.parent;
+              }
+              const raw = rawBySanitized.get(name) || name;
+              if (!boneByRaw.has(raw)) boneByRaw.set(raw, bone);
+              inputs.push({ rawName: raw, depth });
+            });
+            genericRig = detectHumanoidRig(inputs);
+          }
+          const useHybridRig = isNezikoRig || Boolean(genericRig);
+
           const clips = gltf.animations || [];
           const animatedClips: string[] = [];
           const staticPoseClips: string[] = [];
-          if (clips.length > 0) {
+          if (useHybridRig) {
+            // Only the model's OWN clips (run / sit, plus walk / idle if it has them).
+            // Everything else = procedural bones. Never mixes animations from other models.
+            mixer = new THREE.AnimationMixer(model);
+            // Prefer plain clips (e.g. "Unarmed_Run") over weapon / combat variants of the same bucket.
+            const combatClip = /sword|attack|weapon|gun|rifle|pistol|spear|shield|defeat|getup|death|die/i;
+            const orderedClips = [...clips].sort(
+              (a, b) => Number(combatClip.test(a.name)) - Number(combatClip.test(b.name))
+            );
+            orderedClips.forEach((clip) => {
+              if (clip.duration <= 0.05) {
+                staticPoseClips.push(clip.name);
+                return;
+              }
+              animatedClips.push(clip.name);
+              const bucket = classifyAnimationClip(clip.name);
+              if (
+                (bucket === 'run' || bucket === 'sit' || bucket === 'walk' || bucket === 'idle') &&
+                !bucketActions.has(bucket)
+              ) {
+                const act = mixer!.clipAction(clip);
+                act.loop = THREE.LoopRepeat;
+                bucketActions.set(bucket, act);
+              }
+            });
+            hybridClips = bucketActions.size > 0;
+            hasDynamicClip = false;
+          } else if (clips.length > 0) {
             mixer = new THREE.AnimationMixer(model);
             clips.forEach((clip) => {
               if (clip.duration > 0.05) {
@@ -1031,8 +1273,127 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
 
           orientPivot.updateMatrixWorld(true);
 
-          // Calibrate asymmetric rest arms from T-pose into natural symmetric relaxed posture
-          if (!hasDynamicClip) {
+          if (useHybridRig) {
+            const NEZIKO_SLOTS: Partial<Record<RigSlot, string>> = {
+              hip: 'Hips_01',
+              spineLow: 'Spine_02',
+              chest: 'Chest_03',
+              neck: 'Neck_04',
+              head: 'Head_05',
+              shoulderL: 'shoulder.L_027',
+              upperArmL: 'upper_arm.L_028',
+              forearmL: 'forearm.L_029',
+              handL: 'hand.L_030',
+              shoulderR: 'shoulder.R_00',
+              upperArmR: 'upper_arm.R_046',
+              forearmR: 'forearm.R_047',
+              handR: 'hand.R_048',
+              thighL: 'thigh.L_071',
+              shinL: 'shin.L_072',
+              footL: 'foot.L_073',
+              thighR: 'thigh.R_074',
+              shinR: 'shin.R_075',
+              footR: 'foot.R_076',
+            };
+            const sb = (slot: RigSlot): THREE.Bone | undefined => {
+              if (isNezikoRig) {
+                const n = NEZIKO_SLOTS[slot];
+                return n ? findBone(bonesByName, n) : undefined;
+              }
+              const raw = genericRig?.slots[slot];
+              return raw ? boneByRaw.get(raw) : undefined;
+            };
+
+            // Arms rest in T-pose: bring them down beside the body (Neziko: beside the big kimono sleeves).
+            const hipBone = sb('hip');
+            const sideSign = (b: THREE.Bone | undefined, fallback: number) => {
+              if (!b || !hipBone) return fallback;
+              const a = new THREE.Vector3();
+              const h = new THREE.Vector3();
+              b.getWorldPosition(a);
+              hipBone.getWorldPosition(h);
+              const dx = a.x - h.x;
+              return Math.abs(dx) < 1e-5 ? fallback : Math.sign(dx);
+            };
+            const uL = sb('upperArmL');
+            const fL = sb('forearmL');
+            const hL = sb('handL');
+            const uR = sb('upperArmR');
+            const fR = sb('forearmR');
+            const hR = sb('handR');
+            const sL = sideSign(uL, 1);
+            const sR = sideSign(uR, -1);
+            const upperX = isNezikoRig ? 0.5 : 0.32;
+            const upperY = isNezikoRig ? -0.86 : -0.94;
+            const lowerX = isNezikoRig ? 0.3 : 0.16;
+            const lowerY = isNezikoRig ? -0.92 : -0.96;
+            alignBoneSegment(orientPivot, uL, fL, new THREE.Vector3(upperX * sL, upperY, 0.08));
+            if (hL) alignBoneSegment(orientPivot, fL, hL, new THREE.Vector3(lowerX * sL, lowerY, isNezikoRig ? 0.25 : 0.22));
+            alignBoneSegment(orientPivot, uR, fR, new THREE.Vector3(upperX * sR, upperY, 0.08));
+            if (hR) alignBoneSegment(orientPivot, fR, hR, new THREE.Vector3(lowerX * sR, lowerY, isNezikoRig ? 0.25 : 0.22));
+            orientPivot.updateMatrixWorld(true);
+
+            const capS = (slot: RigSlot) => captureCalibratedBone(sb(slot));
+            const hipCb = capS('hip');
+            let hipUpLocal: THREE.Vector3 | undefined;
+            let hipDropScale = 0.25;
+            if (hipCb && hipCb.bone.parent) {
+              const parentQ = new THREE.Quaternion();
+              hipCb.bone.parent.getWorldQuaternion(parentQ);
+              hipUpLocal = new THREE.Vector3(0, 1, 0).applyQuaternion(parentQ.invert()).normalize();
+              const hipWorld = new THREE.Vector3();
+              hipCb.bone.getWorldPosition(hipWorld);
+              const modelScale = Math.max(1e-6, model.scale.y);
+              const hipHeightModelUnits = Math.max(0.01, (hipWorld.y - actorRoot.position.y) / modelScale);
+              hipDropScale = hipHeightModelUnits / 0.75;
+            }
+            const hairCaps = (names: string[], useRaw: boolean) =>
+              names
+                .map((n) => captureCalibratedBone(useRaw ? boneByRaw.get(n) : findBone(bonesByName, n)))
+                .filter((x): x is CalibratedBone => Boolean(x));
+            rig = {
+              hip: hipCb,
+              spineLow: capS('spineLow'),
+              spineMid: capS('spineMid'),
+              chest: capS('chest'),
+              neck: capS('neck'),
+              head: capS('head'),
+              shoulderL: capS('shoulderL'),
+              upperArmL: capS('upperArmL'),
+              forearmL: capS('forearmL'),
+              handL: capS('handL'),
+              shoulderR: capS('shoulderR'),
+              upperArmR: capS('upperArmR'),
+              forearmR: capS('forearmR'),
+              handR: capS('handR'),
+              thighL: capS('thighL'),
+              shinL: capS('shinL'),
+              footL: capS('footL'),
+              thighR: capS('thighR'),
+              shinR: capS('shinR'),
+              footR: capS('footR'),
+              hairL: isNezikoRig
+                ? hairCaps(['Hair_L.001_017', 'Hair_L.002_018'], false)
+                : hairCaps(genericRig?.hairL || [], true),
+              hairR: isNezikoRig
+                ? hairCaps(['Hair_R.001_025', 'Hair_R.002_026'], false)
+                : hairCaps(genericRig?.hairR || [], true),
+              hipUpLocal,
+              hipDropScale,
+            };
+            model.traverse((obj) => {
+              if ((obj as THREE.Bone).isBone) {
+                const b = obj as THREE.Bone;
+                restSnapshot.push({
+                  bone: b,
+                  pos: b.position.clone(),
+                  quat: b.quaternion.clone(),
+                  scale: b.scale.clone(),
+                });
+              }
+            });
+          } else if (!hasDynamicClip) {
+            // Calibrate asymmetric rest arms from T-pose into natural symmetric relaxed posture
             const uL = bonesByName.get('DEF-upper_arm.L_0217');
             const fL = bonesByName.get('DEF-forearm.L_0219');
             const hL = bonesByName.get('DEF-hand.L_0221');
@@ -1108,6 +1469,7 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
             staticPoseClips,
             usableMorphTargets: Array.from(usableMorphTargetsSet),
             ignoredDummyMorphTargets,
+            sitClip: hybridClips && bucketActions.has('sit'),
           });
         })
         .catch((err) => {

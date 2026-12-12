@@ -1,0 +1,153 @@
+import { useEffect, useState } from 'react';
+import { apiRequest } from './api.ts';
+
+/**
+ * Client side of the P2P Buddy model catalog.
+ * Nezuko (/buddy/neziko.glb) is the free default for everyone. Extra models are unlocked
+ * with public redeem codes (Settings → Buddy Model) and their .glb is only downloaded
+ * when the user actually selects that model.
+ */
+
+export const DEFAULT_BUDDY_MODEL_ID = 'neziko';
+export const DEFAULT_BUDDY_MODEL_URL = '/buddy/neziko.glb';
+
+export interface BuddyModelItem {
+  id: string;
+  name: string;
+  description: string;
+  url: string;
+  sizeBytes: number;
+  isDefault: boolean;
+  isFree: boolean;
+  unlocked: boolean;
+}
+
+export interface BuddyModelsState {
+  models: BuddyModelItem[];
+  selectedId: string;
+}
+
+export interface RedeemResult extends BuddyModelsState {
+  unlockedIds: string[];
+  message: string;
+}
+
+interface SelectedModel {
+  id: string;
+  url: string;
+  name: string;
+}
+
+const STORAGE_KEY = 'p2p_buddy_model_v1';
+const DEFAULT_SELECTED: SelectedModel = { id: DEFAULT_BUDDY_MODEL_ID, url: DEFAULT_BUDDY_MODEL_URL, name: 'Nezuko' };
+
+const listeners = new Set<(m: SelectedModel) => void>();
+let current: SelectedModel = loadSelected();
+let syncedOnce = false;
+
+function loadSelected(): SelectedModel {
+  if (typeof window === 'undefined') return DEFAULT_SELECTED;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_SELECTED;
+    const parsed = JSON.parse(raw) as Partial<SelectedModel>;
+    if (
+      typeof parsed.id === 'string' &&
+      typeof parsed.url === 'string' &&
+      (parsed.url === DEFAULT_BUDDY_MODEL_URL || parsed.url.startsWith('/buddy/models/'))
+    ) {
+      return { id: parsed.id, url: parsed.url, name: typeof parsed.name === 'string' ? parsed.name : '' };
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_SELECTED;
+}
+
+function setSelected(next: SelectedModel): void {
+  if (next.id === current.id && next.url === current.url) return;
+  current = next;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore quota errors
+  }
+  listeners.forEach((fn) => fn(next));
+}
+
+/** Applies a server state (selected model must be unlocked, otherwise falls back to Nezuko). */
+export function applyBuddyModelsState(state: BuddyModelsState): void {
+  const sel = state.models.find((m) => m.id === state.selectedId && m.unlocked);
+  setSelected(sel ? { id: sel.id, url: sel.url, name: sel.name } : DEFAULT_SELECTED);
+}
+
+export async function fetchBuddyModels(): Promise<BuddyModelsState> {
+  const state = await apiRequest<BuddyModelsState>('/buddy/models/me');
+  applyBuddyModelsState(state);
+  return state;
+}
+
+export async function redeemBuddyModelCode(code: string): Promise<RedeemResult> {
+  const res = await apiRequest<RedeemResult>('/buddy/models/redeem', {
+    method: 'POST',
+    body: JSON.stringify({ code }),
+  });
+  applyBuddyModelsState(res);
+  return res;
+}
+
+export async function selectBuddyModel(modelId: string): Promise<BuddyModelsState> {
+  const res = await apiRequest<BuddyModelsState>('/buddy/models/select', {
+    method: 'POST',
+    body: JSON.stringify({ modelId }),
+  });
+  applyBuddyModelsState(res);
+  return res;
+}
+
+/** Selected model URL for the 3D buddy. Syncs with the server once per session (after login). */
+export function useSelectedBuddyModelUrl(enabled = true): string {
+  const [url, setUrl] = useState<string>(current.url);
+  useEffect(() => {
+    const fn = (m: SelectedModel) => setUrl(m.url);
+    listeners.add(fn);
+    setUrl(current.url);
+    if (enabled && !syncedOnce) {
+      syncedOnce = true;
+      // Idle-time sync so it never competes with first paint.
+      const run = () => {
+        void fetchBuddyModels().catch(() => {
+          syncedOnce = false;
+        });
+      };
+      const ric = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number })
+        .requestIdleCallback;
+      if (typeof ric === 'function') ric(run, { timeout: 4000 });
+      else window.setTimeout(run, 1500);
+    }
+    return () => {
+      listeners.delete(fn);
+    };
+  }, [enabled]);
+  return url;
+}
+
+/** Display name of the selected buddy model (for the Settings row). */
+export function useSelectedBuddyModelName(): string {
+  const [name, setName] = useState<string>(current.name || 'Nezuko');
+  useEffect(() => {
+    const fn = (m: SelectedModel) => setName(m.name || 'Nezuko');
+    listeners.add(fn);
+    setName(current.name || 'Nezuko');
+    return () => {
+      listeners.delete(fn);
+    };
+  }, []);
+  return name;
+}
+
+export function formatModelSize(bytes: number): string {
+  if (!bytes) return '';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}

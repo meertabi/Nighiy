@@ -46,6 +46,7 @@ import { useToast } from '../context/ToastContext.tsx';
 import { formatFileSize } from '../lib/validation.ts';
 import { AdminAppReleasesTab } from '../components/AdminAppReleasesTab.tsx';
 import { AdminExclusivesTab } from '../components/AdminExclusivesTab.tsx';
+import { AdminBuddyModelsTab } from '../components/AdminBuddyModelsTab.tsx';
 import { AdminTranslateCodesTab } from '../components/AdminTranslateCodesTab.tsx';
 import { AdminTranslationEnginesTab } from '../components/AdminTranslationEnginesTab.tsx';
 import { AdminApiKeysTab } from '../components/AdminApiKeysTab.tsx';
@@ -375,6 +376,7 @@ type AdminTab =
   | 'calling'
   | 'realtime'
   | 'exclusives'
+  | 'buddies'
   | 'translate'
   | 'engines'
   | 'apikeys'
@@ -1117,6 +1119,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 { id: 'calling', label: 'Calling Settings', icon: PhoneCall },
                 { id: 'realtime', label: 'Realtime Messaging', icon: Wifi },
                 { id: 'exclusives', label: 'P2P Exclusives', icon: Sparkles },
+                { id: 'buddies', label: 'Buddy Models', icon: Sparkles },
                 { id: 'translate', label: 'AI Translate Codes', icon: BookOpen },
                 { id: 'engines', label: 'Translation Engines', icon: Cpu },
                 { id: 'apikeys', label: 'API Keys & Secrets', icon: KeyRound },
@@ -1146,6 +1149,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         </div>
 
         {tab === 'exclusives' && <AdminExclusivesTab />}
+        {tab === 'buddies' && <AdminBuddyModelsTab />}
         {tab === 'translate' && <AdminTranslateCodesTab />}
         {tab === 'engines' && <AdminTranslationEnginesTab onSwitchToApiKeys={() => setTab('apikeys')} />}
         {tab === 'apikeys' && <AdminApiKeysTab />}

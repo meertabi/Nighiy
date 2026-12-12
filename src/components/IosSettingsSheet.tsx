@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Eye,
   EyeOff,
+  Gift,
   Info,
   LogOut,
   Moon,
@@ -26,6 +27,8 @@ import type { BuddyAnimationFrequency, BuddyPrefs } from '../lib/p2pBuddyPrefs.t
 import { Avatar } from './Avatar.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
+import { BuddyModelsSheet } from './BuddyModelsSheet.tsx';
+import { useSelectedBuddyModelName } from '../lib/buddyModels.ts';
 
 interface IosSettingsSheetProps {
   open: boolean;
@@ -99,6 +102,13 @@ export function IosSettingsSheet({
 
   const activityLabel = (freq: BuddyAnimationFrequency) =>
     freq === 'normal' ? 'Medium' : freq === 'lively' ? 'Lively' : 'Low';
+
+  // Buddy Model picker + Redeem Code (Nezuko is free for everyone).
+  const [buddyModelsOpen, setBuddyModelsOpen] = useState<false | 'models' | 'redeem'>(false);
+  const buddyModelName = useSelectedBuddyModelName();
+  useEffect(() => {
+    if (!open) setBuddyModelsOpen(false);
+  }, [open]);
 
   return (
     <AnimatePresence>
@@ -342,7 +352,7 @@ export function IosSettingsSheet({
               )}
 
               {/* P2P Buddy – Miko */}
-              {buddyFeatureEnabled && matches('buddy miko 3d companion mate sound activity') && (
+              {buddyFeatureEnabled && matches('buddy miko 3d companion mate sound activity model redeem code nezuko unlock') && (
                 <div className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.05] dark:border-white/[0.08] divide-y divide-black/[0.06] dark:divide-white/[0.07] overflow-hidden">
                   <button
                     type="button"
@@ -417,6 +427,33 @@ export function IosSettingsSheet({
                       </button>
                     </>
                   )}
+
+                  <button
+                    type="button"
+                    onClick={() => setBuddyModelsOpen('models')}
+                    className="w-full px-4 py-3 flex items-center justify-between gap-3 hover:bg-black/[0.02] dark:hover:bg-white/[0.04] text-left min-h-[46px]"
+                  >
+                    <span className="flex items-center gap-3 text-sm">
+                      <Sparkles className="w-4 h-4 text-[#21C063]" />
+                      Buddy Model
+                    </span>
+                    <span className="flex items-center gap-1 text-xs font-medium text-[#1DA855] dark:text-[#25D366]">
+                      {buddyModelName}
+                      <ChevronRight className="w-4 h-4 text-slate-400 dark:text-zinc-500" />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setBuddyModelsOpen('redeem')}
+                    className="w-full px-4 py-3 flex items-center justify-between gap-3 hover:bg-black/[0.02] dark:hover:bg-white/[0.04] text-left min-h-[46px]"
+                  >
+                    <span className="flex items-center gap-3 text-sm">
+                      <Gift className="w-4 h-4 text-[#21C063]" />
+                      Redeem Code
+                    </span>
+                    <ChevronRight className="w-4 h-4 text-slate-400 dark:text-zinc-500" />
+                  </button>
                 </div>
               )}
 
@@ -487,6 +524,11 @@ export function IosSettingsSheet({
               )}
             </div>
           </motion.div>
+          <BuddyModelsSheet
+            open={Boolean(buddyModelsOpen)}
+            focusRedeem={buddyModelsOpen === 'redeem'}
+            onClose={() => setBuddyModelsOpen(false)}
+          />
         </motion.div>
       )}
     </AnimatePresence>

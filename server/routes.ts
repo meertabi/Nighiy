@@ -140,6 +140,18 @@ import {
   restoreMissingDefaultExclusives,
   updateExclusiveEmojiAdmin,
 } from './exclusives.ts';
+import {
+  adminCreateBuddyCode,
+  adminDeleteBuddyCode,
+  adminDeleteBuddyModel,
+  adminListBuddy,
+  adminSaveBuddyModel,
+  adminUpdateBuddyCode,
+  ensureBuddyHydrated,
+  getUserBuddyState,
+  redeemBuddyCode,
+  selectUserBuddyModel,
+} from './buddyModels.ts';
 import { isUserOnline, onlineUserIds, sendToUser } from './ws.ts';
 import {
   COMPANION_USER_ID,
@@ -196,6 +208,11 @@ const uploadAvatarMemory = multer({
 const uploadExclusiveMemory = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 1024 * 1024 },
+});
+
+const uploadBuddyModelMemory = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 12 * 1024 * 1024 },
 });
 
 const uploadMemory = multer({
@@ -660,6 +677,38 @@ export function createApiRouter(): express.Router {
     }
     res.setHeader('Content-Type', asset.mimeType);
     res.send(asset.buffer);
+  });
+
+  // P2P Buddy models: Nezuko is the free default; extra models unlock with admin redeem codes.
+  router.get('/buddy/models/me', requireAuth, async (req: AuthedRequest, res) => {
+    await ensureBuddyHydrated();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getUserBuddyState(req.userId!));
+  });
+
+  router.post(
+    '/buddy/models/redeem',
+    requireAuth,
+    rateLimit('buddy_redeem', 8, 10 * 60 * 1000),
+    async (req: AuthedRequest, res) => {
+      try {
+        await ensureBuddyHydrated();
+        const { code } = (req.body || {}) as { code?: unknown };
+        res.json(redeemBuddyCode(req.userId!, typeof code === 'string' ? code : ''));
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to redeem this code.' });
+      }
+    }
+  );
+
+  router.post('/buddy/models/select', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      await ensureBuddyHydrated();
+      const { modelId } = (req.body || {}) as { modelId?: unknown };
+      res.json(selectUserBuddyModel(req.userId!, typeof modelId === 'string' ? modelId : ''));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to select this model.' });
+    }
   });
 
   // Scoped, short-lived Metered Realtime token minting (falls back cleanly to Default WebSocket)
@@ -7278,6 +7327,96 @@ export function createApiRouter(): express.Router {
   // ============================================================================
   router.use('/translate', createTranslateRouter());
   router.use('/khuljasimsim/translate', createKhuljasimsimTranslateRouter());
+
+  // ============================================================================
+  // ADMIN: P2P BUDDY MODELS + PUBLIC REDEEM CODES
+  // ============================================================================
+  router.get('/khuljasimsim/buddy-models', requireAdmin, async (_req: AuthedRequest, res) => {
+    await ensureBuddyHydrated();
+    res.json(adminListBuddy());
+  });
+
+  router.post(
+    '/khuljasimsim/buddy-models',
+    requireAdmin,
+    uploadBuddyModelMemory.single('glb'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const body = (req.body || {}) as Record<string, unknown>;
+        const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+        res.status(201).json(
+          await adminSaveBuddyModel({
+            id: str(body.id),
+            name: str(body.name),
+            description: str(body.description),
+            sourceUrl: str(body.sourceUrl),
+            fileBuffer: req.file?.buffer,
+            status: str(body.status),
+            isFree: body.isFree === undefined ? undefined : body.isFree === true || body.isFree === 'true',
+          })
+        );
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save buddy model.' });
+      }
+    }
+  );
+
+  router.patch(
+    '/khuljasimsim/buddy-models/:id',
+    requireAdmin,
+    uploadBuddyModelMemory.single('glb'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const body = (req.body || {}) as Record<string, unknown>;
+        const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+        res.json(
+          await adminSaveBuddyModel({
+            id: String(req.params.id || ''),
+            isUpdate: true,
+            name: str(body.name),
+            description: str(body.description),
+            sourceUrl: str(body.sourceUrl),
+            fileBuffer: req.file?.buffer,
+            status: str(body.status),
+            isFree: body.isFree === undefined ? undefined : body.isFree === true || body.isFree === 'true',
+            sortOrder: body.sortOrder === undefined ? undefined : Number(body.sortOrder),
+          })
+        );
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update buddy model.' });
+      }
+    }
+  );
+
+  router.delete('/khuljasimsim/buddy-models/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    res.json(await adminDeleteBuddyModel(String(req.params.id || '')));
+  });
+
+  router.post('/khuljasimsim/buddy-codes', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      res.status(201).json(
+        await adminCreateBuddyCode({
+          code: typeof body.code === 'string' ? body.code : '',
+          label: typeof body.label === 'string' ? body.label : '',
+          modelIds: body.modelIds,
+          maxUses: body.maxUses,
+          expiresInDays: body.expiresInDays,
+        })
+      );
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create code.' });
+    }
+  });
+
+  router.patch('/khuljasimsim/buddy-codes/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    const { status } = (req.body || {}) as { status?: unknown };
+    res.json(await adminUpdateBuddyCode(String(req.params.id || ''), String(status || '')));
+  });
+
+  router.delete('/khuljasimsim/buddy-codes/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    res.json(await adminDeleteBuddyCode(String(req.params.id || '')));
+  });
 
   // ============================================================================
   // ADMIN: P2P EXCLUSIVES CUSTOM INLINE EMOJI COLLECTION
