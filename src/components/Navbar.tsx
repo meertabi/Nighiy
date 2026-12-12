@@ -33,7 +33,7 @@ export function Navbar({ onNavigate, onPopToRoot, currentPath }: NavbarProps) {
   };
 
   return (
-    <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#111B21]/95 backdrop-blur-md">
+    <header className="lg-nav-glass sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#111B21]/95 backdrop-blur-md">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
         <BrandLogo size="md" onClick={handleGoHome} />
 

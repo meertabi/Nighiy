@@ -1,0 +1,122 @@
+/**
+ * Liquid Glass appearance preference.
+ *
+ * - 'auto' (default): glass is ON for capable devices, OFF for weak devices
+ *   (<= 4 CPU cores, <= 4 GB RAM, reduced motion / reduced transparency).
+ * - 'on'  : always ON.
+ * - 'off' : classic solid look (exactly the old styling).
+ *
+ * Applies classes on <html>:
+ *   lg-on       -> liquid glass materials (CSS in index.css, "LIQUID GLASS 2.0" section)
+ *   lg-refract  -> real lens refraction via SVG filter (Chromium only, auth pages only)
+ *
+ * Device-local only (localStorage). Never synced to the server.
+ */
+import { useEffect, useState } from 'react';
+
+export type LiquidGlassPref = 'auto' | 'on' | 'off';
+
+const STORAGE_KEY = 'p2p_liquid_glass';
+const CHANGE_EVENT = 'p2p-liquid-glass-change';
+
+export function getLiquidGlassPref(): LiquidGlassPref {
+  try {
+    const v = localStorage.getItem(STORAGE_KEY);
+    if (v === 'on' || v === 'off' || v === 'auto') return v;
+  } catch {
+    // ignore
+  }
+  return 'auto';
+}
+
+function isWeakDevice(): boolean {
+  try {
+    const nav = navigator as Navigator & { deviceMemory?: number };
+    const cores = typeof nav.hardwareConcurrency === 'number' ? nav.hardwareConcurrency : 8;
+    const mem = typeof nav.deviceMemory === 'number' ? nav.deviceMemory : 8;
+    if (cores <= 4 || mem <= 4) return true;
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return true;
+    if (window.matchMedia?.('(prefers-reduced-transparency: reduce)').matches) return true;
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+function supportsBackdrop(): boolean {
+  try {
+    return (
+      typeof CSS !== 'undefined' &&
+      (CSS.supports('backdrop-filter', 'blur(2px)') || CSS.supports('-webkit-backdrop-filter', 'blur(2px)'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isChromium(): boolean {
+  const ua = navigator.userAgent || '';
+  const isAppleWebKitOnly = /AppleWebKit/.test(ua) && !/Chrome\/|Chromium\/|Edg\//.test(ua);
+  if (isAppleWebKitOnly) return false; // iOS / Safari: blur glass only, no SVG refraction
+  return /Chrome\/|Chromium\/|Edg\//.test(ua);
+}
+
+export function isLiquidGlassActive(pref: LiquidGlassPref = getLiquidGlassPref()): boolean {
+  if (pref === 'off') return false;
+  if (!supportsBackdrop()) return false;
+  if (pref === 'on') return true;
+  return !isWeakDevice();
+}
+
+export function applyLiquidGlass(pref: LiquidGlassPref = getLiquidGlassPref()): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  const on = isLiquidGlassActive(pref);
+  root.classList.toggle('lg-on', on);
+  root.classList.toggle('lg-refract', on && isChromium() && !isWeakDevice());
+}
+
+export function setLiquidGlassPref(pref: LiquidGlassPref): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, pref);
+  } catch {
+    // ignore
+  }
+  applyLiquidGlass(pref);
+  try {
+    window.dispatchEvent(new CustomEvent(CHANGE_EVENT, { detail: pref }));
+  } catch {
+    // ignore
+  }
+}
+
+let initialized = false;
+/** Call once at startup (main.tsx), before the first render, to avoid a style flash. */
+export function initLiquidGlass(): void {
+  if (initialized || typeof window === 'undefined') return;
+  initialized = true;
+  applyLiquidGlass();
+  try {
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').addEventListener?.('change', () => applyLiquidGlass());
+  } catch {
+    // ignore
+  }
+  window.addEventListener('storage', (e) => {
+    if (e.key === STORAGE_KEY) applyLiquidGlass();
+  });
+}
+
+/** React hook for the settings UI. */
+export function useLiquidGlassPref(): [LiquidGlassPref, (p: LiquidGlassPref) => void, boolean] {
+  const [pref, setPref] = useState<LiquidGlassPref>(() => getLiquidGlassPref());
+  const [active, setActive] = useState<boolean>(() => isLiquidGlassActive());
+  useEffect(() => {
+    const onChange = () => {
+      setPref(getLiquidGlassPref());
+      setActive(isLiquidGlassActive());
+    };
+    window.addEventListener(CHANGE_EVENT, onChange);
+    return () => window.removeEventListener(CHANGE_EVENT, onChange);
+  }, []);
+  return [pref, setLiquidGlassPref, active];
+}

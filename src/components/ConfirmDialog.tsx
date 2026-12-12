@@ -26,12 +26,12 @@ export function ConfirmDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55"
+      className="lg-dialog-scrim fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55"
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-dialog-title"
     >
-      <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#1E2A30] border border-slate-200 dark:border-slate-700 shadow-xl p-6 space-y-4">
+      <div className="lg-dialog w-full max-w-md rounded-2xl bg-white dark:bg-[#1E2A30] border border-slate-200 dark:border-slate-700 shadow-xl p-6 space-y-4">
         <div className="flex items-start gap-3">
           <div
             className={`p-2 rounded-xl shrink-0 ${

@@ -140,7 +140,7 @@ export function LiquidGlassDock({
                       damping: 33,
                       mass: 0.72,
                     }}
-                    className="absolute inset-0 rounded-full bg-black/[0.065] dark:bg-white/[0.15] border border-black/[0.06] dark:border-white/[0.2] shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]"
+                    className="lg-lens-dock absolute inset-0 rounded-full bg-black/[0.065] dark:bg-white/[0.15] border border-black/[0.06] dark:border-white/[0.2] shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]"
                   />
                 )}
 

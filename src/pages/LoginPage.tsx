@@ -4,6 +4,8 @@ import { Navbar } from '../components/Navbar.tsx';
 import { Footer } from '../components/Footer.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
+import { LiquidButton } from '../components/LiquidButton.tsx';
+import { GlassAuthBackdrop, AuthModeSwitch } from '../components/GlassAuthBackdrop.tsx';
 
 interface LoginPageProps {
   onNavigate: (
@@ -47,11 +49,14 @@ export function LoginPage({
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#0B141A] text-slate-900 dark:text-slate-100">
+    <div className="relative min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#0B141A] text-slate-900 dark:text-slate-100">
+      <GlassAuthBackdrop />
       <Navbar onNavigate={onNavigate} onPopToRoot={onPopToRoot} currentPath="/login" />
 
-      <main className="flex-1 flex items-center justify-center px-4 py-12">
-        <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 shadow-sm p-6 sm:p-8 space-y-6">
+      <main className="relative z-10 flex-1 flex items-center justify-center px-4 py-10">
+        <div className="lg-card lg-lens w-full max-w-md rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 shadow-sm p-6 sm:p-8 space-y-6">
+          <AuthModeSwitch mode="login" onNavigate={onNavigate} />
+
           <div className="space-y-1.5">
             <h1 className="text-2xl font-display font-bold text-slate-900 dark:text-white">
               Sign in to p2p chats
@@ -85,7 +90,7 @@ export function LoginPage({
                 placeholder="Your @username"
                 autoComplete="username"
                 required
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-[#00A884]"
+                className="lg-field w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-[#00A884]"
               />
             </div>
 
@@ -101,7 +106,7 @@ export function LoginPage({
                   placeholder="Enter your password"
                   autoComplete="current-password"
                   required
-                  className="w-full pl-3.5 pr-11 py-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-[#00A884]"
+                  className="lg-field w-full pl-3.5 pr-11 py-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-[#00A884]"
                 />
                 <button
                   type="button"
@@ -114,14 +119,14 @@ export function LoginPage({
               </div>
             </div>
 
-            <button
+            <LiquidButton
               type="submit"
               disabled={loading}
-              className="w-full py-2.5 px-4 rounded-xl bg-[#00A884] hover:bg-[#008f70] disabled:opacity-60 text-white text-sm font-semibold transition-colors min-h-[44px] flex items-center justify-center gap-2"
+              className="w-full !mt-6 px-4 text-[15px] min-h-[50px]"
             >
               <LogIn className="w-4 h-4" />
               {loading ? 'Signing in...' : 'Sign In'}
-            </button>
+            </LiquidButton>
           </form>
 
           <p className="text-center text-xs text-slate-600 dark:text-slate-400">

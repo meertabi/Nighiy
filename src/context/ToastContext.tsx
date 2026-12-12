@@ -40,7 +40,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
         {toasts.map((t) => (
           <div
             key={t.id}
-            className={`pointer-events-auto flex items-start gap-3 px-4 py-3 rounded-xl border shadow-lg text-sm font-medium transition-all ${
+            className={`lg-toast pointer-events-auto flex items-start gap-3 px-4 py-3 rounded-xl border shadow-lg text-sm font-medium transition-all ${
               t.variant === 'success'
                 ? 'bg-white dark:bg-[#1E2A30] border-emerald-200 dark:border-emerald-800 text-slate-900 dark:text-slate-100'
                 : t.variant === 'error'

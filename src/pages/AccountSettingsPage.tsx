@@ -56,6 +56,7 @@ import { formatFileSize } from '../lib/validation.ts';
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
 import { PWAInstallButton } from '../components/PWAInstallButton.tsx';
 import { isNativeAndroid } from '../lib/nativeAndroid.ts';
+import { LiquidGlassSettingRow } from '../components/LiquidGlassSettingRow.tsx';
 
 interface AccountSettingsPageProps {
   onNavigate: (
@@ -501,6 +502,9 @@ export function AccountSettingsPage({
                 </button>
               </div>
             </div>
+
+            {/* Liquid Glass effects (device-local) */}
+            <LiquidGlassSettingRow />
 
             {/* Installable PWA / Native App */}
             {platformStatus?.pwaInstallEnabled !== false && !isNativeAndroid() && (

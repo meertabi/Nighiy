@@ -11,7 +11,7 @@ interface FooterProps {
 
 export function Footer({ onNavigate }: FooterProps) {
   return (
-    <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21]">
+    <footer className="lg-footer-glass relative z-10 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21]">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
         <div className="space-y-2">
           <BrandLogo size="sm" onClick={() => onNavigate('/', { popToExisting: true })} />
