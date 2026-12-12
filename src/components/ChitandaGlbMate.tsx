@@ -8,6 +8,7 @@ import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { isPerfLite } from '../lib/perf.ts';
 import {
   DEFAULT_BUDDY_POSE,
   type BadgeMode,
@@ -356,12 +357,14 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       let shadowTex: THREE.CanvasTexture | null = null;
 
       const isSoftwareGl = detectSoftwareWebGL();
+      // Potato mode: cheaper canvas (1x pixel ratio, no MSAA) and 30 fps rendering.
+      const liteGl = isPerfLite();
 
       try {
         renderer = new THREE.WebGLRenderer({
           alpha: true,
           premultipliedAlpha: false,
-          antialias: !isSoftwareGl,
+          antialias: !isSoftwareGl && !liteGl,
           powerPreference: 'high-performance',
         });
       } catch {
@@ -374,7 +377,7 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       renderer.toneMappingExposure = 1.06;
       renderer.setClearColor(0x000000, 0);
       const maxDpr = typeof window !== 'undefined' && window.innerWidth < 640 ? 1.25 : 1.5;
-      renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, maxDpr));
+      renderer.setPixelRatio(isSoftwareGl || liteGl ? 1 : Math.min(window.devicePixelRatio || 1, maxDpr));
       renderer.shadowMap.enabled = false;
       renderer.domElement.style.width = '100%';
       renderer.domElement.style.height = '100%';
@@ -762,6 +765,7 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       };
 
       let lastTs = performance.now();
+      let lastLiteFrameTs = 0;
 
       const tick = (ts?: number) => {
         if (disposed || !renderer) return;
@@ -770,6 +774,15 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
           lastTs = performance.now();
           frameId = window.setTimeout(() => tick(), 300);
           return;
+        }
+
+        // Potato mode: draw at most ~30 fps (animation speed stays the same because dt is time based).
+        if (!isSoftwareGl && typeof ts === 'number' && isPerfLite()) {
+          if (ts - lastLiteFrameTs < 30) {
+            frameId = window.requestAnimationFrame(tick);
+            return;
+          }
+          lastLiteFrameTs = ts;
         }
 
         const now = typeof ts === 'number' ? ts : performance.now();

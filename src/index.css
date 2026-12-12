@@ -857,3 +857,58 @@ html.lg-on.dark .lg-lens-dock {
   html.lg-on .lg-lens-dock { animation: none; }
 }
 
+/* ========================================================================== */
+/* LIQUID GLASS 2.3 / PERF: potato-phone smoothness + theme reveal             */
+/* ========================================================================== */
+
+/* Potato mode (html.perf-lite, set by src/lib/perf.ts on slow / hot / low-battery
+   devices): remove the most expensive GPU effect (backdrop blur) everywhere and stop
+   purely decorative looping animations. Layout, colours and features stay the same. */
+html.perf-lite *,
+html.perf-lite *::before,
+html.perf-lite *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+html.perf-lite .animate-pulse,
+html.perf-lite .animate-ping,
+html.perf-lite .animate-bounce {
+  animation: none !important;
+}
+html.perf-lite .ios-glass-bar { background: rgba(255, 255, 255, 0.98); }
+html.perf-lite.dark .ios-glass-bar { background: rgba(16, 16, 18, 0.98); }
+html.perf-lite .ios-glass-pill { background: rgba(255, 255, 255, 0.99); }
+html.perf-lite.dark .ios-glass-pill { background: rgba(28, 28, 30, 0.99); }
+
+/* Long chat lists: the browser skips layout/paint of rows that are off-screen and
+   remembers their real height (no scroll jumps). */
+.p2p-cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
+}
+
+/* Smoother touch scrolling + no grey tap flash on Android. */
+.p2p-scroll {
+  -webkit-overflow-scrolling: touch;
+}
+html {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Theme switch reveal (View Transitions, see ThemeContext.tsx). */
+html.vt-theme::view-transition-old(root),
+html.vt-theme::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+html.vt-theme::view-transition-old(root) { z-index: 1; }
+html.vt-theme::view-transition-new(root) { z-index: 2; }
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
+

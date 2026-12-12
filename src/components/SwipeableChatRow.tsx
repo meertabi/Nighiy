@@ -293,7 +293,7 @@ export function SwipeableChatRow({
   return (
     <div
       data-chat-row="true"
-      className="relative overflow-hidden select-none overscroll-x-none"
+      className="p2p-cv-row relative overflow-hidden select-none overscroll-x-none"
       onTouchStart={(e) => e.stopPropagation()}
       onTouchMove={(e) => e.stopPropagation()}
       onTouchEnd={(e) => e.stopPropagation()}

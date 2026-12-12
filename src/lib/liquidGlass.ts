@@ -13,6 +13,7 @@
  * Device-local only (localStorage). Never synced to the server.
  */
 import { useEffect, useState } from 'react';
+import { isWeakForGlass, onPerfChange } from './perf';
 
 export type LiquidGlassPref = 'auto' | 'on' | 'off';
 
@@ -31,10 +32,9 @@ export function getLiquidGlassPref(): LiquidGlassPref {
 
 function isWeakDevice(): boolean {
   try {
-    const nav = navigator as Navigator & { deviceMemory?: number };
-    const cores = typeof nav.hardwareConcurrency === 'number' ? nav.hardwareConcurrency : 8;
-    const mem = typeof nav.deviceMemory === 'number' ? nav.deviceMemory : 8;
-    if (cores <= 4 || mem <= 4) return true;
+    // Adaptive tier (src/lib/perf.ts): real hardware hints + live frame-rate probe.
+    // Note: iPhones are NOT treated as weak any more just because Safari reports 4 cores.
+    if (isWeakForGlass()) return true;
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return true;
     if (window.matchMedia?.('(prefers-reduced-transparency: reduce)').matches) return true;
   } catch {
@@ -103,6 +103,15 @@ export function initLiquidGlass(): void {
   }
   window.addEventListener('storage', (e) => {
     if (e.key === STORAGE_KEY) applyLiquidGlass();
+  });
+  // Re-evaluate when the adaptive performance tier changes (slow fps, thermal, low battery).
+  onPerfChange(() => {
+    applyLiquidGlass();
+    try {
+      window.dispatchEvent(new CustomEvent(CHANGE_EVENT, { detail: getLiquidGlassPref() }));
+    } catch {
+      // ignore
+    }
   });
 }
 

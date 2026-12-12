@@ -3,7 +3,9 @@ import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
 import { initLiquidGlass } from './lib/liquidGlass.ts';
+import { initPerf } from './lib/perf.ts';
 
+initPerf();
 initLiquidGlass();
 
 if (typeof window !== 'undefined') {
@@ -19,15 +21,28 @@ if (typeof window !== 'undefined') {
   document.addEventListener('gesturechange', preventGesture, { passive: false });
   document.addEventListener('gestureend', preventGesture, { passive: false });
 
-  document.addEventListener(
-    'touchmove',
-    (e) => {
-      if (e.touches.length > 1) {
-        e.preventDefault();
-      }
-    },
-    { passive: false }
-  );
+  // Block multi-finger pinch. PERF: the blocking (non-passive) touchmove listener is only
+  // attached while 2+ fingers are down, so normal one-finger scrolling never waits for
+  // JavaScript (keeps scrolling on the GPU thread = smooth on low-end phones).
+  const blockPinchMove = (e: TouchEvent) => {
+    if (e.touches.length > 1) {
+      e.preventDefault();
+    }
+  };
+  let pinchGuardOn = false;
+  const syncPinchGuard = (e: TouchEvent) => {
+    const multi = e.touches.length > 1;
+    if (multi && !pinchGuardOn) {
+      document.addEventListener('touchmove', blockPinchMove, { passive: false });
+      pinchGuardOn = true;
+    } else if (!multi && pinchGuardOn) {
+      document.removeEventListener('touchmove', blockPinchMove);
+      pinchGuardOn = false;
+    }
+  };
+  document.addEventListener('touchstart', syncPinchGuard, { passive: true, capture: true });
+  document.addEventListener('touchend', syncPinchGuard, { passive: true, capture: true });
+  document.addEventListener('touchcancel', syncPinchGuard, { passive: true, capture: true });
 
   // Request browser persistent storage (prevents eviction on low disk)
   if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persisted === 'function') {

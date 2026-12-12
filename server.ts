@@ -204,6 +204,50 @@ async function startServer() {
   attachMikoVoiceServer(httpServer);
 
   const serveBuiltDist = () => {
+    // PERF: serve the pre-compressed build assets (Brotli / gzip files written by the
+    // "precompress-assets" step in vite.config.ts). JS/CSS download ~70-80% smaller,
+    // which matters a lot on slow mobile data. Falls through to express.static when the
+    // browser does not accept them or the compressed file does not exist.
+    const precompressedTypes: Record<string, string> = {
+      '.js': 'application/javascript; charset=utf-8',
+      '.mjs': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.svg': 'image/svg+xml',
+      '.json': 'application/json; charset=utf-8',
+      '.wasm': 'application/wasm',
+    };
+    const assetsDir = path.resolve(distDir, 'assets');
+    app.use('/assets', (req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+      const type = precompressedTypes[path.extname(req.path).toLowerCase()];
+      if (!type) return next();
+      res.setHeader('Vary', 'Accept-Encoding');
+      const acceptedEncodings = String(req.headers['accept-encoding'] || '')
+        .split(',')
+        .map((part) => part.trim().split(';')[0].trim().toLowerCase());
+      let rel: string;
+      try {
+        rel = decodeURIComponent(req.path);
+      } catch {
+        return next();
+      }
+      const file = path.resolve(assetsDir, '.' + rel);
+      if (!file.startsWith(assetsDir + path.sep)) return next();
+      const candidates: Array<[string, string]> = [
+        ['br', '.br'],
+        ['gzip', '.gz'],
+      ];
+      for (const [encoding, suffix] of candidates) {
+        if (!acceptedEncodings.includes(encoding)) continue;
+        if (!fs.existsSync(file + suffix)) continue;
+        res.setHeader('Content-Encoding', encoding);
+        res.setHeader('Content-Type', type);
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        res.sendFile(file + suffix);
+        return;
+      }
+      next();
+    });
     app.use(
       express.static(distDir, {
         setHeaders(res, filePath) {
@@ -217,6 +261,7 @@ async function startServer() {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
             res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            res.setHeader('Vary', 'Accept-Encoding');
           } else {
             res.setHeader('Cache-Control', 'public, max-age=86400');
           }

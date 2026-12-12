@@ -177,7 +177,7 @@ function renderHighlightedText(text: string, query?: string): React.ReactNode {
   return parts;
 }
 
-export function MessageBubble({
+function MessageBubbleView({
   message,
   isMine,
   isSelfChat = false,
@@ -1264,4 +1264,44 @@ export function MessageBubble({
       </div>
     </div>
   );
+}
+
+/**
+ * Performance wrapper (potato-phone friendly).
+ *
+ * The chat screen re-renders on every keystroke in the composer. Without this,
+ * every bubble re-rendered too (40-80 bubbles x every key = visible typing lag).
+ *
+ * - The heavy bubble view is wrapped in React.memo, so it only re-renders when its
+ *   real data changes (message, keys, search query, flags...).
+ * - Callback props (onReply, onCopy, ...) are new functions on every parent render,
+ *   which would defeat memo. We pass stable proxy functions instead that always call
+ *   the LATEST callback, so behaviour is exactly the same (no stale closures).
+ */
+const MemoMessageBubbleView = React.memo(MessageBubbleView);
+
+export function MessageBubble(props: MessageBubbleProps) {
+  const latestRef = useRef(props);
+  latestRef.current = props;
+  const proxiesRef = useRef<Map<string, (...args: unknown[]) => unknown>>(new Map());
+
+  const stableProps = {} as Record<string, unknown>;
+  for (const key of Object.keys(props) as (keyof MessageBubbleProps)[]) {
+    const value = props[key];
+    if (typeof value === 'function') {
+      let proxy = proxiesRef.current.get(key);
+      if (!proxy) {
+        proxy = (...args: unknown[]) => {
+          const fn = latestRef.current[key] as unknown;
+          return typeof fn === 'function' ? (fn as (...a: unknown[]) => unknown)(...args) : undefined;
+        };
+        proxiesRef.current.set(key, proxy);
+      }
+      stableProps[key] = proxy;
+    } else {
+      stableProps[key] = value;
+    }
+  }
+
+  return <MemoMessageBubbleView {...(stableProps as unknown as MessageBubbleProps)} />;
 }

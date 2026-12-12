@@ -2,6 +2,7 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
@@ -121,6 +122,38 @@ export default defineConfig(() => {
           navigateFallback: '/index.html',
         },
       }),
+      // PERF: write Brotli (.br) + gzip (.gz) copies of the built JS/CSS/SVG next to the
+      // originals. server.ts serves them to browsers that support them (~75% smaller
+      // downloads). Uses only Node's built-in zlib. Do not remove.
+      {
+        name: 'precompress-assets',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const assetsDir = path.resolve(import.meta.dirname, 'dist/assets');
+          if (!fs.existsSync(assetsDir)) {
+            return;
+          }
+          for (const name of fs.readdirSync(assetsDir)) {
+            if (!/\.(js|mjs|css|svg|json|wasm)$/i.test(name)) continue;
+            const file = path.join(assetsDir, name);
+            const data = fs.readFileSync(file);
+            if (data.length < 1024) continue;
+            fs.writeFileSync(
+              file + '.br',
+              zlib.brotliCompressSync(data, {
+                params: {
+                  [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
+                  [zlib.constants.BROTLI_PARAM_SIZE_HINT]: data.length,
+                },
+              })
+            );
+            fs.writeFileSync(file + '.gz', zlib.gzipSync(data, { level: 9 }));
+          }
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
