@@ -20,6 +20,7 @@ import { useTheme } from '../context/ThemeContext.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
 import { LiquidButton } from '../components/LiquidButton.tsx';
 import { GlassAuthBackdrop } from '../components/GlassAuthBackdrop.tsx';
+import { shouldYieldToScroll } from '../lib/perf.ts';
 
 interface LandingPageProps {
   onNavigate: (
@@ -81,7 +82,33 @@ function PeerMeshCanvas({ isDark }: { isDark: boolean }) {
       }
     };
 
-    const drawFrame = () => {
+    // Smoothness: pause when the hero is off-screen, skip frames while the user scrolls,
+    // and cap at ~60 fps on 90/120 Hz screens (same look and speed).
+    let heroVisible = true;
+    let lastDrawTs = 0;
+    const io =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver((entries) => {
+            heroVisible = entries[entries.length - 1]?.isIntersecting ?? true;
+            if (heroVisible && !rafId && !prefersReduced) {
+              rafId = window.requestAnimationFrame(drawFrame);
+            }
+          })
+        : null;
+    io?.observe(canvas);
+
+    const drawFrame = (ts?: number) => {
+      if (typeof ts === 'number' && !prefersReduced) {
+        if (!heroVisible) {
+          rafId = 0;
+          return;
+        }
+        if (shouldYieldToScroll() || ts - lastDrawTs < 15) {
+          rafId = window.requestAnimationFrame(drawFrame);
+          return;
+        }
+        lastDrawTs = ts;
+      }
       ctx.clearRect(0, 0, width, height);
       const maxDist = width < 640 ? 120 : 165;
 
@@ -126,6 +153,7 @@ function PeerMeshCanvas({ isDark }: { isDark: boolean }) {
     window.addEventListener('resize', resize, { passive: true });
     return () => {
       window.removeEventListener('resize', resize);
+      io?.disconnect();
       if (rafId) window.cancelAnimationFrame(rafId);
     };
   }, [isDark]);

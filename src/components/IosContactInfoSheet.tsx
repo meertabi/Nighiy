@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { pushFromRight } from '../lib/motionPresets.ts';
 import {
   Bell,
   BellOff,
@@ -166,10 +167,7 @@ export function IosContactInfoSheet({
           aria-label="Contact info"
         >
           <motion.div
-            initial={{ x: '16%', opacity: 0 }}
-            animate={{ x: 0, opacity: 1 }}
-            exit={{ x: '16%', opacity: 0 }}
-            transition={{ duration: 0.13, ease: [0.22, 1, 0.36, 1] }}
+            {...pushFromRight}
             onClick={(e) => e.stopPropagation()}
             className="w-full h-full sm:h-[88dvh] sm:max-w-md sm:rounded-[28px] bg-[#F2F2F7] dark:bg-black border-0 sm:border border-black/[0.08] dark:border-white/[0.12] shadow-2xl flex flex-col overflow-hidden text-slate-900 dark:text-white"
           >

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { sheetFromBottom } from '../lib/motionPresets.ts';
 import {
   Bookmark,
   ChevronRight,
@@ -129,10 +130,7 @@ export function IosNewChatSheet({
           aria-label="New chat"
         >
           <motion.div
-            initial={{ y: 24, opacity: 0 }}
-            animate={{ y: 0, opacity: 1 }}
-            exit={{ y: 18, opacity: 0 }}
-            transition={{ duration: 0.13, ease: [0.22, 1, 0.36, 1] }}
+            {...sheetFromBottom}
             onClick={(e) => e.stopPropagation()}
             className="w-full sm:max-w-md max-h-[88dvh] sm:max-h-[82dvh] rounded-t-[28px] sm:rounded-[28px] ios-glass-sheet flex flex-col overflow-hidden text-slate-900 dark:text-white"
           >

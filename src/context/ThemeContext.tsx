@@ -16,22 +16,11 @@ const ThemeContext = createContext<ThemeContextValue>({
 });
 
 /**
- * World-class theme switch: when the user taps Light/Dark, the new theme spreads as a
- * smooth circle from the finger (View Transitions API, like iOS/Telegram).
- * Feature-detected: browsers without support, reduced motion, potato mode (perf-lite),
- * hidden tabs and programmatic changes simply switch instantly exactly as before.
+ * Smooth theme switch: Light/Dark cross-fades softly (View Transitions API, like iOS).
+ * Only GPU-composited opacity is animated, so it stays smooth even on 120 Hz phones and
+ * while the page is busy. Feature-detected: browsers without support, reduced motion,
+ * potato mode (perf-lite), hidden tabs and programmatic changes switch instantly as before.
  */
-let lastThemePointer: { x: number; y: number } | null = null;
-if (typeof window !== 'undefined') {
-  window.addEventListener(
-    'pointerdown',
-    (e) => {
-      lastThemePointer = { x: e.clientX, y: e.clientY };
-    },
-    { passive: true, capture: true }
-  );
-}
-
 type ViewTransitionLike = { ready: Promise<void>; finished: Promise<void> };
 
 function runThemeSwap(next: ThemeMode, commit: () => void) {
@@ -52,11 +41,6 @@ function runThemeSwap(next: ThemeMode, commit: () => void) {
     commit();
     return;
   }
-  const w = window.innerWidth;
-  const h = window.innerHeight;
-  const x = lastThemePointer ? lastThemePointer.x : w / 2;
-  const y = lastThemePointer ? lastThemePointer.y : h / 2;
-  const radius = Math.hypot(Math.max(x, w - x), Math.max(y, h - y));
   root.classList.add('vt-theme');
   let transition: ViewTransitionLike;
   try {
@@ -70,14 +54,7 @@ function runThemeSwap(next: ThemeMode, commit: () => void) {
     commit();
     return;
   }
-  transition.ready
-    .then(() => {
-      root.animate(
-        { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`] },
-        { duration: 480, easing: 'cubic-bezier(0.22, 0.8, 0.2, 1)', pseudoElement: '::view-transition-new(root)' }
-      );
-    })
-    .catch(() => {});
+  transition.ready.catch(() => {});
   transition.finished
     .catch(() => {})
     .then(() => root.classList.remove('vt-theme'));

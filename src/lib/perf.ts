@@ -258,6 +258,23 @@ function watchBattery() {
     .catch(() => {});
 }
 
+/* ---------------- yield to scrolling ---------------- */
+
+let lastScrollTs = 0;
+function markScroll() {
+  lastScrollTs = performance.now();
+}
+
+/**
+ * True while the user is scrolling (and ~180 ms after) or while the theme switch animation
+ * runs. Decorative animations (anime buddy, landing page mesh) skip their frames then, so
+ * scrolling gets the whole frame budget = smooth 90/120 Hz scrolling.
+ */
+export function shouldYieldToScroll(): boolean {
+  if (typeof document !== 'undefined' && document.documentElement.classList.contains('vt-theme')) return true;
+  return performance.now() - lastScrollTs < 180;
+}
+
 /** Call once at startup (main.tsx), before the first render. */
 export function initPerf(): void {
   if (initialized || typeof window === 'undefined') return;
@@ -268,4 +285,6 @@ export function initPerf(): void {
   if (!readStoredProbe()) scheduleProbes();
   watchPressure();
   watchBattery();
+  document.addEventListener('scroll', markScroll, { capture: true, passive: true });
+  window.addEventListener('wheel', markScroll, { passive: true });
 }

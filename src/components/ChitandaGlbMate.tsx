@@ -8,7 +8,7 @@ import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
-import { isPerfLite } from '../lib/perf.ts';
+import { isPerfLite, shouldYieldToScroll } from '../lib/perf.ts';
 import {
   DEFAULT_BUDDY_POSE,
   type BadgeMode,
@@ -776,9 +776,16 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
           return;
         }
 
-        // Potato mode: draw at most ~30 fps (animation speed stays the same because dt is time based).
-        if (!isSoftwareGl && typeof ts === 'number' && isPerfLite()) {
-          if (ts - lastLiteFrameTs < 30) {
+        // Smoothness: (1) while the user scrolls, skip drawing so scrolling gets the GPU/CPU;
+        // (2) draw at most ~60 fps on 90/120 Hz screens and ~30 fps in potato mode.
+        // Animation speed stays the same because dt is time based.
+        if (shouldYieldToScroll()) {
+          if (isSoftwareGl) frameId = window.setTimeout(() => tick(), 60);
+          else frameId = window.requestAnimationFrame(tick);
+          return;
+        }
+        if (!isSoftwareGl && typeof ts === 'number') {
+          if (ts - lastLiteFrameTs < (isPerfLite() ? 30 : 10)) {
             frameId = window.requestAnimationFrame(tick);
             return;
           }

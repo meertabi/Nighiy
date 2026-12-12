@@ -1,5 +1,6 @@
 import React from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { viewSwap } from '../lib/motionPresets.ts';
 import {
   Bookmark,
   Calculator,
@@ -70,10 +71,7 @@ export function IosYouTab({
         {inProfileEditView ? (
           <motion.div
             key="you-profile-edit"
-            initial={{ x: '16%', opacity: 0 }}
-            animate={{ x: 0, opacity: 1 }}
-            exit={{ x: '16%', opacity: 0 }}
-            transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+            {...viewSwap(1)}
             className="flex-1 flex flex-col min-h-0"
           >
             <IosProfileEditView
@@ -88,10 +86,7 @@ export function IosYouTab({
         ) : (
           <motion.div
             key="you-home"
-            initial={{ x: '-12%', opacity: 0 }}
-            animate={{ x: 0, opacity: 1 }}
-            exit={{ x: '-12%', opacity: 0 }}
-            transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+            {...viewSwap(-1)}
             className="flex-1 overflow-y-auto p2p-scroll px-4 pt-3 pb-28 md:pb-6 space-y-5"
           >
             {/* Large centered avatar + speech/bio pill (matching iOS 26 You tab) */}

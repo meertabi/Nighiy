@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { sheetFromBottom, viewSwap } from '../lib/motionPresets.ts';
 import {
   ArrowLeft,
   Ban,
@@ -121,10 +122,7 @@ export function ChatMoreSheet({
           aria-label="Chat options"
         >
           <motion.div
-            initial={{ y: 24, opacity: 0 }}
-            animate={{ y: 0, opacity: 1 }}
-            exit={{ y: 18, opacity: 0 }}
-            transition={{ duration: 0.13, ease: [0.22, 1, 0.36, 1] }}
+            {...sheetFromBottom}
             className="w-full sm:max-w-md rounded-t-[28px] sm:rounded-[28px] ios-glass-sheet text-slate-900 dark:text-white p-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-3"
             onClick={(e) => e.stopPropagation()}
           >
@@ -175,10 +173,7 @@ export function ChatMoreSheet({
               {view === 'menu' ? (
                 <motion.div
                   key="menu"
-                  initial={{ opacity: 0, x: -12 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={{ opacity: 0, x: -12 }}
-                  transition={{ duration: 0.16 }}
+                  {...viewSwap(-1)}
                   className="space-y-3"
                 >
                   {/* Card 1: Chat Actions */}
@@ -314,10 +309,7 @@ export function ChatMoreSheet({
               ) : (
                 <motion.div
                   key="lists"
-                  initial={{ opacity: 0, x: 18 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={{ opacity: 0, x: 18 }}
-                  transition={{ duration: 0.16 }}
+                  {...viewSwap(1)}
                   className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.06] dark:border-white/[0.08] p-3.5 space-y-3"
                 >
                   <form onSubmit={handleAddList} className="flex gap-2">

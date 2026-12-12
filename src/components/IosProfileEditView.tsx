@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { pushFromRight, sheetFromBottom } from '../lib/motionPresets.ts';
 import {
   Camera,
   Check,
@@ -356,10 +357,7 @@ export function IosProfileEditView({
       <AnimatePresence>
         {photoViewerOpen && (
           <motion.div
-            initial={{ opacity: 0, scale: 0.97 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.97 }}
-            transition={{ duration: 0.13, ease: [0.22, 1, 0.36, 1] }}
+            {...pushFromRight}
             className="fixed inset-0 z-50 bg-[#F2F2F7] dark:bg-black flex flex-col justify-between"
           >
             {/* Top Bar */}
@@ -439,10 +437,7 @@ export function IosProfileEditView({
             aria-label="Edit profile picture"
           >
             <motion.div
-              initial={{ y: 24, opacity: 0 }}
-              animate={{ y: 0, opacity: 1 }}
-              exit={{ y: 18, opacity: 0 }}
-              transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
+              {...sheetFromBottom}
               onClick={(e) => e.stopPropagation()}
               className="w-full sm:max-w-sm rounded-t-[28px] sm:rounded-[28px] bg-[#F2F2F7] dark:bg-[#1C1C1E] border border-black/[0.08] dark:border-white/[0.12] px-4 pt-3 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-3.5 shadow-2xl"
             >
@@ -521,10 +516,7 @@ export function IosProfileEditView({
           >
             <motion.form
               onSubmit={handleSaveField}
-              initial={{ y: 24, opacity: 0 }}
-              animate={{ y: 0, opacity: 1 }}
-              exit={{ y: 18, opacity: 0 }}
-              transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
+              {...sheetFromBottom}
               onClick={(e) => e.stopPropagation()}
               className="w-full sm:max-w-sm rounded-t-[28px] sm:rounded-[28px] bg-[#F2F2F7] dark:bg-[#1C1C1E] border border-black/[0.08] dark:border-white/[0.12] px-4 pt-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-4 shadow-2xl"
             >

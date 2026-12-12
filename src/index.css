@@ -895,14 +895,12 @@ html {
   -webkit-tap-highlight-color: transparent;
 }
 
-/* Theme switch reveal (View Transitions, see ThemeContext.tsx). */
+/* Theme switch: soft GPU cross-fade (View Transitions, see ThemeContext.tsx). */
 html.vt-theme::view-transition-old(root),
 html.vt-theme::view-transition-new(root) {
-  animation: none;
-  mix-blend-mode: normal;
+  animation-duration: 0.3s;
+  animation-timing-function: cubic-bezier(0.32, 0.72, 0, 1);
 }
-html.vt-theme::view-transition-old(root) { z-index: 1; }
-html.vt-theme::view-transition-new(root) { z-index: 2; }
 @media (prefers-reduced-motion: reduce) {
   ::view-transition-group(*),
   ::view-transition-old(*),
@@ -910,5 +908,39 @@ html.vt-theme::view-transition-new(root) { z-index: 2; }
     animation: none !important;
   }
 }
+
+/* ========================================================================== */
+/* LIQUID GLASS 2.4 / SMOOTH: 90-120 Hz scrolling on the landing page          */
+/* ========================================================================== */
+/* The landing / About tiles scrolled over an animated background with a big
+   backdrop blur, so the phone had to re-blur every tile on every frame (~37-39 fps).
+   The background behind them is already soft, so the tiles now use a slightly
+   more opaque frosted fill instead of a live blur: same look, 60/120 fps. The
+   navbar, login card, sheets and dock keep their real glass blur. */
+html.lg-on .lg-tile,
+html.lg-on .lg-strip {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+/* Hero preview deck: keep the frosted blur but drop the live SVG refraction lens here.
+   It sits over the animated hero mesh, so the lens was re-computed on every frame
+   (the single most expensive effect on the landing page). The login card keeps it. */
+html.lg-on.lg-refract .lg-card.lg-lens.lg-deck {
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+}
+html.lg-on.dark .lg-tile,
+html.lg-on.dark .lg-strip {
+  background:
+    linear-gradient(rgba(20, 28, 32, 0.56), rgba(20, 28, 32, 0.56)) padding-box,
+    linear-gradient(140deg, rgba(255, 255, 255, 0.38), rgba(255, 255, 255, 0.06) 35%, rgba(255, 255, 255, 0.02) 60%, rgba(255, 255, 255, 0.22)) border-box;
+}
+html.lg-on:not(.dark) .lg-tile,
+html.lg-on:not(.dark) .lg-strip {
+  background:
+    linear-gradient(160deg, rgba(255, 255, 255, 0.6), rgba(255, 255, 255, 0.4) 55%, rgba(255, 255, 255, 0.52)) padding-box,
+    linear-gradient(140deg, #fff, rgba(255, 255, 255, 0.25) 30%, rgba(255, 255, 255, 0.04) 55%, rgba(255, 255, 255, 0.6) 85%, #fff) border-box;
+}
+
 
 

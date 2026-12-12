@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { viewSwap } from '../lib/motionPresets.ts';
 import {
   Archive,
   ArchiveRestore,
@@ -4048,10 +4049,7 @@ export function ChatWorkspace({
               <motion.div
                 key="tab-you"
                 custom={tabDirection}
-                initial={{ opacity: 0, x: tabDirection > 0 ? 16 : -16 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: tabDirection > 0 ? -12 : 12 }}
-                transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
+                {...viewSwap(tabDirection)}
                 className="flex-1 flex flex-col min-h-0"
               >
                 <IosYouTab
@@ -4085,10 +4083,7 @@ export function ChatWorkspace({
               <motion.div
                 key="tab-translate"
                 custom={tabDirection}
-                initial={{ opacity: 0, x: tabDirection > 0 ? 16 : -16 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: tabDirection > 0 ? -12 : 12 }}
-                transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
+                {...viewSwap(tabDirection)}
                 className="flex-1 flex flex-col min-h-0 pb-20 md:pb-0"
               >
                 {isDesktopViewport ? (
@@ -4120,10 +4115,7 @@ export function ChatWorkspace({
               <motion.div
                 key="tab-calls"
                 custom={tabDirection}
-                initial={{ opacity: 0, x: tabDirection > 0 ? 16 : -16 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: tabDirection > 0 ? -12 : 12 }}
-                transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
+                {...viewSwap(tabDirection)}
                 onScroll={(e) => setSidebarScrolled(e.currentTarget.scrollTop > 22)}
                 className="flex-1 overflow-y-auto p2p-scroll pb-24 md:pb-4"
               >
@@ -4274,20 +4266,14 @@ export function ChatWorkspace({
               <motion.div
                 key="tab-chats"
                 custom={tabDirection}
-                initial={{ opacity: 0, x: tabDirection > 0 ? 16 : -16 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: tabDirection > 0 ? -12 : 12 }}
-                transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
+                {...viewSwap(tabDirection)}
                 className="relative flex-1 flex flex-col min-h-0 overflow-hidden"
               >
                 <AnimatePresence mode="wait" initial={false}>
                   {inArchivedView ? (
                     <motion.div
                       key="chats-archived-view"
-                      initial={{ opacity: 0, x: 20 }}
-                      animate={{ opacity: 1, x: 0 }}
-                      exit={{ opacity: 0, x: 20 }}
-                      transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+                      {...viewSwap(1)}
                       className="flex-1 overflow-y-auto p2p-scroll pb-24 md:pb-4 divide-y divide-black/[0.06] dark:divide-white/[0.08]"
                     >
                       <div className="px-4 py-3 text-center text-xs text-slate-500 dark:text-zinc-400">
@@ -4304,10 +4290,7 @@ export function ChatWorkspace({
                   ) : (
                     <motion.div
                       key="chats-main-view"
-                      initial={{ opacity: 0, x: -16 }}
-                      animate={{ opacity: 1, x: 0 }}
-                      exit={{ opacity: 0, x: -16 }}
-                      transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+                      {...viewSwap(-1)}
                       onScroll={(e) => setSidebarScrolled(e.currentTarget.scrollTop > 22)}
                       className="flex-1 overflow-y-auto p2p-scroll pb-24 md:pb-4"
                     >

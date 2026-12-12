@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { viewSwap } from '../lib/motionPresets.ts';
 import {
   ArrowLeft,
   Bell,
@@ -179,10 +180,7 @@ export function ContactPopupMenu({
               {subView === 'menu' && (
                 <motion.div
                   key="menu"
-                  initial={{ opacity: 0, x: -12 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={{ opacity: 0, x: -12 }}
-                  transition={{ duration: 0.16 }}
+                  {...viewSwap(-1)}
                   className="p-2 divide-y divide-black/[0.05] dark:divide-white/[0.06]"
                 >
                   <button
@@ -285,10 +283,7 @@ export function ContactPopupMenu({
               {subView === 'theme' && (
                 <motion.div
                   key="theme"
-                  initial={{ opacity: 0, x: 18 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={{ opacity: 0, x: 18 }}
-                  transition={{ duration: 0.16 }}
+                  {...viewSwap(1)}
                   className="p-3.5 space-y-2.5"
                 >
                   <p className="px-1 text-xs text-slate-500 dark:text-zinc-300">
@@ -324,10 +319,7 @@ export function ContactPopupMenu({
               {subView === 'disappearing' && (
                 <motion.div
                   key="disappearing"
-                  initial={{ opacity: 0, x: 18 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={{ opacity: 0, x: 18 }}
-                  transition={{ duration: 0.16 }}
+                  {...viewSwap(1)}
                   className="p-3.5 space-y-2.5"
                 >
                   <p className="px-1 text-xs text-slate-500 dark:text-zinc-300 leading-relaxed">

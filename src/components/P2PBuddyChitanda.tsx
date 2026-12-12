@@ -1,6 +1,7 @@
 import React, { Component, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { apiRequest } from '../lib/api.ts';
 import { playBuddySfx } from '../lib/buddySfx.ts';
+import { shouldYieldToScroll } from '../lib/perf.ts';
 import { useCalls } from '../context/CallContext.tsx';
 import {
   incrementBuddyPetCount,
@@ -692,6 +693,13 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
 
     const tick = (ts: number) => {
       if (disposed) return;
+      // Smoothness: freeze the buddy for a moment while the user scrolls (no movement work,
+      // no layer updates), so scrolling stays at full frame rate. Resumes right after.
+      if (shouldYieldToScroll() && !document.hidden && !suspendedRef.current) {
+        lastTs = ts;
+        rafId = window.requestAnimationFrame(tick);
+        return;
+      }
       if (document.hidden || suspendedRef.current) {
         lastTs = ts;
         pauseTimerId = window.setTimeout(() => {

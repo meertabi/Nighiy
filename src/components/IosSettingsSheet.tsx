@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { sheetFromBottom } from '../lib/motionPresets.ts';
 import {
   Bell,
   Bookmark,
@@ -114,10 +115,7 @@ export function IosSettingsSheet({
           aria-label="Settings"
         >
           <motion.div
-            initial={{ y: 24, opacity: 0 }}
-            animate={{ y: 0, opacity: 1 }}
-            exit={{ y: 18, opacity: 0 }}
-            transition={{ duration: 0.13, ease: [0.22, 1, 0.36, 1] }}
+            {...sheetFromBottom}
             onClick={(e) => e.stopPropagation()}
             className="w-full sm:max-w-md max-h-[90dvh] sm:max-h-[85dvh] rounded-t-[28px] sm:rounded-[28px] bg-[#F2F2F7] dark:bg-[#0D0D0F] border border-black/[0.08] dark:border-white/[0.12] shadow-2xl flex flex-col overflow-hidden text-slate-900 dark:text-white"
           >
