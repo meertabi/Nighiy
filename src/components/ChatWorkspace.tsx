@@ -2034,15 +2034,23 @@ export function ChatWorkspace({
     const el = composerInputRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     let lastWidth = el.clientWidth;
+    let rafId = 0;
     const observer = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect?.width ?? el.clientWidth;
       if (Math.abs(width - lastWidth) >= 1) {
         lastWidth = width;
-        adjustComposerHeight(el);
+        if (rafId) window.cancelAnimationFrame(rafId);
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0;
+          adjustComposerHeight(el);
+        });
       }
     });
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
   }, [
     activeConversation?.id,
     activeConversation?.isBlocked,

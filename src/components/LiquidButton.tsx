@@ -190,7 +190,17 @@ export function LiquidButton({ tone = 'brand', className = '', children, disable
     const onLeave = (e: PointerEvent) => pokeAt(e.clientX, e.clientY, -0.6);
 
     build();
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => build()) : null;
+    let resizeRafId = 0;
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            if (resizeRafId) window.cancelAnimationFrame(resizeRafId);
+            resizeRafId = window.requestAnimationFrame(() => {
+              resizeRafId = 0;
+              build();
+            });
+          })
+        : null;
     ro?.observe(btn);
     btn.addEventListener('pointerdown', onDown);
     btn.addEventListener('pointerenter', onEnter);
@@ -200,6 +210,7 @@ export function LiquidButton({ tone = 'brand', className = '', children, disable
     window.addEventListener('resize', refreshRect, { passive: true });
 
     return () => {
+      window.cancelAnimationFrame(resizeRafId);
       ro?.disconnect();
       btn.removeEventListener('pointerdown', onDown);
       btn.removeEventListener('pointerenter', onEnter);

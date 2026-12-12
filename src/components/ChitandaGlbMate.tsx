@@ -430,7 +430,17 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       };
       updateSize();
 
-      const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateSize) : null;
+      let resizeRafId = 0;
+      const ro =
+        typeof ResizeObserver !== 'undefined'
+          ? new ResizeObserver(() => {
+              if (resizeRafId) window.cancelAnimationFrame(resizeRafId);
+              resizeRafId = window.requestAnimationFrame(() => {
+                resizeRafId = 0;
+                if (!disposed) updateSize();
+              });
+            })
+          : null;
       ro?.observe(container);
 
       shadowTex = createContactShadowTexture();
@@ -1109,6 +1119,7 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       return () => {
         disposed = true;
         window.cancelAnimationFrame(frameId);
+        window.cancelAnimationFrame(resizeRafId);
         window.clearTimeout(frameId);
         ro?.disconnect();
         mixer?.stopAllAction();
