@@ -108,6 +108,8 @@ export interface EncryptedMessage {
   decryptionError?: boolean;
   isDecrypting?: boolean;
   deliveryState?: 'sending' | 'queued' | 'sent' | 'failed';
+  /** Client-only: how many times this message was forwarded (0/undefined = original). Carried E2E inside the ciphertext. */
+  forwardHops?: number;
 }
 
 export interface ConversationSummary {

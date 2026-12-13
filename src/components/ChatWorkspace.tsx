@@ -148,6 +148,16 @@ import {
 import { EmojiPicker } from './EmojiPicker.tsx';
 import { MediaLinksDocsModal } from './MediaLinksDocsModal.tsx';
 import { MessageBubble } from './MessageBubble.tsx';
+import { ForwardMessageModal, type ForwardProgressState } from './ForwardMessageModal.tsx';
+import {
+  MAX_FORWARD_TARGETS,
+  addForwardMark,
+  decryptAttachmentForForward,
+  isFrequentlyForwarded,
+  nextForwardHops,
+  stripForwardMark,
+  withForwardInfo,
+} from '../lib/forwarding.ts';
 import { MikoVoiceCallModal } from './MikoVoiceCallModal.tsx';
 import { P2PBuddyChitanda } from './P2PBuddyChitanda.tsx';
 import { RichEmojiText } from './RichEmojiText.tsx';
@@ -324,6 +334,8 @@ export function ChatWorkspace({
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [replyTo, setReplyTo] = useState<EncryptedMessage | null>(null);
   const [editingMsg, setEditingMsg] = useState<EncryptedMessage | null>(null);
+  const [forwardSource, setForwardSource] = useState<EncryptedMessage | null>(null);
+  const [forwardProgress, setForwardProgress] = useState<ForwardProgressState | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
 
   const [userStorage, setUserStorage] = useState<UserStorageStatus | null>(null);
@@ -592,13 +604,13 @@ export function ChatWorkspace({
     }
 
     if (raw.plaintext !== undefined && !raw.isDecrypting) {
-      return raw;
+      return withForwardInfo(raw);
     }
 
     const cacheKey = buildMessageDecryptCacheKey(raw.id, raw.editedAt, raw.ciphertext, raw.iv);
     const cached = getCachedDecryptedMessage(cacheKey);
     if (cached) {
-      return {
+      return withForwardInfo({
         ...raw,
         plaintext: cached.plaintext,
         attachment: raw.attachment
@@ -606,7 +618,7 @@ export function ChatWorkspace({
           : null,
         isDecrypting: false,
         decryptionError: false,
-      };
+      });
     }
 
     return {
@@ -637,7 +649,9 @@ export function ChatWorkspace({
     async (
       raw: EncryptedMessage,
       peerPubKey?: JsonWebKey | null
-    ): Promise<EncryptedMessage> => {
+    ): Promise<EncryptedMessage> =>
+      // Forwarded messages carry an invisible E2E "forwarded" mark; move it into `forwardHops`.
+      withForwardInfo(await (async (): Promise<EncryptedMessage> => {
       if (raw.deletedForEveryone) {
         purgeDecryptedMessageCache(raw.id);
         return {
@@ -800,7 +814,7 @@ export function ChatWorkspace({
       }
 
       return { ...raw, isDecrypting: false, decryptionError: true };
-    },
+    })()),
     [collectCandidatePubKeys, historicalPrivateKeys, identityKeys, keyHistory, user?.id]
   );
 
@@ -2494,6 +2508,267 @@ export function ChatWorkspace({
     showToast('Encrypted upload cancelled.', 'info');
   };
 
+  // ======================= Reply / jump-to-quote / forward (Round 11) =======================
+  const handleReplyToMessage = useCallback((m: EncryptedMessage) => {
+    setEditingMsg(null);
+    setReplyTo(m);
+    // Focus synchronously (still inside the user gesture) so mobile keyboards open like WhatsApp/Telegram.
+    const input = composerInputRef.current;
+    if (input) {
+      try {
+        input.focus({ preventScroll: true });
+      } catch {
+        input.focus();
+      }
+      try {
+        const len = input.value.length;
+        input.setSelectionRange(len, len);
+      } catch {
+        // Ignore inputs that don't support selection ranges
+      }
+    }
+  }, []);
+
+  const handleJumpToMessage = useCallback(
+    (messageId: string) => {
+      const container = messagesScrollRef.current;
+      if (!container) return;
+      const el = container.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(messageId)}"]`);
+      if (!el) {
+        showToast('The original message is not loaded yet. Load older messages to see it.', 'info');
+        return;
+      }
+      let reduce = false;
+      try {
+        reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      } catch {
+        reduce = false;
+      }
+      el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'center' });
+      el.classList.remove('p2p-msg-flash');
+      void el.offsetWidth; // restart the highlight animation
+      el.classList.add('p2p-msg-flash');
+      window.setTimeout(() => el.classList.remove('p2p-msg-flash'), 1700);
+    },
+    [showToast]
+  );
+
+  const handleOpenForward = useCallback(
+    (m: EncryptedMessage) => {
+      if (platformStatus?.messagingEnabled === false) {
+        showToast('Private messaging is currently paused by the administrator.', 'error');
+        return;
+      }
+      setForwardProgress(null);
+      setForwardSource(m);
+    },
+    [platformStatus?.messagingEnabled, showToast]
+  );
+
+  /** Fresh public key of any chat (not only the open one). Saved Messages uses our own key. */
+  const resolveConversationPeerKey = async (conv: ConversationSummary): Promise<JsonWebKey | null> => {
+    if (conv.isSelfChat) {
+      return identityKeys?.publicKeyJwk || conv.peer.publicKeyJwk || null;
+    }
+    try {
+      const keyData = await apiRequest<{ publicKeyJwk?: JsonWebKey }>(`/keys/public/${conv.peer.id}`);
+      if (keyData?.publicKeyJwk) {
+        const freshKey = keyData.publicKeyJwk;
+        const cached = conv.peer.publicKeyJwk;
+        if (!cached || cached.x !== freshKey.x || cached.y !== freshKey.y) {
+          const peerId = conv.peer.id;
+          setConversations((prev) =>
+            prev.map((c) => (c.peer.id === peerId ? { ...c, peer: { ...c.peer, publicKeyJwk: freshKey } } : c))
+          );
+          conversationsRef.current = conversationsRef.current.map((c) =>
+            c.peer.id === peerId ? { ...c, peer: { ...c.peer, publicKeyJwk: freshKey } } : c
+          );
+        }
+        return freshKey;
+      }
+    } catch {
+      // Fall back to the cached key on a transient network error
+    }
+    return conv.peer.publicKeyJwk || null;
+  };
+
+  /** Shows a just-sent forwarded message everywhere (open chat, cached chat, sidebar) via the normal incoming path. */
+  const deliverForwardedMessage = async (msg: EncryptedMessage) => {
+    if (realtimeTransport === 'metered') {
+      sendRealtimeEncryptedMessage(msg);
+    }
+    await handleIncomingMessageEvent(msg);
+  };
+
+  const postForwardText = async (convId: string, text: string, peerKey: JsonWebKey) => {
+    if (!identityKeys) throw new Error('Encryption keys are not ready on this device.');
+    const { ciphertext, iv } = await encryptTextForPeer(text, identityKeys.privateKeyJwk, peerKey);
+    const clientId = crypto.randomUUID();
+    const res = await apiRequest<{ message: EncryptedMessage }>(`/conversations/${convId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({
+        ciphertext,
+        iv,
+        senderPublicKey: identityKeys.publicKeyJwk,
+        replyToId: null,
+        clientMessageId: clientId,
+        recoveryPlaintext: text,
+      }),
+    });
+    setCachedDecryptedMessage(
+      buildMessageDecryptCacheKey(res.message.id, null, res.message.ciphertext, res.message.iv),
+      { plaintext: text }
+    );
+    await deliverForwardedMessage({ ...res.message, clientId });
+  };
+
+  const handleForwardSubmit = async (targetIds: string[], note: string) => {
+    const source = forwardSource;
+    if (!source || !identityKeys || !user || forwardProgress) return;
+
+    if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      showToast("You're offline. Messages can't be forwarded right now.", 'error');
+      return;
+    }
+    if (platformStatus?.maintenanceMode) {
+      showToast(platformStatus.maintenanceBanner || 'Platform is temporarily in maintenance mode.', 'error');
+      return;
+    }
+    if (platformStatus?.messagingEnabled === false) {
+      showToast('Private messaging is currently paused by the administrator.', 'error');
+      return;
+    }
+
+    const hops = nextForwardHops(source, user.id);
+    const limit = isFrequentlyForwarded(hops) ? 1 : MAX_FORWARD_TARGETS;
+    const targets = targetIds
+      .map((id) => conversationsRef.current.find((c) => c.id === id))
+      .filter((c): c is ConversationSummary => Boolean(c && !c.isBlocked))
+      .slice(0, limit);
+    if (targets.length === 0) return;
+
+    const sourceConv = conversationsRef.current.find((c) => c.id === source.conversationId);
+    const sourcePeerKey = sourceConv?.isSelfChat
+      ? identityKeys.publicKeyJwk
+      : source.senderId === user.id
+        ? sourceConv?.peer.publicKeyJwk
+        : source.senderPublicKey || sourceConv?.peer.publicKeyJwk;
+
+    const total = targets.length;
+    let file: File | null = null;
+    let fileExt = '';
+    let fileCategory: 'image' | 'document' = 'document';
+
+    setForwardProgress({
+      current: 1,
+      total,
+      label: source.attachment ? 'Preparing file…' : 'Encrypting…',
+      percent: 0,
+    });
+
+    try {
+      if (source.attachment) {
+        if (platformStatus?.attachmentsEnabled === false) {
+          throw new Error('File attachments are currently disabled by the administrator.');
+        }
+        file = await decryptAttachmentForForward({
+          message: source,
+          userId: user.id,
+          myPrivateKeyJwk: identityKeys.privateKeyJwk,
+          myPublicKeyJwk: identityKeys.publicKeyJwk,
+          historicalPrivateKeys,
+          sourcePeerPublicKeyJwk: sourcePeerKey,
+          onProgress: (pct) =>
+            setForwardProgress((p) => (p ? { ...p, label: 'Preparing file…', percent: pct } : p)),
+        });
+        const check = validateUploadFile(file, effectiveMaxFileSizeMb, effectiveTierLabel);
+        if (!check.valid) throw new Error(check.error || 'This file cannot be forwarded.');
+        if (check.category === 'image' && platformStatus?.imageUploadsEnabled === false) {
+          throw new Error('Image uploads are currently disabled by the administrator.');
+        }
+        if (check.category === 'document' && platformStatus?.documentUploadsEnabled === false) {
+          throw new Error('Document uploads are currently disabled by the administrator.');
+        }
+        fileExt = check.ext;
+        fileCategory = check.category;
+      }
+    } catch (err) {
+      setForwardProgress(null);
+      showToast(err instanceof Error ? err.message : 'Unable to prepare this message for forwarding.', 'error');
+      return;
+    }
+
+    const cleanText = stripForwardMark(source.plaintext || '');
+    const failures: string[] = [];
+    let lastErr = '';
+    let sent = 0;
+    let lastName = '';
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const conv = targets[i];
+      const name = conv.isSelfChat ? 'Saved Messages' : conv.peer.displayName || conv.peer.username;
+      setForwardProgress({ current: i + 1, total, label: `Sending to ${name}…`, percent: file ? 0 : 50 });
+      try {
+        const peerKey = await resolveConversationPeerKey(conv);
+        if (!peerKey) throw new Error(`${name} has not set up an encryption key yet.`);
+
+        if (file) {
+          const baseCaption = cleanText.trim() || `Shared file: ${file.name}`;
+          const caption = hops > 0 ? addForwardMark(baseCaption, hops) : baseCaption;
+          const uploader = new ResumableEncryptedUploader({
+            file,
+            conversationId: conv.id,
+            caption,
+            originalExt: fileExt,
+            mimeCategory: fileCategory,
+            replyToId: null,
+            myPrivateKeyJwk: identityKeys.privateKeyJwk,
+            myPublicKeyJwk: identityKeys.publicKeyJwk,
+            peerPublicKeyJwk: peerKey,
+            onProgress: (info) => setForwardProgress((p) => (p ? { ...p, percent: info.percent } : p)),
+          });
+          const msg = await uploader.start();
+          if (!msg) throw new Error('Upload did not finish.');
+          setCachedDecryptedMessage(
+            buildMessageDecryptCacheKey(msg.id, msg.editedAt ?? null, msg.ciphertext, msg.iv),
+            {
+              plaintext: caption,
+              attachmentMeta: {
+                fileName: file.name,
+                mimeType: file.type || 'application/octet-stream',
+                fileSize: file.size,
+                ext: fileExt,
+              },
+            }
+          );
+          await deliverForwardedMessage(msg);
+        } else {
+          const text = hops > 0 ? addForwardMark(cleanText, hops) : cleanText;
+          await postForwardText(conv.id, text, peerKey);
+        }
+
+        if (note) {
+          await postForwardText(conv.id, note, peerKey);
+        }
+        sent += 1;
+        lastName = name;
+      } catch (err) {
+        failures.push(name);
+        lastErr = err instanceof Error ? err.message : 'Unknown error';
+      }
+    }
+
+    setForwardProgress(null);
+    if (file) refreshUserStorage();
+    if (sent > 0) {
+      setForwardSource(null);
+      showToast(sent === 1 ? `Forwarded to ${lastName}.` : `Forwarded to ${sent} chats.`, 'success');
+    }
+    if (failures.length > 0) {
+      showToast(`Couldn't forward to ${failures.join(', ')}: ${lastErr}`, 'error');
+    }
+  };
+
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeConversation || !identityKeys) return;
@@ -3577,7 +3852,7 @@ export function ChatWorkspace({
                     )}
                     <span className="truncate">
                       <RichEmojiText
-                        text={conv.lastMessage.previewText || 'Encrypted message'}
+                        text={stripForwardMark(conv.lastMessage.previewText) || 'Encrypted message'}
                         size="sm"
                         plainLinks
                       />
@@ -5183,7 +5458,7 @@ export function ChatWorkspace({
             {/* Messages Scroll Area */}
             <div
               ref={messagesScrollRef}
-              className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-6 py-3 p2p-scroll"
+              className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 sm:px-6 py-3 p2p-scroll"
             >
               {hasMoreOlder && !msgSearchQuery && (
                 <div className="flex justify-center pb-3">
@@ -5302,10 +5577,10 @@ export function ChatWorkspace({
                       disableDeleteForEveryone={platformStatus?.deleteForEveryoneEnabled === false}
                       onDownloadError={(errMsg) => showToast(errMsg, 'error')}
                       onCopy={(text) => handleCopyText(text, 'Message copied.')}
-                      onReply={(m) => {
-                        setEditingMsg(null);
-                        setReplyTo(m);
-                      }}
+                      onReply={handleReplyToMessage}
+                      disableReply={Boolean(activeConversation.isBlocked)}
+                      onForward={handleOpenForward}
+                      onJumpToMessage={handleJumpToMessage}
                       onEdit={(m) => {
                         setReplyTo(null);
                         setEditingMsg(m);
@@ -5753,6 +6028,18 @@ export function ChatWorkspace({
           </div>
         </div>
       )}
+
+      <ForwardMessageModal
+        open={Boolean(forwardSource)}
+        message={forwardSource}
+        nextHops={forwardSource && user ? nextForwardHops(forwardSource, user.id) : 0}
+        conversations={conversations}
+        progress={forwardProgress}
+        onClose={() => {
+          if (!forwardProgress) setForwardSource(null);
+        }}
+        onSubmit={(ids, note) => void handleForwardSubmit(ids, note)}
+      />
 
       <ConfirmDialog
         open={confirmState.open}

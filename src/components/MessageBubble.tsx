@@ -9,6 +9,7 @@ import {
   Download,
   Edit3,
   FileText,
+  Forward,
   Loader2,
   MoreVertical,
   Plus,
@@ -29,10 +30,74 @@ import {
   removeCachedEncryptedMediaBuffer,
 } from '../lib/offlineStore.ts';
 import { isExclusiveShortcode } from '../lib/exclusiveEmojis.ts';
+import {
+  claimTouchGestureOwner,
+  findTouchById,
+  isWithinHorizontalEdgeGuard,
+  releaseTouchGestureOwner,
+} from '../lib/gestureGuard.ts';
+import { canForwardMessage, isFrequentlyForwarded, withForwardInfo } from '../lib/forwarding.ts';
 import { EmojiPicker } from './EmojiPicker.tsx';
 import { ExclusiveEmojiImg, RichEmojiText } from './RichEmojiText.tsx';
 
 const QUICK_REACTIONS = ['👍', '👎', '❤️', '😂', '😮', '😢', '🙏', '🔥'];
+
+/* ---------------- Swipe-to-reply / double-click-to-reply tuning (WhatsApp + Telegram feel) ---------------- */
+/** Movement needed before we decide horizontal (swipe) vs vertical (scroll). */
+const SWIPE_LOCK_PX = 8;
+/** Distance that arms the reply (haptic tick + icon fully visible). */
+const SWIPE_COMMIT_PX = 56;
+/** Bubble follows the finger 1:1 up to here, then rubber-bands. */
+const SWIPE_FREE_PX = 64;
+/** Hard cap so the bubble never flies off. */
+const SWIPE_MAX_PX = 96;
+/** Touches that start this close to the left edge belong to the system / chat edge-swipe-back. */
+const SWIPE_EDGE_PX = 28;
+/** A fast flick (px per ms) also replies, even if it is a bit shorter than the commit distance. */
+const SWIPE_FLICK_VELOCITY = 0.65;
+const SWIPE_SPRING_MS = 220;
+const SWIPE_SPRING_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+/** Inner controls keep their own touches (links, buttons, video/audio players, inputs). */
+const SWIPE_SKIP_SELECTOR =
+  'a, button, input, textarea, select, video, audio, [contenteditable="true"], [data-no-swipe-reply="true"]';
+/** Double-click never replies on controls, media or the reply quote (Telegram Desktop rules). */
+const DBLCLICK_SKIP_SELECTOR = `${SWIPE_SKIP_SELECTOR}, img, svg, [data-reply-quote="true"], [data-no-dblclick-reply="true"]`;
+
+function swipeRubberBand(distance: number): number {
+  if (distance <= 0) return 0;
+  if (distance <= SWIPE_FREE_PX) return distance;
+  return Math.min(SWIPE_MAX_PX, SWIPE_FREE_PX + (distance - SWIPE_FREE_PX) * 0.3);
+}
+
+function prefersReducedMotion(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
+}
+
+function hasFineHoverPointer(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+  } catch {
+    return false;
+  }
+}
+
+interface SwipeTrackState {
+  touchId: number;
+  startX: number;
+  startY: number;
+  axis: 'pending' | 'h';
+  baseX: number;
+  residual: number;
+  x: number;
+  armed: boolean;
+  lastX: number;
+  lastT: number;
+  vx: number;
+}
 
 function collectUniqueCandidateKeys(
   ...keys: Array<JsonWebKey | null | undefined>
@@ -138,6 +203,11 @@ interface MessageBubbleProps {
   onDownloadError?: (message: string) => void;
   onCopy: (text: string) => void;
   onReply: (message: EncryptedMessage) => void;
+  /** Hide Reply + disable swipe / double-click reply (e.g. blocked chat). */
+  disableReply?: boolean;
+  onForward?: (message: EncryptedMessage) => void;
+  /** Tap on the reply quote -> scroll to the original message. */
+  onJumpToMessage?: (messageId: string) => void;
   onEdit: (message: EncryptedMessage) => void;
   onRetry?: (message: EncryptedMessage) => void;
   onReact?: (message: EncryptedMessage, emoji: string) => void;
@@ -195,6 +265,9 @@ function MessageBubbleView({
   onDownloadError,
   onCopy,
   onReply,
+  disableReply = false,
+  onForward,
+  onJumpToMessage,
   onEdit,
   onRetry,
   onReact,
@@ -298,7 +371,221 @@ function MessageBubbleView({
     }
   };
 
+  // ===================== Swipe-to-reply (touch) + double-click-to-reply (mouse) =====================
+  // Painted straight onto the DOM inside requestAnimationFrame (no React re-render per frame), so the
+  // drag stays at display refresh rate even on low-end phones. Vertical scrolling is never blocked:
+  // the page keeps its global `touch-action: pan-y`, and we only take over after an 8px horizontal lock.
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const bubbleRef = useRef<HTMLDivElement | null>(null);
+  const replyIconRef = useRef<HTMLDivElement | null>(null);
+  const swipeRef = useRef<SwipeTrackState | null>(null);
+  const swipeRafRef = useRef<number | null>(null);
+  const swipePendingXRef = useRef(0);
+  const swipeSettleTimerRef = useRef<number | null>(null);
+  const suppressClickUntilRef = useRef(0);
+  const lastPointerTypeRef = useRef('');
+
+  const canReplyGesture =
+    !disableReply &&
+    !message.deletedForEveryone &&
+    !message.isDecrypting &&
+    message.deliveryState !== 'sending' &&
+    message.deliveryState !== 'failed';
+
+  const paintSwipe = (x: number) => {
+    const bubble = bubbleRef.current;
+    if (bubble) bubble.style.transform = `translate3d(${x.toFixed(2)}px, 0, 0)`;
+    const icon = replyIconRef.current;
+    if (icon) {
+      const p = Math.max(0, Math.min(1, x / SWIPE_COMMIT_PX));
+      const bump = x >= SWIPE_COMMIT_PX ? 1.08 : 1;
+      icon.style.opacity = p.toFixed(3);
+      icon.style.transform = `translateY(-50%) scale(${((0.55 + 0.45 * p) * bump).toFixed(3)})`;
+    }
+  };
+
+  const scheduleSwipePaint = (x: number) => {
+    swipePendingXRef.current = x;
+    if (swipeRafRef.current !== null) return;
+    swipeRafRef.current = window.requestAnimationFrame(() => {
+      swipeRafRef.current = null;
+      paintSwipe(swipePendingXRef.current);
+    });
+  };
+
+  const clearSwipeSettleTimer = () => {
+    if (swipeSettleTimerRef.current !== null) {
+      window.clearTimeout(swipeSettleTimerRef.current);
+      swipeSettleTimerRef.current = null;
+    }
+  };
+
+  const resetSwipeStyles = () => {
+    const bubble = bubbleRef.current;
+    if (bubble) {
+      bubble.style.transition = '';
+      bubble.style.transform = '';
+      bubble.style.willChange = '';
+    }
+    const icon = replyIconRef.current;
+    if (icon) {
+      icon.style.transition = '';
+      icon.style.opacity = '0';
+      icon.style.transform = 'translateY(-50%) scale(0.55)';
+    }
+  };
+
+  /** Spring the bubble back home (instant under "reduce motion"). */
+  const springSwipeBack = () => {
+    if (swipeRafRef.current !== null) {
+      window.cancelAnimationFrame(swipeRafRef.current);
+      swipeRafRef.current = null;
+    }
+    clearSwipeSettleTimer();
+    const bubble = bubbleRef.current;
+    const icon = replyIconRef.current;
+    if (!bubble) return;
+    if (prefersReducedMotion()) {
+      resetSwipeStyles();
+      return;
+    }
+    bubble.style.transition = `transform ${SWIPE_SPRING_MS}ms ${SWIPE_SPRING_EASE}`;
+    if (icon) {
+      icon.style.transition = `opacity 160ms ease-out, transform ${SWIPE_SPRING_MS}ms ${SWIPE_SPRING_EASE}`;
+    }
+    paintSwipe(0);
+    swipeSettleTimerRef.current = window.setTimeout(() => {
+      swipeSettleTimerRef.current = null;
+      if (!swipeRef.current || swipeRef.current.axis !== 'h') resetSwipeStyles();
+    }, SWIPE_SPRING_MS + 40);
+  };
+
+  const finishSwipe = (allowCommit: boolean) => {
+    const s = swipeRef.current;
+    swipeRef.current = null;
+    if (!s) return;
+    releaseTouchGestureOwner(s.touchId, 'message-swipe');
+    if (s.axis !== 'h') return;
+    const fire =
+      allowCommit &&
+      (s.x >= SWIPE_COMMIT_PX || (s.vx >= SWIPE_FLICK_VELOCITY && s.x >= SWIPE_COMMIT_PX * 0.5));
+    springSwipeBack();
+    if (fire) {
+      if (!s.armed) triggerHaptic();
+      suppressClickUntilRef.current = Date.now() + 450;
+      onReply(message);
+    }
+  };
+
+  const beginSwipeTracking = (e: React.TouchEvent) => {
+    if (swipeRef.current) {
+      // A second finger joined (pinch) -> drop the swipe cleanly. A stale single-finger state is just reset.
+      finishSwipe(false);
+      if (e.touches.length !== 1) return;
+    }
+    if (e.touches.length !== 1 || !canReplyGesture || reactionBarOpen || menuOpen) return;
+    const target = e.target as Element | null;
+    if (target && typeof target.closest === 'function' && target.closest(SWIPE_SKIP_SELECTOR)) return;
+    const touch = e.touches[0];
+    if (touch.clientX <= SWIPE_EDGE_PX || isWithinHorizontalEdgeGuard(touch.clientX)) return;
+    swipeRef.current = {
+      touchId: touch.identifier,
+      startX: touch.clientX,
+      startY: touch.clientY,
+      axis: 'pending',
+      baseX: touch.clientX,
+      residual: 0,
+      x: 0,
+      armed: false,
+      lastX: touch.clientX,
+      lastT: e.timeStamp,
+      vx: 0,
+    };
+  };
+
+  /** Returns true while this touch is an active horizontal reply swipe. */
+  const trackSwipeMove = (e: React.TouchEvent): boolean => {
+    const s = swipeRef.current;
+    if (!s) return false;
+    if (e.touches.length !== 1) {
+      finishSwipe(false);
+      return false;
+    }
+    const touch = findTouchById(e.touches, s.touchId);
+    if (!touch) {
+      finishSwipe(false);
+      return false;
+    }
+    if (s.axis === 'pending') {
+      const dx = touch.clientX - s.startX;
+      const dy = touch.clientY - s.startY;
+      if (Math.abs(dx) < SWIPE_LOCK_PX && Math.abs(dy) < SWIPE_LOCK_PX) return false;
+      const horizontal = dx > 0 && Math.abs(dx) > Math.abs(dy) * 1.2;
+      if (
+        !horizontal ||
+        longPressTriggeredRef.current ||
+        !claimTouchGestureOwner(s.touchId, 'message-swipe')
+      ) {
+        // Vertical scroll, a left swipe, or another gesture owns this touch: give up for this touch.
+        swipeRef.current = null;
+        return false;
+      }
+      s.axis = 'h';
+      s.baseX = touch.clientX;
+      s.lastX = touch.clientX;
+      s.lastT = e.timeStamp;
+      clearLongPress();
+      clearSwipeSettleTimer();
+      const bubble = bubbleRef.current;
+      const row = rowRef.current;
+      const icon = replyIconRef.current;
+      if (bubble) {
+        // Continue smoothly from wherever a still-running spring-back currently is.
+        try {
+          const m = new DOMMatrixReadOnly(window.getComputedStyle(bubble).transform);
+          s.residual = Number.isFinite(m.m41) ? Math.max(0, m.m41) : 0;
+        } catch {
+          s.residual = 0;
+        }
+        bubble.style.transition = 'none';
+        bubble.style.willChange = 'transform';
+      }
+      if (icon && bubble && row) {
+        icon.style.transition = 'none';
+        icon.style.left = `${Math.max(4, bubble.offsetLeft + 6)}px`;
+      }
+    }
+    const raw = touch.clientX - s.baseX + s.residual;
+    const x = swipeRubberBand(raw);
+    const dt = e.timeStamp - s.lastT;
+    if (dt > 0) {
+      const instant = (touch.clientX - s.lastX) / dt;
+      s.vx = s.vx * 0.2 + instant * 0.8;
+      s.lastX = touch.clientX;
+      s.lastT = e.timeStamp;
+    }
+    s.x = x;
+    const armed = x >= SWIPE_COMMIT_PX;
+    if (armed && !s.armed) triggerHaptic();
+    s.armed = armed; // dragging back below the threshold re-arms the haptic tick
+    scheduleSwipePaint(x);
+    return true;
+  };
+
+  useEffect(
+    () => () => {
+      const s = swipeRef.current;
+      if (s) releaseTouchGestureOwner(s.touchId, 'message-swipe');
+      swipeRef.current = null;
+      if (swipeRafRef.current !== null) window.cancelAnimationFrame(swipeRafRef.current);
+      clearSwipeSettleTimer();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
   const handleTouchStart = (e: React.TouchEvent) => {
+    beginSwipeTracking(e);
     if (!canReact) return;
     if (e.touches.length === 2) {
       clearLongPress();
@@ -314,6 +601,8 @@ function MessageBubbleView({
     touchOriginRef.current = { x: touch.clientX, y: touch.clientY };
     clearLongPress();
     longPressTimerRef.current = window.setTimeout(() => {
+      if (swipeRef.current?.axis === 'h') return;
+      swipeRef.current = null;
       longPressTriggeredRef.current = true;
       triggerHaptic();
       setMenuOpen(false);
@@ -323,6 +612,7 @@ function MessageBubbleView({
   };
 
   const handleTouchMove = (e: React.TouchEvent) => {
+    if (trackSwipeMove(e)) return;
     if (e.touches.length === 2 && pinchStartDistRef.current !== null && canReact) {
       clearLongPress();
       const dx = e.touches[0].clientX - e.touches[1].clientX;
@@ -349,9 +639,60 @@ function MessageBubbleView({
     }
   };
 
-  const handleTouchEndOrCancel = () => {
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    const s = swipeRef.current;
+    if (s && findTouchById(e.changedTouches, s.touchId)) {
+      finishSwipe(true);
+    }
     pinchStartDistRef.current = null;
     clearLongPress();
+  };
+
+  const handleTouchCancel = () => {
+    finishSwipe(false);
+    pinchStartDistRef.current = null;
+    clearLongPress();
+  };
+
+  /** Swallow the synthetic click that some browsers fire right after a reply swipe. */
+  const handleClickCapture = (e: React.MouseEvent) => {
+    if (Date.now() < suppressClickUntilRef.current) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+
+  const isDoubleClickReplyTarget = (e: React.MouseEvent): boolean => {
+    if (!canReplyGesture || reactionBarOpen) return false;
+    if (lastPointerTypeRef.current && lastPointerTypeRef.current !== 'mouse') return false;
+    if (!hasFineHoverPointer()) return false;
+    const target = e.target as Element | null;
+    if (!target || typeof target.closest !== 'function') return false;
+    if (target.closest(DBLCLICK_SKIP_SELECTOR)) return false;
+    return true;
+  };
+
+  const handleRowPointerDown = (e: React.PointerEvent) => {
+    lastPointerTypeRef.current = e.pointerType || '';
+  };
+
+  const handleRowMouseDown = (e: React.MouseEvent) => {
+    // Second press of a double-click: stop the browser from word-selecting, the double-click replies instead.
+    if (e.detail === 2 && e.button === 0 && isDoubleClickReplyTarget(e)) {
+      const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+      const hasRealSelection = Boolean(sel && !sel.isCollapsed && sel.toString().trim());
+      if (!hasRealSelection) e.preventDefault();
+    }
+  };
+
+  const handleRowDoubleClick = (e: React.MouseEvent) => {
+    if (!isDoubleClickReplyTarget(e)) return;
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+    // The user is selecting text (drag-select / triple-click) -> keep the selection, no reply.
+    if (sel && !sel.isCollapsed && sel.toString().trim() && rowRef.current?.contains(sel.anchorNode)) return;
+    e.preventDefault();
+    setMenuOpen(false);
+    onReply(message);
   };
 
   const handleSelectReaction = (emoji: string) => {
@@ -713,11 +1054,16 @@ function MessageBubbleView({
 
   return (
     <div
+      ref={rowRef}
       data-message-id={message.id}
-      className={`group flex w-full ${isMine ? 'justify-end' : 'justify-start'} ${
+      data-no-tab-swipe="true"
+      className={`group relative flex w-full ${isMine ? 'justify-end' : 'justify-start'} ${
         aggregatedReactions.length > 0 ? 'mb-3.5' : 'mb-1.5'
       }`}
       onMouseLeave={() => setMenuOpen(false)}
+      onPointerDown={handleRowPointerDown}
+      onMouseDown={handleRowMouseDown}
+      onDoubleClick={handleRowDoubleClick}
     >
       {reactionBarOpen && (
         <div
@@ -729,11 +1075,25 @@ function MessageBubbleView({
         />
       )}
 
+      {canReplyGesture && (
+        <div
+          ref={replyIconRef}
+          aria-hidden="true"
+          className="pointer-events-none absolute top-1/2 left-1 w-8 h-8 rounded-full bg-black/[0.08] dark:bg-white/[0.14] text-[#008069] dark:text-emerald-300 flex items-center justify-center"
+          style={{ opacity: 0, transform: 'translateY(-50%) scale(0.55)' }}
+        >
+          <Reply className="w-4 h-4" />
+        </div>
+      )}
+
       <div
+        ref={bubbleRef}
+        data-message-bubble="true"
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEndOrCancel}
-        onTouchCancel={handleTouchEndOrCancel}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchCancel}
+        onClickCapture={handleClickCapture}
         onContextMenu={(e) => {
           if (!canReact) return;
           e.preventDefault();
@@ -798,9 +1158,46 @@ function MessageBubbleView({
             )}
           </div>
         )}
-        {/* Reply preview quote */}
+        {/* Forwarded label (WhatsApp style; hop count travels end-to-end encrypted inside the message) */}
+        {(message.forwardHops ?? 0) > 0 && !message.deletedForEveryone && (
+          <div className="mb-0.5 pr-6 flex items-center gap-1 text-[11.5px] italic text-slate-500 dark:text-slate-300/80 select-none">
+            {isFrequentlyForwarded(message.forwardHops ?? 0) ? (
+              <span className="inline-flex items-center shrink-0" aria-hidden="true">
+                <Forward className="w-3.5 h-3.5" />
+                <Forward className="w-3.5 h-3.5 -ml-2" />
+              </span>
+            ) : (
+              <Forward className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span>{isFrequentlyForwarded(message.forwardHops ?? 0) ? 'Forwarded many times' : 'Forwarded'}</span>
+          </div>
+        )}
+
+        {/* Reply preview quote (tap / click to jump to the original message) */}
         {repliedMessage && !message.deletedForEveryone && (
-          <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-black/5 dark:bg-black/25 border border-black/10 dark:border-white/10 text-xs">
+          <div
+            data-reply-quote="true"
+            role={onJumpToMessage ? 'button' : undefined}
+            tabIndex={onJumpToMessage ? 0 : undefined}
+            title={onJumpToMessage ? 'Go to original message' : undefined}
+            onClick={(e) => {
+              if (!onJumpToMessage) return;
+              e.stopPropagation();
+              onJumpToMessage(repliedMessage.id);
+            }}
+            onKeyDown={(e) => {
+              if (!onJumpToMessage) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onJumpToMessage(repliedMessage.id);
+              }
+            }}
+            className={`mb-1.5 px-2.5 py-1.5 rounded-lg bg-black/5 dark:bg-black/25 border border-black/10 dark:border-white/10 border-l-[3px] border-l-[#00A884] text-xs ${
+              onJumpToMessage
+                ? 'cursor-pointer select-none hover:bg-black/[0.08] dark:hover:bg-black/35 active:bg-black/10 transition-colors'
+                : ''
+            }`}
+          >
             <div className="font-semibold text-[#008069] dark:text-emerald-300 truncate">
               {repliedMessage.senderId === message.senderId ? 'Message' : 'Reply'}
             </div>
@@ -832,7 +1229,7 @@ function MessageBubbleView({
           <>
             {/* Attachment rendering */}
             {message.attachment && (
-              <div className="mb-1.5 space-y-2">
+              <div className="mb-1.5 space-y-2" data-no-dblclick-reply="true">
                 {isImage && previewUrl && (
                   <div className="relative inline-block overflow-hidden rounded-xl bg-black/5 dark:bg-black/20">
                     <img
@@ -1207,7 +1604,7 @@ function MessageBubbleView({
                 Copy message
               </button>
             )}
-            {!message.deletedForEveryone && !isFailedSend && (
+            {!disableReply && !message.deletedForEveryone && !isFailedSend && (
               <button
                 type="button"
                 onClick={() => {
@@ -1220,7 +1617,20 @@ function MessageBubbleView({
                 Reply
               </button>
             )}
-            {!disableEdit && isMine && !message.deletedForEveryone && message.messageType === 'text' && !isFailedSend && (
+            {onForward && canForwardMessage(message) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onForward(message);
+                }}
+                className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-700/70 text-left"
+              >
+                <Forward className="w-3.5 h-3.5" />
+                Forward
+              </button>
+            )}
+            {!disableEdit && isMine && !message.deletedForEveryone && message.messageType === 'text' && !isFailedSend && !(message.forwardHops ?? 0) && (
               <button
                 type="button"
                 onClick={() => {
@@ -1280,7 +1690,18 @@ function MessageBubbleView({
  */
 const MemoMessageBubbleView = React.memo(MessageBubbleView);
 
-export function MessageBubble(props: MessageBubbleProps) {
+export function MessageBubble(rawProps: MessageBubbleProps) {
+  // Safety net: whatever path produced the message (live socket, offline cache, edit event...), the
+  // invisible E2E forward mark is always turned into `forwardHops` before anything is rendered.
+  const normalizedMessage = useMemo(() => withForwardInfo(rawProps.message), [rawProps.message]);
+  const normalizedReplied = useMemo(
+    () => (rawProps.repliedMessage ? withForwardInfo(rawProps.repliedMessage) : rawProps.repliedMessage),
+    [rawProps.repliedMessage]
+  );
+  const props: MessageBubbleProps =
+    normalizedMessage === rawProps.message && normalizedReplied === rawProps.repliedMessage
+      ? rawProps
+      : { ...rawProps, message: normalizedMessage, repliedMessage: normalizedReplied };
   const latestRef = useRef(props);
   latestRef.current = props;
   const proxiesRef = useRef<Map<string, (...args: unknown[]) => unknown>>(new Map());

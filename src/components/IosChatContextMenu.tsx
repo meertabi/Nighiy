@@ -22,6 +22,7 @@ import { formatChatTimestamp } from '../lib/validation.ts';
 import { Avatar } from './Avatar.tsx';
 import { formatLinkDisplayText } from './RichEmojiText.tsx';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
+import { stripForwardMark } from '../lib/forwarding.ts';
 
 interface IosChatContextMenuProps {
   conversation: ConversationSummary | null;
@@ -124,7 +125,7 @@ export function IosChatContextMenu({
                     : conversation.lastMessage?.deletedForEveryone
                       ? 'This message was deleted'
                       : conversation.lastMessage?.previewText
-                        ? formatLinkDisplayText(conversation.lastMessage.previewText)
+                        ? formatLinkDisplayText(stripForwardMark(conversation.lastMessage.previewText))
                         : conversation.isSelfChat
                           ? 'Saved notes & encrypted files'
                           : `@${conversation.peer.username}`}

@@ -944,3 +944,19 @@ html.lg-on:not(.dark) .lg-strip {
 
 
 
+
+
+/* Round 11: reply-quote jump highlight (WhatsApp-style flash on the original message row) */
+@keyframes p2p-msg-flash {
+  0% { background-color: rgba(0, 168, 132, 0); }
+  18% { background-color: rgba(0, 168, 132, 0.22); }
+  60% { background-color: rgba(0, 168, 132, 0.16); }
+  100% { background-color: rgba(0, 168, 132, 0); }
+}
+.p2p-msg-flash {
+  border-radius: 14px;
+  animation: p2p-msg-flash 1.6s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .p2p-msg-flash { animation-duration: 1.2s; }
+}

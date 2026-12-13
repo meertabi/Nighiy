@@ -1,6 +1,6 @@
 export const HORIZONTAL_EDGE_GUARD_PX = 24;
 
-export type TouchGestureOwner = 'none' | 'chat-row' | 'tab-pager';
+export type TouchGestureOwner = 'none' | 'chat-row' | 'tab-pager' | 'message-swipe';
 
 export const CHAT_ROW_SELECTOR = '[data-chat-row="true"]';
 export const NO_TAB_SWIPE_SELECTOR =
