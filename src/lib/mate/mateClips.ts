@@ -96,6 +96,124 @@ export interface MateClipData {
   hips: { times: Float32Array; values: Float32Array } | null;
   /** Hips translation is relative (procedural clips): add to the model's own rest hips. */
   hipsRelative?: boolean;
+  /** Forward-walk length before any trimmed turnaround (used for speed, not loop cutoff). */
+  walkFor?: number;
+}
+
+export const WALK_CLIP_RE = /walk|jog|run|strut|march|stroll/i;
+
+const trimCache = new WeakMap<MateClipData, MateClipData>();
+
+/**
+ * Runway / Mixamo walk clips ("Catwalk Walk") often walk forward, turn 180°, and walk back.
+ * Since our buddy faces the direction she walks on screen, playing the turnaround turns her
+ * upside down / backwards relative to movement. Trim the clip cleanly to the forward loop!
+ */
+export function trimTurnaround(data: MateClipData): MateClipData {
+  const cached = trimCache.get(data);
+  if (cached) return cached;
+  const trimmed = trimTurnaroundRaw(data);
+  trimCache.set(data, trimmed);
+  return trimmed;
+}
+
+function trimTurnaroundRaw(data: MateClipData): MateClipData {
+  const hipsRot = data.rotations.get('hips');
+  if (!hipsRot) return data;
+  const n = hipsRot.times.length;
+  if (n < 12 || data.duration <= 0) return data;
+  // Require uniform frame count across rotations and hips track so frame indices match directly.
+  for (const r of data.rotations.values()) if (r.times.length !== n) return data;
+  if (data.hips && data.hips.times.length !== n) return data;
+
+  const dt = hipsRot.times[n - 1] / (n - 1);
+  if (!Number.isFinite(dt) || dt <= 0) return data;
+
+  // Unwrap hips facing yaw (radians around world +Y).
+  const yaw = new Float32Array(n);
+  const rv = hipsRot.values;
+  for (let i = 0; i < n; i++) {
+    const x = rv[i * 4];
+    const y = rv[i * 4 + 1];
+    const z = rv[i * 4 + 2];
+    const w = rv[i * 4 + 3];
+    let ang = Math.atan2(2 * (x * z + w * y), 1 - 2 * (x * x + y * y));
+    if (i > 0) {
+      let d = ang - yaw[i - 1];
+      while (d > Math.PI) d -= 2 * Math.PI;
+      while (d < -Math.PI) d += 2 * Math.PI;
+      ang = yaw[i - 1] + d;
+    }
+    yaw[i] = ang;
+  }
+
+  const baseYaw = yaw[0];
+  let turnAt = -1;
+  const turnRad = (60 * Math.PI) / 180;
+  for (let i = 1; i < n; i++) {
+    if (Math.abs(yaw[i] - baseYaw) > turnRad) {
+      turnAt = i;
+      break;
+    }
+  }
+  if (turnAt < 0) return data;
+
+  // Backtrack out of the start of the turn.
+  const quietRad = (25 * Math.PI) / 180;
+  let s1 = turnAt - 1;
+  while (s1 > 1 && Math.abs(yaw[s1] - baseYaw) > quietRad) s1--;
+  const minLen = Math.max(4, Math.round(0.8 / dt));
+  if (s1 < minLen + 1) return data;
+
+  // Find the cleanest loop window [a..b] inside [0..s1].
+  const bones = Array.from(data.rotations.values());
+  const hv = data.hips?.values;
+  let bestScore = Infinity;
+  let a0 = 0;
+  let b0 = s1;
+  const aMax = Math.floor(s1 * 0.5);
+  for (let a = 0; a <= aMax; a++) {
+    for (let b = a + minLen; b <= s1; b++) {
+      let score = 0;
+      for (const tr of bones) {
+        const av = tr.values;
+        const ai = a * 4;
+        const bi = b * 4;
+        const dot = Math.abs(
+          av[ai] * av[bi] + av[ai + 1] * av[bi + 1] + av[ai + 2] * av[bi + 2] + av[ai + 3] * av[bi + 3]
+        );
+        score += 1 - Math.min(1, dot);
+      }
+      if (hv) score += Math.abs(hv[a * 3 + 1] - hv[b * 3 + 1]) * 2;
+      // Gently prefer longer loops so we keep a full stride.
+      score += 0.1 * ((s1 - (b - a)) / s1);
+      if (score < bestScore) {
+        bestScore = score;
+        a0 = a;
+        b0 = b;
+      }
+    }
+  }
+
+  const m = b0 - a0 + 1;
+  const times = new Float32Array(m);
+  for (let i = 0; i < m; i++) times[i] = i * dt;
+
+  const rotations = new Map<VRMHumanBoneName, { times: Float32Array; values: Float32Array }>();
+  for (const [k, tr] of data.rotations) {
+    rotations.set(k, { times, values: tr.values.slice(a0 * 4, (b0 + 1) * 4) });
+  }
+  const hips = data.hips
+    ? { times, values: data.hips.values.slice(a0 * 3, (b0 + 1) * 3) }
+    : null;
+
+  return {
+    ...data,
+    duration: (m - 1) * dt,
+    rotations,
+    hips,
+    walkFor: s1 * dt,
+  };
 }
 
 function b64ToBytes(b64: string): Uint8Array {

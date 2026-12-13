@@ -866,6 +866,7 @@ export function adminListBuddy() {
     codes,
     sharedClips,
     sharedClipsUrl: sharedClipsVersion() ? `/buddy/shared-clips.json?v=${sharedClipsVersion()}` : '',
+    voicePacks: listBuiltinVoicePacks(),
     voices: listVoiceRows().map((r) => ({
       id: r.id,
       modelId: r.model_id,
@@ -1016,6 +1017,7 @@ export async function adminDeleteBuddyModel(id: string) {
     await pgDb!.execute(sql`DELETE FROM buddy_anim_configs WHERE model_id = ${id}`);
     await pgDb!.execute(sql`DELETE FROM buddy_voices WHERE model_id = ${id}`);
   });
+  await clearSeedMarkers(id).catch(() => undefined);
   return adminDone();
 }
 
@@ -1471,6 +1473,7 @@ export async function serveBuddyVoice(req: Request, res: Response): Promise<void
 // ---------------------------------------------------------------------------
 interface VoicePack {
   id: string;
+  label: string;
   url: string;
   sha256: string;
   /** Model name that means this character. */
@@ -1479,47 +1482,68 @@ interface VoicePack {
   glbRe?: RegExp;
   /** Also give the pack to the built-in default model (Nezuko). */
   builtin?: boolean;
+  /** Line indexes from older uploads of this pack that are wrong and should be removed. */
+  retired?: number[];
+  /** Older pack id replaced by this pack (removes its lines before adding the new ones). */
+  replaces?: { id: string; lines: number };
 }
 
 const VOICE_PACKS: VoicePack[] = [
   {
-    id: 'rem-v1',
+    id: 'rem-v2',
+    label: 'Rem (12 lines)',
     url: 'https://www.dropbox.com/scl/fi/45u6lgk9koon0puf7kx72/rem-voices-v1.json?rlkey=xdvnkjxunvcng0ny344wsdr4z&dl=1',
     sha256: '84a8abfe0530fd096cfc6523fcc6506d0ab837c6cfa1e940b08753569368660b',
-    nameRe: /(^|[^a-z])rem([^a-z]|$)/i,
+    // Matches "Rem", "Chibi Rem", "Rem (Re:Zero)", "Remu", "レム", ...
+    nameRe: /(^|[^a-z]|chibi|mini|maid)rem(u)?([^a-z]|$)|レム/i,
     glbRe: /^(m_)?rem([._\s-]|$)/i,
+    replaces: { id: 'rem-v1', lines: 12 },
   },
   {
     // Built-in default model is Nezuko, so she gets her voice without any upload.
     id: 'nezuko-v1',
+    label: 'Nezuko (4 lines)',
     url: 'https://www.dropbox.com/scl/fi/sldaqp1rdr1qqkj0zj41l/nezuko-voices-v1.json?rlkey=o3bsbqu3wvuaxxeh2kaa3rtw4&dl=1',
     sha256: '052736a97ca3581aaada231e29964f7f8fc48aff53c4c334721ed394208d825c',
-    nameRe: /nezuko|neziko/i,
+    nameRe: /nezuko|neziko|ねず子|禰豆子/i,
     glbRe: /^neziko_/i,
     builtin: true,
+    // Index 1 was an Inosuke ("Gempachiro...") clip that slipped into the pack.
+    retired: [1],
   },
   {
     // Honami's GLB uses generic VRoid part names, so only the model name can tell.
     id: 'honami-v1',
+    label: 'Honami Ichinose (14 lines)',
     url: 'https://www.dropbox.com/scl/fi/7c7xlbcrjhi2cmg7y8609/honami-voices-v1.json?rlkey=5dpo69cojxjxb66jq5spi0tzq&dl=1',
     sha256: '0ca9a55bebadfd96fd29045824ddca4495bfe8167ab5df194597478a373337f5',
-    nameRe: /honami|ichinose/i,
+    nameRe: /honami|ichinose|一之瀬|帆波/i,
   },
 ];
 
+export function listBuiltinVoicePacks(): Array<{ id: string; label: string }> {
+  return VOICE_PACKS.map((p) => ({ id: p.id, label: p.label }));
+}
+
 let voiceSeedAt = 0;
 let voiceSeeding: Promise<void> | null = null;
+let voiceSeedAgain = false;
 const packBytes = new Map<string, Buffer>();
 const glbNameCache = new Map<string, string[]>();
 
 function kickDefaultVoiceSeed(force = false): void {
-  if (voiceSeeding) return;
-  if (!force && Date.now() - voiceSeedAt < 5 * 60_000) return;
+  if (voiceSeeding) {
+    if (force) voiceSeedAgain = true;
+    return;
+  }
+  if (!force && Date.now() - voiceSeedAt < 60_000) return;
   voiceSeedAt = Date.now();
+  voiceSeedAgain = false;
   voiceSeeding = seedDefaultVoices()
     .catch((err) => console.warn('[buddy-voices] voice pack:', err instanceof Error ? err.message : err))
     .finally(() => {
       voiceSeeding = null;
+      if (voiceSeedAgain) kickDefaultVoiceSeed(true);
     });
 }
 
@@ -1528,10 +1552,10 @@ async function glbPartNames(r: BuddyModelRow): Promise<string[]> {
   const ck = `${r.id}@${r.version}`;
   const hit = glbNameCache.get(ck);
   if (hit) return hit;
-  let names: string[] = [];
   try {
     const file = await resolveModelFile(r);
     const fh = await fs.promises.open(file, 'r');
+    let names: string[] = [];
     try {
       const head = Buffer.alloc(20);
       await fh.read(head, 0, 20, 0);
@@ -1545,35 +1569,58 @@ async function glbPartNames(r: BuddyModelRow): Promise<string[]> {
     } finally {
       await fh.close();
     }
-  } catch {
-    names = [];
+    glbNameCache.set(ck, names);
+    return names;
+  } catch (err) {
+    console.warn(`[buddy-voices] glb scan ${r.id}:`, err instanceof Error ? err.message : err);
+    return [];
   }
-  glbNameCache.set(ck, names);
-  return names;
 }
 
 async function loadVoicePack(pack: VoicePack): Promise<Array<{ key: string; name: string; buf: Buffer }>> {
   let raw = packBytes.get(pack.id);
   if (!raw) {
-    const res = await fetch(pack.url, { redirect: 'follow', signal: AbortSignal.timeout(30_000) });
-    if (!res.ok) throw new Error(`pack ${pack.id}: HTTP ${res.status}`);
-    raw = Buffer.from(await res.arrayBuffer());
-    const sum = crypto.createHash('sha256').update(raw).digest('hex');
-    if (sum !== pack.sha256) throw new Error(`pack ${pack.id}: checksum mismatch`);
-    packBytes.set(pack.id, raw);
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch(pack.url, { redirect: 'follow', signal: AbortSignal.timeout(45_000) });
+        if (!res.ok) throw new Error(`pack ${pack.id}: HTTP ${res.status}`);
+        const buf = Buffer.from(await res.arrayBuffer());
+        const sum = crypto.createHash('sha256').update(buf).digest('hex');
+        if (sum !== pack.sha256) throw new Error(`pack ${pack.id}: checksum mismatch`);
+        raw = buf;
+        packBytes.set(pack.id, raw);
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      }
+    }
+    if (!raw) throw lastErr instanceof Error ? lastErr : new Error(`pack ${pack.id}: download failed`);
   }
   const data = JSON.parse(raw.toString('utf8')) as { lines?: Array<{ key?: string; name?: string; b64?: string }> };
-  return (data.lines || [])
-    .map((l) => ({ key: String(l.key || ''), name: String(l.name || 'Voice').slice(0, 60), buf: Buffer.from(String(l.b64 || ''), 'base64') }))
-    .filter((l) => l.key && l.buf.length && l.buf.length <= MAX_VOICE_BYTES && sniffAudioMime(l.buf));
+  // Keep line indexes steady so `retired: [i]` always points at the same line.
+  return (data.lines || []).map((l) => {
+    const key = String(l.key || '');
+    const buf = Buffer.from(String(l.b64 || ''), 'base64');
+    if (!key || !buf.length || buf.length > MAX_VOICE_BYTES || !sniffAudioMime(buf)) {
+      return { key: '', name: '', buf: Buffer.alloc(0) };
+    }
+    return { key, name: String(l.name || 'Voice').slice(0, 60), buf };
+  });
+}
+
+function packLineId(packId: string, modelId: string, i: number): string {
+  return `v${crypto.createHash('sha256').update(`${packId}:${modelId}:${i}`).digest('hex').slice(0, 12)}`;
 }
 
 async function seedMarkerSet(key: string): Promise<boolean> {
+  if (db.prepare('SELECT 1 AS x FROM platform_settings WHERE key = ?').get(key)) return true;
   if (pgDb) {
     const rows = await pgSelect(`SELECT 1 AS x FROM platform_settings WHERE key = '${key.replace(/'/g, "''")}'`);
     return rows.length > 0;
   }
-  return !!db.prepare('SELECT 1 AS x FROM platform_settings WHERE key = ?').get(key);
+  return false;
 }
 
 async function writeSeedMarker(key: string): Promise<void> {
@@ -1587,40 +1634,99 @@ async function writeSeedMarker(key: string): Promise<void> {
   }
 }
 
+async function deleteVoiceIds(ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  const del = db.prepare('DELETE FROM buddy_voices WHERE id = ?');
+  for (const id of ids) {
+    del.run(id);
+    if (pgDb) await pgDb.execute(sql`DELETE FROM buddy_voices WHERE id = ${id}`);
+  }
+}
+
+async function cleanPackLines(pack: VoicePack, modelId: string, includeReplaced: boolean): Promise<void> {
+  const ids: string[] = [];
+  for (const i of pack.retired || []) ids.push(packLineId(pack.id, modelId, i));
+  if (includeReplaced && pack.replaces) {
+    for (let i = 0; i < pack.replaces.lines; i++) ids.push(packLineId(pack.replaces.id, modelId, i));
+  }
+  await deleteVoiceIds(ids);
+}
+
+async function addPackToModel(pack: VoicePack, modelId: string): Promise<number> {
+  const lines = await loadVoicePack(pack);
+  await cleanPackLines(pack, modelId, true);
+  const retired = new Set(pack.retired || []);
+  const have = (db.prepare('SELECT COUNT(*) AS n FROM buddy_voices WHERE model_id = ?').get(modelId) as { n: number }).n;
+  let room = MAX_VOICES_PER_MODEL - Number(have);
+  let added = 0;
+  const ins = db.prepare(
+    `INSERT OR IGNORE INTO buddy_voices (id, model_id, clip_key, name, mime, data, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  for (let i = 0; i < lines.length && room > 0; i++) {
+    const l = lines[i];
+    if (retired.has(i) || !l.key) continue;
+    // Same id on every server instance → a line is never added twice.
+    const id = packLineId(pack.id, modelId, i);
+    const mime = sniffAudioMime(l.buf) || 'audio/mpeg';
+    const at = new Date(Date.now() + i).toISOString();
+    ins.run(id, modelId, l.key, l.name, mime, l.buf, l.buf.length, at);
+    if (pgDb) {
+      await pgDb.execute(sql`INSERT INTO buddy_voices (id, model_id, clip_key, name, mime, data_b64, size_bytes, created_at)
+        VALUES (${id}, ${modelId}, ${l.key}, ${l.name}, ${mime}, ${l.buf.toString('base64')}, ${l.buf.length}, ${at})
+        ON CONFLICT (id) DO NOTHING`);
+    }
+    room--;
+    added++;
+  }
+  return added;
+}
+
 async function seedDefaultVoices(): Promise<void> {
   const models = listModelRows();
   for (const pack of VOICE_PACKS) {
-    const targets: Array<BuddyModelRow | null> = [...(pack.builtin ? [null] : []), ...models];
-    for (const r0 of targets) {
-      const r = r0 || ({ id: BUILTIN_MODEL_ID, name: BUILTIN_MODEL.name } as BuddyModelRow);
-      const marker = `buddy_voice_pack:${pack.id}:${r.id}`;
-      if (await seedMarkerSet(marker)) continue;
-      const hit =
-        !r0 ||
-        pack.nameRe.test(r.name) ||
-        (!!pack.glbRe && (await glbPartNames(r)).some((n) => pack.glbRe!.test(n)));
-      if (!hit) continue;
-      const lines = await loadVoicePack(pack);
-      const have = (db.prepare('SELECT COUNT(*) AS n FROM buddy_voices WHERE model_id = ?').get(r.id) as { n: number }).n;
-      let room = MAX_VOICES_PER_MODEL - Number(have);
-      const ins = db.prepare(
-        `INSERT OR IGNORE INTO buddy_voices (id, model_id, clip_key, name, mime, data, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (let i = 0; i < lines.length && room > 0; i++, room--) {
-        const l = lines[i];
-        // Same id on every server instance → a line is never added twice.
-        const id = `v${crypto.createHash('sha256').update(`${pack.id}:${r.id}:${i}`).digest('hex').slice(0, 12)}`;
-        const mime = sniffAudioMime(l.buf) || 'audio/mpeg';
-        const at = new Date(Date.now() + i).toISOString();
-        ins.run(id, r.id, l.key, l.name, mime, l.buf, l.buf.length, at);
-        if (pgDb) {
-          await pgDb.execute(sql`INSERT INTO buddy_voices (id, model_id, clip_key, name, mime, data_b64, size_bytes, created_at)
-            VALUES (${id}, ${r.id}, ${l.key}, ${l.name}, ${mime}, ${l.buf.toString('base64')}, ${l.buf.length}, ${at})
-            ON CONFLICT (id) DO NOTHING`);
+    try {
+      const targets: Array<BuddyModelRow | null> = [...(pack.builtin ? [null] : []), ...models];
+      for (const r0 of targets) {
+        const r = r0 || ({ id: BUILTIN_MODEL_ID, name: BUILTIN_MODEL.name } as BuddyModelRow);
+        const marker = `buddy_voice_pack:${pack.id}:${r.id}`;
+        if (await seedMarkerSet(marker)) {
+          if (pack.retired?.length) await cleanPackLines(pack, r.id, false);
+          continue;
         }
+        const hit =
+          !r0 ||
+          pack.nameRe.test(r.name) ||
+          (!!pack.glbRe && (await glbPartNames(r)).some((n) => pack.glbRe!.test(n)));
+        if (!hit) continue;
+        const added = await addPackToModel(pack, r.id);
+        await writeSeedMarker(marker);
+        console.log(`[buddy-voices] added ${added} voice lines (${pack.id}) to model ${r.id}`);
       }
-      await writeSeedMarker(marker);
-      console.log(`[buddy-voices] added ${lines.length} voice lines (${pack.id}) to model ${r.id}`);
+    } catch (err) {
+      // One failed download never blocks the other packs, and allows an early retry.
+      voiceSeedAt = Date.now() - 50_000;
+      console.warn(`[buddy-voices] pack ${pack.id}:`, err instanceof Error ? err.message : err);
     }
   }
+}
+
+/** Admin explicitly adds one of the built-in character voice packs to any model. */
+export async function adminAddBuiltinVoicePack(modelId: string, packId: string) {
+  await ensureBuddyHydrated();
+  const hasModel =
+    modelId === BUILTIN_MODEL_ID ||
+    Boolean(db.prepare('SELECT 1 AS x FROM buddy_models WHERE id = ?').get(modelId));
+  if (!hasModel) throw new Error('Model not found.');
+  const pack = VOICE_PACKS.find((p) => p.id === packId);
+  if (!pack) throw new Error('Voice pack not found.');
+  const added = await addPackToModel(pack, modelId);
+  await writeSeedMarker(`buddy_voice_pack:${pack.id}:${modelId}`);
+  console.log(`[buddy-voices] admin added ${added} voice lines (${pack.id}) to model ${modelId}`);
+  return adminDone();
+}
+
+async function clearSeedMarkers(modelId: string): Promise<void> {
+  const pat = `buddy_voice_pack:%:${modelId}`;
+  db.prepare('DELETE FROM platform_settings WHERE key LIKE ?').run(pat);
+  if (pgDb) await pgDb.execute(sql`DELETE FROM platform_settings WHERE key LIKE ${pat}`);
 }

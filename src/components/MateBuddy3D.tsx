@@ -19,6 +19,8 @@ import {
   loadSharedEmoteClips,
   defaultEmoteMode,
   emoteKey,
+  trimTurnaround,
+  WALK_CLIP_RE,
   type BuddyAnimConfig,
   type MateClipData,
   type MateEmoteMeta,
@@ -792,7 +794,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         // Walk-style clips (catwalk, walks, jogs) move the buddy across the screen while playing;
         // everything else plays in place. In-place walk clips get a natural default speed.
         const moveFor = (name: string, moveH: number) => {
-          if (!/walk|jog|run|strut|march|stroll/i.test(name) || /turn/i.test(name)) return 0;
+          if (!WALK_CLIP_RE.test(name) || /turn/i.test(name)) return 0;
           const mv = (moveH * hipsWorld) / VIS_H;
           return mv < 0.1 ? 0.3 : Math.min(0.6, Math.max(0.22, mv));
         };
@@ -812,12 +814,14 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
               const mode = cfg.modes?.[key] || defaultEmoteMode(m.source, m.label);
               all.push({ ...m, key, mode: mode === 'off' ? 'off' : mode, random: mode === 'random' });
             };
+            const fixWalk = (name: string, d: MateClipData) => (WALK_CLIP_RE.test(name) ? trimTurnaround(d) : d);
             own.forEach((c) => {
-              clipData!.set(c.data.id, c.data);
+              const d = fixWalk(c.name, c.data);
+              clipData!.set(d.id, d);
               add({
-                id: c.data.id,
+                id: d.id,
                 label: c.name,
-                duration: c.data.duration,
+                duration: Math.max(d.duration, d.walkFor || 0),
                 seated: c.seated,
                 move: moveFor(c.name, c.moveH),
                 source: 'own',
@@ -826,9 +830,10 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
             shared.forEach(({ data, meta }) => {
               // The model that shared it already has this exact animation as its own.
               if (own.some((c) => c.name === meta.label && Math.abs(c.data.duration - meta.duration) < 0.06)) return;
-              clipData!.set(data.id, data);
+              const d = fixWalk(meta.label, data);
+              clipData!.set(d.id, d);
               const { moveH, ...rest } = meta;
-              add({ ...rest, move: moveFor(rest.label, moveH) });
+              add({ ...rest, duration: Math.max(d.duration, d.walkFor || 0), move: moveFor(rest.label, moveH) });
             });
             BASE_EMOTES.forEach(([id, label]) => {
               const d = clipData!.get(id);

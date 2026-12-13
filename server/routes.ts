@@ -158,6 +158,7 @@ import {
   flushBuddyCloudWrites,
   adminAddBuddyVoice,
   adminDeleteBuddyVoice,
+  adminAddBuiltinVoicePack,
 } from './buddyModels.ts';
 import { isUserOnline, onlineUserIds, sendToUser } from './ws.ts';
 import {
@@ -7479,6 +7480,15 @@ export function createApiRouter(): express.Router {
       }
     }
   );
+
+  router.post('/khuljasimsim/buddy-models/:id/voice-pack', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      res.json(await adminAddBuiltinVoicePack(String(req.params.id || ''), String(body.pack || '')));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to add the voice pack.' });
+    }
+  });
 
   router.delete('/khuljasimsim/buddy-voices/:id', requireAdmin, async (req: AuthedRequest, res) => {
     try {

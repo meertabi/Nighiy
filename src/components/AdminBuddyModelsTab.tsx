@@ -8,6 +8,7 @@ import {
   AdminSharedClipsList,
   type AdminBuddyVoice,
   type AdminSharedClip,
+  type AdminVoicePack,
 } from './AdminBuddyAnimationsPanel.tsx';
 import type { BuddyAnimConfig } from '../lib/mate/mateClips.ts';
 
@@ -56,6 +57,7 @@ interface AdminBuddyPayload {
   sharedClips?: AdminSharedClip[];
   sharedClipsUrl?: string;
   voices?: AdminBuddyVoice[];
+  voicePacks?: AdminVoicePack[];
 }
 
 function fmtSize(bytes: number): string {
@@ -338,6 +340,7 @@ export function AdminBuddyModelsTab() {
                 sharedClipsUrl={data?.sharedClipsUrl || ''}
                 otherModels={otherModelsFor('neziko')}
                 voices={(data?.voices || []).filter((v) => v.modelId === 'neziko')}
+                voicePacks={data?.voicePacks || []}
                 onData={setData}
               />
             </div>
@@ -418,6 +421,7 @@ export function AdminBuddyModelsTab() {
                   sharedClipsUrl={data?.sharedClipsUrl || ''}
                   otherModels={otherModelsFor(m.id)}
                   voices={(data?.voices || []).filter((v) => v.modelId === m.id)}
+                  voicePacks={data?.voicePacks || []}
                   onData={setData}
                 />
               )}

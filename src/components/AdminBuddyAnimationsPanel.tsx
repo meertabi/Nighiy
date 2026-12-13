@@ -43,6 +43,11 @@ export interface AdminBuddyVoice {
   createdAt: string;
 }
 
+export interface AdminVoicePack {
+  id: string;
+  label: string;
+}
+
 const TAP_KEY = 'tap';
 let previewAudio: HTMLAudioElement | null = null;
 
@@ -183,6 +188,54 @@ function VoiceLines<T>({
   );
 }
 
+/** One-click button to add a built-in character's voice pack (Rem, Nezuko, Honami) to any model. */
+function BuiltinVoicePacks<T>({
+  modelId,
+  packs,
+  onData,
+}: {
+  modelId: string;
+  packs: AdminVoicePack[];
+  onData: (next: T) => void;
+}) {
+  const { showToast } = useToast();
+  const [pack, setPack] = useState(packs[0]?.id || '');
+  const [busy, setBusy] = useState(false);
+  if (!packs.length) return null;
+  const apply = async () => {
+    if (!pack) return;
+    setBusy(true);
+    try {
+      onData(
+        await adminApiRequest<T>(`/khuljasimsim/buddy-models/${encodeURIComponent(modelId)}/voice-pack`, {
+          method: 'POST',
+          body: JSON.stringify({ pack }),
+        })
+      );
+      showToast('Voice pack added.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to add the voice pack.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="pt-1.5 border-t border-slate-200 dark:border-slate-700 flex flex-wrap items-center gap-1.5 text-[11px]" data-voice-packs>
+      <span className="text-slate-500">Built-in voices:</span>
+      <select className={selectCls} value={pack} onChange={(e) => setPack(e.target.value)} aria-label="Built-in voice pack">
+        {packs.map((p) => (
+          <option key={p.id} value={p.id}>
+            {p.label}
+          </option>
+        ))}
+      </select>
+      <button type="button" className={btnGhost} disabled={busy || !pack} onClick={() => void apply()}>
+        <Plus className="w-3 h-3" /> {busy ? 'Adding…' : 'Add'}
+      </button>
+    </div>
+  );
+}
+
 export interface AdminOtherModel {
   id: string;
   name: string;
@@ -211,6 +264,7 @@ export function AdminBuddyAnimationsPanel<T>({
   sharedClipsUrl,
   otherModels = [],
   voices = [],
+  voicePacks = [],
   onData,
 }: {
   modelId: string;
@@ -223,6 +277,8 @@ export function AdminBuddyAnimationsPanel<T>({
   otherModels?: AdminOtherModel[];
   /** Voice lines of THIS model. */
   voices?: AdminBuddyVoice[];
+  /** Built-in character voice packs the admin can add with one click. */
+  voicePacks?: AdminVoicePack[];
   onData: (next: T) => void;
 }) {
   const { showToast } = useToast();
@@ -550,6 +606,7 @@ export function AdminBuddyAnimationsPanel<T>({
               <b>🎤 Voice</b> next to that animation — it plays when the user picks it in the circle.
             </p>
             <VoiceLines<T> modelId={modelId} voiceKey={TAP_KEY} voices={voices} onData={onData} />
+            {voicePacks.length > 0 && <BuiltinVoicePacks<T> modelId={modelId} packs={voicePacks} onData={onData} />}
           </div>
         )}
         {(['own', 'shared', 'base'] as const).map((src) => {
