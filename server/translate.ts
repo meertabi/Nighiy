@@ -93,6 +93,12 @@ import {
 import { callCustomEngineOnce, CustomEngineFatalError } from './customEngineClient.ts';
 import { createEnginesRouter, createCustomEnginesRouter } from './translateAdminRoutes.ts';
 import {
+  freeCodePrefix,
+  getFreeDailyPromo,
+  refreshFreeDailyPromo,
+  saveFreeDailyPromo,
+} from './freeDailyPromo.ts';
+import {
   activateUserApiKey,
   adminDeleteUserApiKey,
   adminListUserApiKeys,
@@ -176,8 +182,8 @@ const ADMIN_TIER_LABELS: Record<BuiltInTier, string> = {
   lite_max: 'Lite Max (DeepL API)',
   spitze: 'Spitze (Groq 2nd Key)',
   bunny: 'Bunny (A2Agent DeepSeek)',
-  poop: 'Poop💩 (beta) (Kira · Free OFF)',
-  nova: 'Nova (SubQ AI · Free Daily Active)',
+  poop: 'Poop💩 (beta) (Kira)',
+  nova: 'Nova (SubQ AI)',
 };
 
 export function getTierPublicLabel(t: string): string {
@@ -194,6 +200,12 @@ export function getTierPublicLabel(t: string): string {
 }
 
 export function getTierAdminLabel(t: string): string {
+  const promo = getFreeDailyPromo();
+  const freeNote = promo.enabled && promo.tier === t ? ' · FREE DAILY' : '';
+  return baseTierAdminLabel(t) + freeNote;
+}
+
+function baseTierAdminLabel(t: string): string {
   if (isBuiltInTier(t)) {
     return ADMIN_TIER_LABELS[t];
   }
@@ -4064,6 +4076,10 @@ export function createTranslateRouter(): express.Router {
       res.status(404).json({ error: 'Access code not found.' });
       return;
     }
+    if (row.assigned_user_id && !row.redeemed_at && !(await refreshFreeDailyPromo()).enabled) {
+      res.status(403).json({ error: 'Free daily keys are paused right now. Please check again later.' });
+      return;
+    }
     if (row.assigned_user_id) {
       if (!currentUserId || !timingSafeEqualStr(row.assigned_user_id, currentUserId)) {
         res.status(403).json({
@@ -4170,6 +4186,12 @@ export function createTranslateRouter(): express.Router {
   // Daily free "Nova" key status & issuance via Miko (Poop free daily pass is OFF; 24h rolling cooldown)
   router.get('/daily-poop-key', async (req, res) => {
     try {
+      // Admin switch: when the free daily key is OFF, the "Ask Miko for Free Key" row disappears for everyone.
+      const promo = await refreshFreeDailyPromo();
+      if (!promo.enabled) {
+        res.json({ promoEnabled: false, tier: promo.tier, tierLabel: getTierPublicLabel(promo.tier) });
+        return;
+      }
       const userId = await getAuthenticatedUserId(req);
       if (!userId) {
         res.status(401).json({ error: 'Sign in required to view your daily Nova key.' });
@@ -4200,6 +4222,11 @@ export function createTranslateRouter(): express.Router {
           return;
         }
 
+        const promo = await refreshFreeDailyPromo();
+        if (!promo.enabled) {
+          res.status(403).json({ error: 'Free daily keys are paused right now. Please check again later.', promoEnabled: false });
+          return;
+        }
         if (isCloudSqlActive()) {
           await syncTranslateDataFromCloud();
         }
@@ -4927,10 +4954,12 @@ export interface DailyPoopKeyStatus {
   blockedByDeviceOrIp: boolean;
   code: string | null;
   codeId: string | null;
-  tier: 'nova' | 'poop';
+  tier: string;
   tierLabel: string;
   durationMinutes: number;
   isPremium: boolean;
+  /** Admin switch "Free daily key": false = promotion paused, no free keys are handed out. */
+  promoEnabled: boolean;
   redeemed: boolean;
   redeemedAt: string | null;
   expiresAt: string | null;
@@ -5106,6 +5135,8 @@ function hydrateDailyPoopClaimStatus(
   const claimDay = new Date(nowMs).toISOString().slice(0, 10);
   const currentPremium = isUserEffectivePremium(userId);
   const blockedByDeviceOrIp = Boolean(flags.blockedByDeviceOrIp);
+  const promo = getFreeDailyPromo();
+  const promoMinutes = currentPremium ? promo.premiumMinutes : promo.basicMinutes;
 
   if (blockedByDeviceOrIp) {
     const cdUntil = flags.cooldownUntilOverride || new Date(nowMs + FREE_POOP_COOLDOWN_MS).toISOString();
@@ -5120,10 +5151,11 @@ function hydrateDailyPoopClaimStatus(
       blockedByDeviceOrIp: true,
       code: null,
       codeId: null,
-      tier: 'nova',
-      tierLabel: TIER_PUBLIC_LABELS.nova,
-      durationMinutes: currentPremium ? 120 : 60,
+      tier: promo.tier,
+      tierLabel: getTierPublicLabel(promo.tier),
+      durationMinutes: promoMinutes,
       isPremium: currentPremium,
+      promoEnabled: promo.enabled,
       redeemed: true,
       redeemedAt: null,
       expiresAt: null,
@@ -5146,10 +5178,11 @@ function hydrateDailyPoopClaimStatus(
       blockedByDeviceOrIp: false,
       code: null,
       codeId: null,
-      tier: 'nova',
-      tierLabel: TIER_PUBLIC_LABELS.nova,
-      durationMinutes: currentPremium ? 120 : 60,
+      tier: promo.tier,
+      tierLabel: getTierPublicLabel(promo.tier),
+      durationMinutes: promoMinutes,
       isPremium: currentPremium,
+      promoEnabled: promo.enabled,
       redeemed: false,
       redeemedAt: null,
       expiresAt: null,
@@ -5185,7 +5218,7 @@ function hydrateDailyPoopClaimStatus(
   // NEVER expose/re-display the key once it has been redeemed/used or expired!
   const alreadyUsed = redeemed || isExpired;
   const visibleCode = !alreadyUsed ? codeRow?.code || claim.code : null;
-  const claimTier: 'nova' | 'poop' = codeRow?.tier === 'poop' ? 'poop' : 'nova';
+  const claimTier: string = codeRow?.tier || promo.tier;
 
   return {
     claimDay: claim.claim_day,
@@ -5197,9 +5230,10 @@ function hydrateDailyPoopClaimStatus(
     code: visibleCode,
     codeId: claim.code_id,
     tier: claimTier,
-    tierLabel: TIER_PUBLIC_LABELS[claimTier],
+    tierLabel: getTierPublicLabel(claimTier),
     durationMinutes: codeRow?.duration_minutes ?? claim.duration_minutes,
     isPremium: Boolean(claim.is_premium_at_claim) || currentPremium,
+    promoEnabled: promo.enabled,
     redeemed,
     redeemedAt: claim.redeemed_at || codeRow?.redeemed_at || null,
     expiresAt: codeRow?.expires_at || null,
@@ -5258,7 +5292,13 @@ export function claimOrGetDailyPoopKey(
   const claimDay = nowIso.slice(0, 10);
   const cooldownUntilIso = new Date(nowMs + FREE_POOP_COOLDOWN_MS).toISOString();
   const isPremium = isUserEffectivePremium(userId);
-  const durationMinutes = isPremium ? 120 : 60;
+  const promo = getFreeDailyPromo();
+  // Admin switched the free daily key OFF: never hand out a new or a still-unused free key.
+  if (!promo.enabled) {
+    return { ...hydrateDailyPoopClaimStatus(userId, undefined, { claimedNow: false, alreadyClaimed: false }), code: null, codeId: null, promoEnabled: false };
+  }
+  const freeTier = parseTierInput(promo.tier) || 'nova';
+  const durationMinutes = isPremium ? promo.premiumMinutes : promo.basicMinutes;
   const profileHashes = getProfileAntiLaunderHashes(userId);
   const effDeviceHash = clientCtx?.deviceHash || profileHashes.signupDeviceHash || null;
   const effIpHash = clientCtx?.ipHash || profileHashes.signupIpHash || null;
@@ -5292,21 +5332,20 @@ export function claimOrGetDailyPoopKey(
     }
 
     const codeId = crypto.randomUUID();
-    let codeStr = generateHumanReadableCode('NOVA');
+    const prefix = freeCodePrefix(freeTier);
+    let codeStr = generateHumanReadableCode(prefix);
     while (db.prepare('SELECT 1 FROM translate_access_codes WHERE code = ?').get(codeStr)) {
-      codeStr = generateHumanReadableCode('NOVA');
+      codeStr = generateHumanReadableCode(prefix);
     }
 
-    const label = isPremium
-      ? 'Miko Daily Nova (Premium 2h)'
-      : 'Miko Daily Nova (Basic 1h)';
+    const label = `Miko Daily ${getTierPublicLabel(freeTier)} (${isPremium ? 'Premium' : 'Basic'} ${durationMinutes}m)`;
 
     db.prepare(
       `INSERT INTO translate_access_codes (
         id, code, tier, duration_minutes, label, status,
         redeemed_by_device_hash, redeemed_at, expires_at, assigned_user_id, created_at, updated_at
-      ) VALUES (?, ?, 'nova', ?, ?, 'live', NULL, NULL, NULL, ?, ?, ?)`
-    ).run(codeId, codeStr, durationMinutes, label, userId, nowIso, nowIso);
+      ) VALUES (?, ?, ?, ?, ?, 'live', NULL, NULL, NULL, ?, ?, ?)`
+    ).run(codeId, codeStr, freeTier, durationMinutes, label, userId, nowIso, nowIso);
 
     const claimId = crypto.randomUUID();
     db.prepare(
@@ -5421,6 +5460,46 @@ function serializeAdminCode(row: TranslateCodeRow) {
 export function createKhuljasimsimTranslateRouter(): express.Router {
   const router = express.Router();
   router.use(requireAdmin);
+
+  // Free daily key ("Ask Miko for Free Key"): ON/OFF switch + which engine is given away for free.
+  const freeDailyPayload = async () => {
+    const promo = await refreshFreeDailyPromo(true);
+    const builtIns: BuiltInTier[] = ['nova', 'poop', 'pro', 'lite_pro', 'lite_max', 'spitze', 'bunny'];
+    const engines = [
+      ...builtIns.map((id) => ({ id, label: getTierAdminLabel(id), publicLabel: getTierPublicLabel(id), status: 'live' })),
+      ...listCustomEngines()
+        .filter((e) => e.status !== 'disabled')
+        .map((e) => ({ id: e.id, label: getTierAdminLabel(e.id), publicLabel: e.publicName, status: e.status })),
+    ];
+    return { promo, publicLabel: getTierPublicLabel(promo.tier), engines };
+  };
+
+  router.get('/free-daily', async (_req, res) => {
+    res.json(await freeDailyPayload());
+  });
+
+  router.put('/free-daily', async (req, res) => {
+    try {
+      const body = (req.body || {}) as { enabled?: unknown; tier?: unknown; basicMinutes?: unknown; premiumMinutes?: unknown };
+      const patch: { enabled?: boolean; tier?: string; basicMinutes?: number; premiumMinutes?: number } = {};
+      if (typeof body.enabled === 'boolean') patch.enabled = body.enabled;
+      if (body.tier !== undefined) {
+        const tier = parseTierInput(body.tier);
+        if (!tier || isUserKeyEngineId(tier)) {
+          res.status(400).json({ error: 'Please choose a valid, enabled translation engine.' });
+          return;
+        }
+        patch.tier = tier;
+      }
+      if (body.basicMinutes !== undefined) patch.basicMinutes = Number(body.basicMinutes);
+      if (body.premiumMinutes !== undefined) patch.premiumMinutes = Number(body.premiumMinutes);
+      const adminId = (req as Request & { adminEmail?: string }).adminEmail || null;
+      await saveFreeDailyPromo(patch, adminId);
+      res.json(await freeDailyPayload());
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to save the free daily key setting.' });
+    }
+  });
 
   // "Users API": every API key users entered in Translate Studio, with its API URL.
   router.get('/users-api', async (_req, res) => {
@@ -5571,8 +5650,9 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
             (process.env.KIRA_API_URL?.trim() || process.env.KIRA_BASE_URL?.trim())
         ),
         novaConfigured: Boolean(getFirstNovaApiKey()),
-        poopFreeEnabled: false,
-        freeDailyTier: 'nova',
+        poopFreeEnabled: getFreeDailyPromo().enabled && getFreeDailyPromo().tier === 'poop',
+        freeDailyTier: getFreeDailyPromo().tier,
+        freeDailyEnabled: getFreeDailyPromo().enabled,
         b2Configured: isB2Configured(),
         engineModels: {
           pro: getEngineConfig('pro').model || TIER_TO_MODEL.pro,

@@ -212,7 +212,7 @@ export function AdminApiKeysTab() {
       id: 'translations',
       label: 'AI Translation Engines',
       icon: Globe,
-      hint: 'API keys & active models for Gemini (Pro / Lite Pro), DeepL, Groq (Spitze), A2Agent (Bunny), Kira (Poop · Free OFF), and SubQ AI (Nova · Free Daily)',
+      hint: 'API keys & active models for Gemini (Pro / Lite Pro), DeepL, Groq (Spitze), A2Agent (Bunny), Kira (Poop), and SubQ AI (Nova). The free daily engine is chosen in Translate Codes → Free Daily Key',
     },
     { id: 'calling', label: 'Voice Calling & TURN Relay', icon: Globe, hint: 'Metered TURN credentials and usage monitoring keys' },
     { id: 'realtime', label: 'Real-time Messaging', icon: Globe, hint: 'Metered Realtime secret keys and channel IDs' },

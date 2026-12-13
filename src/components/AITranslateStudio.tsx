@@ -131,6 +131,16 @@ function OwnKeyWarningModal({ reason, onClose }: { reason: 'activated' | 'comple
   );
 }
 
+/** 60 -> "1 hour", 120 -> "2 hours", 90 -> "90 min"; short=true -> "1h" / "90m". */
+function formatFreeMinutes(minutes: number, short = false): string {
+  const m = Math.max(1, Math.round(Number(minutes) || 60));
+  if (m % 60 === 0) {
+    const h = m / 60;
+    return short ? `${h}h` : `${h} hour${h === 1 ? '' : 's'}`;
+  }
+  return short ? `${m}m` : `${m} min`;
+}
+
 interface DailyPoopKeyStatus {
   claimDay: string;
   claimedToday: boolean;
@@ -140,10 +150,12 @@ interface DailyPoopKeyStatus {
   blockedByDeviceOrIp?: boolean;
   code: string | null;
   codeId: string | null;
-  tier: 'nova' | 'poop';
+  tier: string;
   tierLabel: string;
   durationMinutes: number;
   isPremium: boolean;
+  /** Admin switch: false = free daily keys are paused and the "Ask Miko" row is hidden. */
+  promoEnabled?: boolean;
   redeemed: boolean;
   redeemedAt: string | null;
   expiresAt: string | null;
@@ -355,6 +367,8 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
   const [tickNow, setTickNow] = useState(() => Date.now());
   const [dailyPoop, setDailyPoop] = useState<DailyPoopKeyStatus | null>(null);
   const [dailyPoopAuthRequired, setDailyPoopAuthRequired] = useState(false);
+  // Admin "Free daily key" switch. Hidden until the server confirms it is ON.
+  const [freeDailyOn, setFreeDailyOn] = useState(false);
   const [claimingDailyPoop, setClaimingDailyPoop] = useState(false);
   const [copiedDailyPoop, setCopiedDailyPoop] = useState(false);
 
@@ -404,10 +418,17 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
       if (res.status === 401) {
         setDailyPoopAuthRequired(true);
         setDailyPoop(null);
+        setFreeDailyOn(true);
         return;
       }
       if (res.ok) {
         const data = (await res.json()) as DailyPoopKeyStatus;
+        if (data.promoEnabled === false) {
+          setFreeDailyOn(false);
+          setDailyPoop(null);
+          return;
+        }
+        setFreeDailyOn(true);
         setDailyPoopAuthRequired(false);
         setDailyPoop(data);
       }
@@ -441,6 +462,21 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     void loadSessionAndJobs();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Keep the "Ask Miko for Free Key" row in sync with the admin switch (ON/OFF) without a reload.
+  useEffect(() => {
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') void refreshDailyPoopStatus();
+    };
+    const id = window.setInterval(onFocus, 60_000);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [refreshDailyPoopStatus]);
 
   const applyOwnKey = useCallback((key: OwnApiKeyState | null) => {
     setOwnKey(key);
@@ -650,6 +686,8 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     await redeemCodeValue(codeInput);
   };
 
+  const freeName = dailyPoop?.tierLabel || 'free';
+
   const handleAskMikoDailyPoopKey = async () => {
     setClaimingDailyPoop(true);
     try {
@@ -666,11 +704,15 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
       });
       if (res.status === 401) {
         setDailyPoopAuthRequired(true);
-        showToast('Please sign in first to ask Miko for your daily Nova translation key.', 'info');
+        showToast(`Please sign in first to ask Miko for your daily ${freeName} translation key.`, 'info');
         return;
       }
       if (!res.ok) {
-        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        const errData = (await res.json().catch(() => ({}))) as { error?: string; promoEnabled?: boolean };
+        if (errData.promoEnabled === false) {
+          setFreeDailyOn(false);
+          setDailyPoop(null);
+        }
         throw new Error(errData.error || 'Unable to request daily key from Miko.');
       }
       const data = (await res.json()) as DailyPoopKeyStatus;
@@ -682,21 +724,21 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
       const cdLabel = formatCooldownLabel(data.cooldownRemainingSeconds);
       if (data.blockedByDeviceOrIp) {
         showToast(
-          `A free Nova pass was already used on this device/network. Please wait ${cdLabel} (24h cooldown).`,
+          `A free ${data.tierLabel || freeName} pass was already used on this device/network. Please wait ${cdLabel} (24h cooldown).`,
           'info'
         );
       } else if (data.alreadyUsed || data.isExpired || !data.code) {
         showToast(
-          `Your free Nova pass was already used. Next free key unlocks in ${cdLabel} (24h cooldown).`,
+          `Your free ${data.tierLabel || freeName} pass was already used. Next free key unlocks in ${cdLabel} (24h cooldown).`,
           'info'
         );
       } else if (data.claimedNow) {
         showToast(
-          `Miko issued your free Nova key (${data.durationMinutes >= 120 ? '2 hours' : '1 hour'}) and sent it to your chat!`,
+          `Miko issued your free ${data.tierLabel || freeName} key (${formatFreeMinutes(data.durationMinutes)}) and sent it to your chat!`,
           'success'
         );
       } else {
-        showToast(`Your Nova key (${data.code}) is ready!`, 'success');
+        showToast(`Your ${data.tierLabel || freeName} key (${data.code}) is ready!`, 'success');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to request daily key.', 'error');
@@ -1046,7 +1088,9 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                       {isEffectivelyUnlocked ? 'Switch Access Key' : 'Unlock Translation Engine'}
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                      Enter a timed access key or claim your free Nova pass below.
+                      {freeDailyOn
+                        ? `Enter a timed access key or claim your free ${dailyPoop?.tierLabel || 'daily'} pass below.`
+                        : 'Enter a timed access key or use your own API key below.'}
                     </p>
                   </div>
                 </div>
@@ -1081,29 +1125,30 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
               </div>
             </form>
 
-            {/* Daily Free Key via Miko · Nova */}
-            <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 bg-cyan-500/[0.04] dark:bg-cyan-500/[0.06]">
+            {/* Daily Free Key via Miko (engine + ON/OFF chosen by the admin) */}
+            {freeDailyOn && (
+            <div data-testid="free-daily-key-row" className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 bg-cyan-500/[0.04] dark:bg-cyan-500/[0.06]">
               <div className="space-y-1 min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <span className="text-[14px] font-display font-semibold text-slate-900 dark:text-white">
-                    {dailyPoop?.tierLabel || 'Nova'}
+                    {dailyPoop?.tierLabel || 'Free daily key'}
                   </span>
                   {dailyPoop && (
                     <span className="text-slate-500 dark:text-zinc-400">
-                      · {dailyPoop.isPremium ? 'Premium 2h daily free' : 'Basic 1h daily free'}
+                      · {dailyPoop.isPremium ? 'Premium' : 'Basic'} {formatFreeMinutes(dailyPoop.durationMinutes, true)} daily free
                     </span>
                   )}
                 </div>
                 <p className="text-xs text-slate-600 dark:text-zinc-300 leading-relaxed">
                   {dailyPoopAuthRequired
-                    ? 'Sign in to ask Miko for 1 free Nova key every 24 hours.'
+                    ? 'Sign in to ask Miko for 1 free translation key every 24 hours.'
                     : dailyPoop?.blockedByDeviceOrIp
                       ? `Already used on this device or network · Resets in ${formatCooldownLabel(dailyPoop.cooldownRemainingSeconds)}.`
                       : dailyPoop?.alreadyUsed || dailyPoop?.isExpired || (dailyPoop?.claimedToday && !dailyPoop.code)
                         ? `Free pass used · Next key unlocks in ${formatCooldownLabel(dailyPoop?.cooldownRemainingSeconds)}.`
                         : dailyPoop?.claimedToday && dailyPoop.code
                           ? 'Your unused key is ready (24h cooldown begins after activation).'
-                          : `Ask Miko for a free key (${dailyPoop?.isPremium ? '2 hours' : '1 hour'} · once per 24h).`}
+                          : `Ask Miko for a free key (${formatFreeMinutes(dailyPoop?.durationMinutes ?? 60)} · once per 24h).`}
                 </p>
               </div>
 
@@ -1124,7 +1169,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                         onClick={() => void handleCopyDailyPoopCode(dailyPoop.code!)}
                         className="w-9 h-9 rounded-full ios-glass-btn flex items-center justify-center text-slate-700 dark:text-zinc-200"
                         title="Copy free key"
-                        aria-label="Copy free Nova key"
+                        aria-label="Copy free key"
                       >
                         {copiedDailyPoop ? (
                           <Check className="w-4 h-4 text-[#21C063]" />
@@ -1161,6 +1206,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                 </div>
               )}
             </div>
+            )}
 
             {/* Use your own API key */}
             <div className="p-4 sm:p-5 space-y-3.5 bg-violet-500/[0.035] dark:bg-violet-500/[0.06]">

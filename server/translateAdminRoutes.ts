@@ -120,8 +120,8 @@ export function createEnginesRouter(deps: {
     { tier: 'lite_pro', publicName: 'Lite Pro', adminLabel: 'Lite Pro (Gemini Flash-Lite)' },
     { tier: 'spitze', publicName: 'Spitze', adminLabel: 'Spitze (Groq 2nd Key)' },
     { tier: 'bunny', publicName: 'Bunny', adminLabel: 'Bunny (A2Agent DeepSeek)' },
-    { tier: 'nova', publicName: 'Nova', adminLabel: 'Nova (SubQ AI · Free Daily Active)' },
-    { tier: 'poop', publicName: 'Poop💩 (beta)', adminLabel: 'Poop💩 (beta) (Kira · Free OFF)' },
+    { tier: 'nova', publicName: 'Nova', adminLabel: 'Nova (SubQ AI)' },
+    { tier: 'poop', publicName: 'Poop💩 (beta)', adminLabel: 'Poop💩 (beta) (Kira)' },
     { tier: 'lite_max', publicName: 'Lite Max', adminLabel: 'Lite Max (DeepL API)' },
   ];
 

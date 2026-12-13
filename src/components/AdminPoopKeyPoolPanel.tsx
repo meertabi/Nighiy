@@ -102,7 +102,7 @@ export function AdminPoopKeyPoolPanel() {
                   : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              Nova (Free ON)
+              Nova
             </button>
             <button
               type="button"
@@ -113,7 +113,7 @@ export function AdminPoopKeyPoolPanel() {
                   : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              Poop (Free OFF)
+              Poop
             </button>
           </div>
           <button

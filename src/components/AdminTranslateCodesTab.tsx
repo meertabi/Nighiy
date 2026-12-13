@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { adminApiRequest } from '../lib/api.ts';
 import { useToast } from '../context/ToastContext.tsx';
+import { AdminFreeDailyKeyCard } from './AdminFreeDailyKeyCard.tsx';
 
 export interface AdminTranslateCodeItem {
   id: string;
@@ -39,6 +40,8 @@ interface EngineStatus {
   kiraConfigured?: boolean;
   novaConfigured?: boolean;
   b2Configured?: boolean;
+  freeDailyTier?: string;
+  freeDailyEnabled?: boolean;
   engineModels?: {
     pro?: string;
     lite_pro?: string;
@@ -94,12 +97,12 @@ function getBuiltInTierOptions(engineModels?: EngineStatus['engineModels']): Tie
     {
       id: 'poop',
       publicName: 'Poop💩 (beta)',
-      aiNote: engineModels?.poop ? `(Kira ${engineModels.poop} · Free OFF)` : '(Kira · Free OFF)',
+      aiNote: engineModels?.poop ? `(Kira ${engineModels.poop})` : '(Kira)',
     },
     {
       id: 'nova',
       publicName: 'Nova',
-      aiNote: engineModels?.nova ? `(SubQ AI ${engineModels.nova})` : '(SubQ AI · Free Daily)',
+      aiNote: engineModels?.nova ? `(SubQ AI ${engineModels.nova})` : '(SubQ AI)',
     },
   ];
 }
@@ -199,7 +202,11 @@ export function AdminTranslateCodesTab() {
       aiNote: eng.status === 'live' ? `(${eng.adminName})` : `(${eng.adminName} — not live)`,
       disabled: eng.status !== 'live',
     })),
-  ];
+  ].map((opt) =>
+    engineStatus?.freeDailyEnabled && engineStatus.freeDailyTier === opt.id
+      ? { ...opt, aiNote: `${opt.aiNote} · Free Daily` }
+      : opt
+  );
 
   useEffect(() => {
     const id = window.setInterval(() => setTickNow(Date.now()), 1000);
@@ -287,6 +294,9 @@ export function AdminTranslateCodesTab() {
 
   return (
     <div className="space-y-6">
+      {/* Free daily key ("Ask Miko for Free Key") ON/OFF switch */}
+      <AdminFreeDailyKeyCard onChanged={() => void loadCodes()} />
+
       {/* Generate Access Codes Card */}
       <form
         onSubmit={handleGenerate}
