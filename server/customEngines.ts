@@ -507,8 +507,19 @@ export function listCustomEngines(): CustomEngine[] {
   return engines;
 }
 
+/**
+ * Virtual engines (not stored as admin engines), e.g. a user's own API key in the Translate Studio
+ * (`custom_byok_<id>`, see userApiKeys.ts). Resolved fresh on every lookup, never cached.
+ */
+const virtualEngineResolvers: Array<{ prefix: string; resolve: (id: string) => CustomEngine | null }> = [];
+export function registerVirtualEngineResolver(prefix: string, resolve: (id: string) => CustomEngine | null): void {
+  if (!virtualEngineResolvers.some((r) => r.prefix === prefix)) virtualEngineResolvers.push({ prefix, resolve });
+}
+
 export function getCustomEngine(id: string): CustomEngine | null {
   if (!id || !id.startsWith('custom_')) return null;
+  const virtual = virtualEngineResolvers.find((r) => id.startsWith(r.prefix));
+  if (virtual) return virtual.resolve(id);
   const cached = customEngineCache.get(id);
   if (cached) return cached;
 

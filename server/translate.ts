@@ -93,6 +93,18 @@ import {
 import { callCustomEngineOnce, CustomEngineFatalError } from './customEngineClient.ts';
 import { createEnginesRouter, createCustomEnginesRouter } from './translateAdminRoutes.ts';
 import {
+  activateUserApiKey,
+  adminDeleteUserApiKey,
+  adminListUserApiKeys,
+  getActiveUserKeyAccess,
+  getUserApiKey,
+  isUserKeyEngineId,
+  noteUserKeyJobCompleted,
+  removeUserApiKey,
+  submitUserApiKey,
+  userKeyForRequest,
+} from './userApiKeys.ts';
+import {
   withKiraKeyLease,
   releaseKiraJob,
   parkKiraKey,
@@ -606,7 +618,22 @@ function getDeviceActiveAccess(deviceHash: string, userId?: string | null): {
   expiresAt: string | null;
   remainingSeconds: number;
   label: string | null;
+  ownKey?: boolean;
 } {
+  // The user's own API key (Translate Studio → "Use your own API key") wins over access codes.
+  const own = getActiveUserKeyAccess(userId);
+  if (own) {
+    return {
+      unlocked: true,
+      codeId: null,
+      tier: own.tier,
+      tierLabel: own.tierLabel,
+      expiresAt: null,
+      remainingSeconds: 0,
+      label: own.apiUrl,
+      ownKey: true,
+    };
+  }
   const nowMs = Date.now();
   const rows = (
     userId
@@ -2764,6 +2791,7 @@ function kiraRuntime(): JsonEngineRuntime {
 }
 
 function customRuntime(engine: CustomEngine): JsonEngineRuntime {
+  const ownKey = isUserKeyEngineId(engine.id);
   return {
     callOnce: async (p) => {
       const res = await callCustomEngineOnce({
@@ -2771,6 +2799,8 @@ function customRuntime(engine: CustomEngine): JsonEngineRuntime {
         systemPrompt: p.systemPrompt,
         userPrompt: p.userPrompt,
         controller: p.controller,
+        // A user's own API key: re-checked on every request (stops at once if they removed it).
+        keyOverride: ownKey ? userKeyForRequest(engine.id) : undefined,
       });
       return res.content;
     },
@@ -3591,6 +3621,7 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       phase: 'done',
       errorMessage: null,
     });
+    noteUserKeyJobCompleted(doneRow.engine_tier);
     await persistTranslateJobToCloud(jobId).catch((syncErr) => {
       console.warn('[cloudsql-sync] persist completed job warning:', syncErr instanceof Error ? syncErr.message : syncErr);
     });
@@ -3951,6 +3982,68 @@ export function createTranslateRouter(): express.Router {
     }
     const access = getDeviceActiveAccess(deviceHash, userId);
     res.json(access);
+  });
+
+  // ---- Use your own API key (BYOK) -------------------------------------------------------
+  router.get('/own-key', async (req, res) => {
+    const userId = await getAuthenticatedUserId(req);
+    if (!userId) {
+      res.json({ key: null, signInRequired: true });
+      return;
+    }
+    res.json({ key: await getUserApiKey(userId), signInRequired: false });
+  });
+
+  router.post('/own-key', rateLimit('translate_own_key', 20, 10 * 60 * 1000), async (req, res) => {
+    const deviceHash = getOrProvisionDeviceHash(req, res);
+    const userId = await getAuthenticatedUserId(req);
+    if (!userId) {
+      res.status(401).json({ error: 'Please sign in to use your own API key.' });
+      return;
+    }
+    try {
+      const body = (req.body || {}) as { apiUrl?: unknown; apiKey?: unknown };
+      const result = await submitUserApiKey({
+        userId,
+        deviceHash,
+        apiUrl: typeof body.apiUrl === 'string' ? body.apiUrl : '',
+        apiKey: typeof body.apiKey === 'string' ? body.apiKey : '',
+      });
+      if (result.error) {
+        res.status(400).json({ error: `Could not load models for this key: ${result.error}`, key: result.key });
+        return;
+      }
+      res.json({ key: result.key });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save this API key.' });
+    }
+  });
+
+  router.post('/own-key/activate', async (req, res) => {
+    const deviceHash = getOrProvisionDeviceHash(req, res);
+    const userId = await getAuthenticatedUserId(req);
+    if (!userId) {
+      res.status(401).json({ error: 'Please sign in to use your own API key.' });
+      return;
+    }
+    try {
+      const model = typeof req.body?.model === 'string' ? req.body.model : '';
+      const key = await activateUserApiKey(userId, model);
+      res.json({ key, access: getDeviceActiveAccess(deviceHash, userId) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to activate this API key.' });
+    }
+  });
+
+  router.delete('/own-key', async (req, res) => {
+    const deviceHash = getOrProvisionDeviceHash(req, res);
+    const userId = await getAuthenticatedUserId(req);
+    if (!userId) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+    await removeUserApiKey(userId);
+    res.json({ ok: true, access: getDeviceActiveAccess(deviceHash, userId) });
   });
 
   router.post('/redeem', rateLimit('translate_redeem', 25, 10 * 60 * 1000), async (req, res) => {
@@ -5328,6 +5421,24 @@ function serializeAdminCode(row: TranslateCodeRow) {
 export function createKhuljasimsimTranslateRouter(): express.Router {
   const router = express.Router();
   router.use(requireAdmin);
+
+  // "Users API": every API key users entered in Translate Studio, with its API URL.
+  router.get('/users-api', async (_req, res) => {
+    try {
+      res.json({ keys: await adminListUserApiKeys() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load user API keys.' });
+    }
+  });
+
+  router.delete('/users-api/:id', async (req, res) => {
+    try {
+      await adminDeleteUserApiKey(String(req.params.id || ''));
+      res.json({ keys: await adminListUserApiKeys() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to delete this key record.' });
+    }
+  });
 
   // Poop💩 (beta) key pool: live usage per key (key values are never returned)
   router.get('/poop-key-pool', (_req, res) => {

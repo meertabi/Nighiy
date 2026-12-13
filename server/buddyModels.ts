@@ -309,62 +309,151 @@ async function adminDone() {
   return adminListBuddy();
 }
 
-async function ensurePgTables(): Promise<void> {
-  if (!pgDb) return;
-  await pgDb.execute(
-    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_models (
+/**
+ * Buddy tables in Cloud SQL — strictly additive and failure-tolerant.
+ *
+ * Why this matters: after a publish, the tables can be owned by the role that ran the publish
+ * migration (schema.ts), not by the role the app connects with. PostgreSQL then rejects EVERY
+ * `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` ("must be owner of table") — even when the column is
+ * already there. The old code ran those ALTERs unconditionally before reading anything, so the
+ * whole hydration failed and the admin panel showed zero models after each republish, although the
+ * rows were still safe in Cloud SQL. Now we look at information_schema first, only create / alter
+ * what is really missing, and never let a DDL error stop the data from being read.
+ */
+const PG_BUDDY_TABLES: Array<{ name: string; ddl: string }> = [
+  {
+    name: 'buddy_models',
+    ddl: `CREATE TABLE IF NOT EXISTS buddy_models (
       id text PRIMARY KEY, name text NOT NULL, description text NOT NULL DEFAULT '',
       source text NOT NULL DEFAULT 'upload', source_url text, size_bytes integer NOT NULL DEFAULT 0,
       version text NOT NULL, status text NOT NULL DEFAULT 'live', is_free integer NOT NULL DEFAULT 0,
-      sort_order integer NOT NULL DEFAULT 0, created_at text NOT NULL, updated_at text NOT NULL
-    );`)
-  );
-  await pgDb.execute(sql.raw('ALTER TABLE buddy_models ADD COLUMN IF NOT EXISTS scale real NOT NULL DEFAULT 1'));
-  await pgDb.execute(
-    sql.raw("ALTER TABLE buddy_models ADD COLUMN IF NOT EXISTS hidden_clips text NOT NULL DEFAULT '[]'")
-  );
-  await pgDb.execute(
-    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_anim_configs (
+      sort_order integer NOT NULL DEFAULT 0, created_at text NOT NULL, updated_at text NOT NULL,
+      scale real NOT NULL DEFAULT 1, hidden_clips text NOT NULL DEFAULT '[]'
+    );`,
+  },
+  {
+    name: 'buddy_anim_configs',
+    ddl: `CREATE TABLE IF NOT EXISTS buddy_anim_configs (
       model_id text PRIMARY KEY, config text NOT NULL DEFAULT '{}', updated_at text NOT NULL
-    );`)
-  );
-  await pgDb.execute(
-    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_shared_clips (
+    );`,
+  },
+  {
+    name: 'buddy_shared_clips',
+    ddl: `CREATE TABLE IF NOT EXISTS buddy_shared_clips (
       id text PRIMARY KEY, name text NOT NULL, source_model_id text NOT NULL DEFAULT '',
       data text NOT NULL, size_bytes integer NOT NULL DEFAULT 0, enabled integer NOT NULL DEFAULT 1,
       sort_order integer NOT NULL DEFAULT 0, created_at text NOT NULL, updated_at text NOT NULL
-    );`)
-  );
-  await pgDb.execute(
-    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_model_assets (
+    );`,
+  },
+  {
+    name: 'buddy_model_assets',
+    ddl: `CREATE TABLE IF NOT EXISTS buddy_model_assets (
       id text PRIMARY KEY, version text NOT NULL, data_b64 text NOT NULL
-    );`)
-  );
-  await pgDb.execute(
-    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_redeem_codes (
+    );`,
+  },
+  {
+    name: 'buddy_redeem_codes',
+    ddl: `CREATE TABLE IF NOT EXISTS buddy_redeem_codes (
       id text PRIMARY KEY, code text NOT NULL UNIQUE, label text NOT NULL DEFAULT '',
       model_ids text NOT NULL, max_uses integer NOT NULL DEFAULT 0, expires_at text,
       status text NOT NULL DEFAULT 'live', created_at text NOT NULL, updated_at text NOT NULL
-    );`)
-  );
-  await pgDb.execute(
-    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_code_redemptions (
+    );`,
+  },
+  {
+    name: 'buddy_code_redemptions',
+    ddl: `CREATE TABLE IF NOT EXISTS buddy_code_redemptions (
       code_id text NOT NULL, user_id text NOT NULL, redeemed_at text NOT NULL,
       PRIMARY KEY (code_id, user_id)
-    );`)
-  );
-  await pgDb.execute(
-    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_voices (
+    );`,
+  },
+  {
+    name: 'buddy_voices',
+    ddl: `CREATE TABLE IF NOT EXISTS buddy_voices (
       id text PRIMARY KEY, model_id text NOT NULL, clip_key text NOT NULL, name text NOT NULL DEFAULT '',
       mime text NOT NULL, data_b64 text NOT NULL, size_bytes integer NOT NULL DEFAULT 0, created_at text NOT NULL
-    );`)
-  );
-  await pgDb.execute(
-    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_user_models (
+    );`,
+  },
+  {
+    name: 'buddy_user_models',
+    ddl: `CREATE TABLE IF NOT EXISTS buddy_user_models (
       user_id text PRIMARY KEY, unlocked_json text NOT NULL DEFAULT '[]',
       selected_model_id text, updated_at text NOT NULL
-    );`)
-  );
+    );`,
+  },
+];
+const PG_BUDDY_COLUMNS: Array<{ table: string; column: string; ddl: string }> = [
+  { table: 'buddy_models', column: 'scale', ddl: 'ALTER TABLE buddy_models ADD COLUMN IF NOT EXISTS scale real NOT NULL DEFAULT 1' },
+  {
+    table: 'buddy_models',
+    column: 'hidden_clips',
+    ddl: "ALTER TABLE buddy_models ADD COLUMN IF NOT EXISTS hidden_clips text NOT NULL DEFAULT '[]'",
+  },
+];
+
+/** Cloud SQL state of the buddy data, shown in the admin Buddy Models tab. */
+const buddyCloudStatus: {
+  enabled: boolean;
+  hydrated: boolean;
+  hydratedAt: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  warnings: string[];
+  counts: Record<string, number>;
+} = { enabled: false, hydrated: false, hydratedAt: null, lastError: null, lastErrorAt: null, warnings: [], counts: {} };
+
+function pgErrMsg(err: unknown): string {
+  const cause = err instanceof Error ? (err as Error & { cause?: unknown }).cause : undefined;
+  return cause instanceof Error ? cause.message : err instanceof Error ? err.message : String(err);
+}
+
+async function ensurePgTables(): Promise<void> {
+  if (!pgDb) return;
+  const warnings: string[] = [];
+  let tables = new Set<string>();
+  let columns = new Set<string>();
+  try {
+    const t = await pgSelect(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name LIKE 'buddy\\_%'"
+    );
+    tables = new Set(t.map((r) => String(r.table_name)));
+    const c = await pgSelect(
+      "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name LIKE 'buddy\\_%'"
+    );
+    columns = new Set(c.map((r) => `${r.table_name}.${r.column_name}`));
+  } catch (err) {
+    // Could not inspect — fall back to the IF NOT EXISTS statements, each one tolerated on its own.
+    warnings.push(`schema check: ${pgErrMsg(err)}`);
+    tables = new Set();
+    columns = new Set(PG_BUDDY_COLUMNS.map((c) => `${c.table}.${c.column}`)); // never ALTER blindly
+  }
+  for (const tbl of PG_BUDDY_TABLES) {
+    if (tables.has(tbl.name)) continue;
+    try {
+      await pgDb.execute(sql.raw(tbl.ddl));
+    } catch (err) {
+      warnings.push(`create ${tbl.name}: ${pgErrMsg(err)}`);
+    }
+  }
+  for (const col of PG_BUDDY_COLUMNS) {
+    if (!tables.has(col.table) || columns.has(`${col.table}.${col.column}`)) continue;
+    try {
+      await pgDb.execute(sql.raw(col.ddl));
+    } catch (err) {
+      warnings.push(`add ${col.table}.${col.column}: ${pgErrMsg(err)}`);
+    }
+  }
+  buddyCloudStatus.warnings = warnings;
+  if (warnings.length) console.warn('[buddy-models] Cloud SQL schema warnings (data is still read):', warnings.join(' | '));
+}
+
+/** Reads one table; a failure is recorded but never stops the other tables from loading. */
+async function pgSelectSafe(table: string, query: string, failures: string[]): Promise<PgRows | null> {
+  try {
+    return await pgSelect(query);
+  } catch (err) {
+    failures.push(`${table}: ${pgErrMsg(err)}`);
+    return null;
+  }
 }
 
 type PgRows = Array<Record<string, unknown>>;
@@ -381,15 +470,27 @@ export function ensureBuddyHydrated(): Promise<void> {
   }
   if (!hydratePromise) {
     hydratePromise = (async () => {
-      await ensurePgTables();
-      const [models, codes, redemptions, users, sharedClips, animConfigs] = await Promise.all([
-        pgSelect('SELECT * FROM buddy_models'),
-        pgSelect('SELECT * FROM buddy_redeem_codes'),
-        pgSelect('SELECT * FROM buddy_code_redemptions'),
-        pgSelect('SELECT * FROM buddy_user_models'),
-        pgSelect('SELECT * FROM buddy_shared_clips'),
-        pgSelect('SELECT * FROM buddy_anim_configs'),
+      buddyCloudStatus.enabled = true;
+      await ensurePgTables().catch((err) => {
+        buddyCloudStatus.warnings = [`schema: ${pgErrMsg(err)}`];
+      });
+      const failures: string[] = [];
+      const [modelsQ, codesQ, redemptionsQ, usersQ, sharedClipsQ, animConfigsQ] = await Promise.all([
+        pgSelectSafe('buddy_models', 'SELECT * FROM buddy_models', failures),
+        pgSelectSafe('buddy_redeem_codes', 'SELECT * FROM buddy_redeem_codes', failures),
+        pgSelectSafe('buddy_code_redemptions', 'SELECT * FROM buddy_code_redemptions', failures),
+        pgSelectSafe('buddy_user_models', 'SELECT * FROM buddy_user_models', failures),
+        pgSelectSafe('buddy_shared_clips', 'SELECT * FROM buddy_shared_clips', failures),
+        pgSelectSafe('buddy_anim_configs', 'SELECT * FROM buddy_anim_configs', failures),
       ]);
+      // The models table is the one that matters: without it, retry instead of showing an empty list.
+      if (modelsQ === null) throw new Error(failures.join(' | '));
+      const models = modelsQ;
+      const codes = codesQ || [];
+      const redemptions = redemptionsQ || [];
+      const users = usersQ || [];
+      const sharedClips = sharedClipsQ || [];
+      const animConfigs = animConfigsQ || [];
       const insCfg = db.prepare(
         'INSERT OR REPLACE INTO buddy_anim_configs (model_id, config, updated_at) VALUES (?, ?, ?)'
       );
@@ -444,10 +545,31 @@ export function ensureBuddyHydrated(): Promise<void> {
           r.selected_model_id ? String(r.selected_model_id) : null, String(r.updated_at)
         );
       }
-      await syncVoicesFromPg();
+      await syncVoicesFromPg().catch((err) => failures.push(`buddy_voices: ${pgErrMsg(err)}`));
+      const voiceCount = (db.prepare('SELECT COUNT(*) AS n FROM buddy_voices').get() as { n: number }).n;
+      buddyCloudStatus.counts = {
+        models: models.length,
+        codes: codes.length,
+        sharedClips: sharedClips.length,
+        animConfigs: animConfigs.length,
+        users: users.length,
+        voices: Number(voiceCount || 0),
+      };
+      buddyCloudStatus.hydrated = true;
+      buddyCloudStatus.hydratedAt = new Date().toISOString();
+      buddyCloudStatus.lastError = failures.length ? failures.join(' | ').slice(0, 400) : null;
+      buddyCloudStatus.lastErrorAt = failures.length ? buddyCloudStatus.hydratedAt : null;
+      console.log(
+        `[buddy-models] restored from Cloud SQL: ${models.length} models, ${sharedClips.length} shared clips, ` +
+          `${animConfigs.length} anim configs, ${codes.length} codes, ${voiceCount} voices` +
+          (failures.length ? ` (partial: ${failures.join(' | ')})` : '')
+      );
     })().catch((err) => {
       hydratePromise = null; // retry on next request
-      console.warn('[buddy-models] Cloud SQL hydrate failed:', err instanceof Error ? err.message : err);
+      buddyCloudStatus.hydrated = false;
+      buddyCloudStatus.lastError = pgErrMsg(err).slice(0, 400);
+      buddyCloudStatus.lastErrorAt = new Date().toISOString();
+      console.warn('[buddy-models] Cloud SQL hydrate failed (models are NOT deleted, will retry):', buddyCloudStatus.lastError);
     });
   }
   return hydratePromise.then(() => {
@@ -876,6 +998,94 @@ export function adminListBuddy() {
       url: voiceUrl(r),
       createdAt: r.created_at,
     })),
+    cloud: buddyCloudSnapshot(),
+  };
+}
+
+function buddyCloudSnapshot() {
+  return { ...buddyCloudStatus, enabled: Boolean(pgDb), counts: { ...buddyCloudStatus.counts } };
+}
+
+/**
+ * Admin "Check Cloud SQL" button: reloads from Cloud SQL if the last load failed, counts what is
+ * stored there, and copies anything that exists on this server but is missing in Cloud SQL
+ * (model rows, model files, voice lines) back up — so nothing can be lost on the next publish.
+ */
+export async function adminBuddyCloudCheck() {
+  if (!pgDb) {
+    return { ok: false, message: 'Cloud SQL is not configured on this server (local SQLite only).', cloud: buddyCloudSnapshot() };
+  }
+  if (!buddyCloudStatus.hydrated) hydratePromise = null;
+  await ensureBuddyHydrated();
+  if (!buddyCloudStatus.hydrated) {
+    return {
+      ok: false,
+      message: `Cloud SQL could not be read: ${buddyCloudStatus.lastError || 'unknown error'}. Nothing was deleted; it retries automatically.`,
+      cloud: buddyCloudSnapshot(),
+    };
+  }
+  const failures: string[] = [];
+  const pgModels = await pgSelectSafe('buddy_models', 'SELECT id FROM buddy_models', failures);
+  const pgAssets = await pgSelectSafe('buddy_model_assets', 'SELECT id, version FROM buddy_model_assets', failures);
+  const pgVoices = await pgSelectSafe('buddy_voices', 'SELECT id FROM buddy_voices', failures);
+  let repaired = 0;
+  if (pgModels) {
+    const have = new Set(pgModels.map((r) => String(r.id)));
+    for (const r of listModelRows()) {
+      if (!have.has(r.id)) {
+        pgUpsertModel(r.id);
+        repaired += 1;
+      }
+    }
+  }
+  if (pgAssets) {
+    const have = new Map(pgAssets.map((r) => [String(r.id), String(r.version)]));
+    const local = db.prepare('SELECT id, version FROM buddy_model_assets').all() as Array<{ id: string; version: string }>;
+    for (const a of local) {
+      if (have.get(a.id) === a.version) continue;
+      const row = db.prepare('SELECT data FROM buddy_model_assets WHERE id = ?').get(a.id) as { data: Uint8Array } | undefined;
+      if (!row?.data) continue;
+      const b64 = Buffer.from(row.data).toString('base64');
+      cloudBg(() =>
+        pgDb!.execute(sql`INSERT INTO buddy_model_assets (id, version, data_b64) VALUES (${a.id}, ${a.version}, ${b64})
+          ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, data_b64 = EXCLUDED.data_b64`)
+      );
+      repaired += 1;
+    }
+  }
+  if (pgVoices) {
+    const have = new Set(pgVoices.map((r) => String(r.id)));
+    const local = db.prepare('SELECT * FROM buddy_voices').all() as Array<{
+      id: string; model_id: string; clip_key: string; name: string; mime: string; data: Uint8Array; size_bytes: number; created_at: string;
+    }>;
+    for (const v of local) {
+      if (have.has(v.id) || !v.data) continue;
+      const b64 = Buffer.from(v.data).toString('base64');
+      cloudBg(() =>
+        pgDb!.execute(sql`INSERT INTO buddy_voices (id, model_id, clip_key, name, mime, data_b64, size_bytes, created_at)
+          VALUES (${v.id}, ${v.model_id}, ${v.clip_key}, ${v.name || ''}, ${v.mime}, ${b64}, ${Number(v.size_bytes || 0)}, ${v.created_at})
+          ON CONFLICT (id) DO NOTHING`)
+      );
+      repaired += 1;
+    }
+  }
+  const writeErrors = await flushBuddyCloudWrites();
+  const cloudCounts = {
+    models: pgModels ? pgModels.length : -1,
+    modelFiles: pgAssets ? pgAssets.length : -1,
+    voices: pgVoices ? pgVoices.length : -1,
+  };
+  const problems = [...failures, ...writeErrors];
+  return {
+    ok: problems.length === 0,
+    message: problems.length
+      ? `Checked with problems: ${problems.join(' | ').slice(0, 300)}`
+      : repaired
+        ? `Cloud SQL OK — copied ${repaired} missing item(s) up to Cloud SQL. Everything is now safe for republishing.`
+        : 'Cloud SQL OK — every model, model file and voice on this server is safely stored in Cloud SQL.',
+    repaired,
+    cloudCounts,
+    cloud: buddyCloudSnapshot(),
   };
 }
 

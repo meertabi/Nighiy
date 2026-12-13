@@ -58,6 +58,17 @@ interface AdminBuddyPayload {
   sharedClipsUrl?: string;
   voices?: AdminBuddyVoice[];
   voicePacks?: AdminVoicePack[];
+  cloud?: BuddyCloudStatus;
+}
+
+interface BuddyCloudStatus {
+  enabled: boolean;
+  hydrated: boolean;
+  hydratedAt: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  warnings: string[];
+  counts: Record<string, number>;
 }
 
 function fmtSize(bytes: number): string {
@@ -156,6 +167,24 @@ export function AdminBuddyModelsTab() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const [cloudChecking, setCloudChecking] = useState(false);
+  const [cloudCheckMsg, setCloudCheckMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const checkCloud = async () => {
+    setCloudChecking(true);
+    try {
+      const res = await adminApiRequest<{ ok: boolean; message: string; list: AdminBuddyPayload }>(
+        '/khuljasimsim/buddy-cloud-check',
+        { method: 'POST' }
+      );
+      setData(res.list);
+      setCloudCheckMsg({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setCloudCheckMsg({ ok: false, text: err instanceof Error ? err.message : 'Cloud SQL check failed.' });
+    } finally {
+      setCloudChecking(false);
+    }
+  };
 
   const addModel = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -307,6 +336,46 @@ export function AdminBuddyModelsTab() {
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
         </button>
       </div>
+
+      {/* Cloud SQL safety status: models live in Cloud SQL and survive every republish */}
+      {data?.cloud && (
+        <div
+          className={`rounded-2xl border p-4 text-xs flex flex-col sm:flex-row sm:items-center gap-3 ${
+            !data.cloud.enabled
+              ? 'border-amber-300 bg-amber-50 text-amber-900 dark:bg-amber-500/10 dark:border-amber-500/30 dark:text-amber-200'
+              : data.cloud.hydrated && !data.cloud.lastError
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:bg-emerald-500/10 dark:border-emerald-500/30 dark:text-emerald-200'
+                : 'border-red-300 bg-red-50 text-red-900 dark:bg-red-500/10 dark:border-red-500/30 dark:text-red-200'
+          }`}
+        >
+          <div className="flex-1 min-w-0 space-y-0.5">
+            <div className="font-semibold">
+              {!data.cloud.enabled
+                ? 'Cloud SQL not configured — models are stored on this server only.'
+                : data.cloud.hydrated
+                  ? `Cloud SQL connected · ${data.cloud.counts.models ?? 0} models, ${data.cloud.counts.voices ?? 0} voices, ${
+                      data.cloud.counts.sharedClips ?? 0
+                    } shared animations restored`
+                  : 'Cloud SQL could not be read yet — your models are NOT deleted, retrying automatically.'}
+            </div>
+            {data.cloud.lastError && <div className="break-words opacity-90">Last error: {data.cloud.lastError}</div>}
+            {data.cloud.warnings?.length > 0 && (
+              <div className="break-words opacity-75">Schema notes: {data.cloud.warnings.join(' · ')}</div>
+            )}
+            {cloudCheckMsg && (
+              <div className={`break-words font-medium ${cloudCheckMsg.ok ? '' : 'text-red-700 dark:text-red-300'}`}>
+                {cloudCheckMsg.text}
+              </div>
+            )}
+          </div>
+          {data.cloud.enabled && (
+            <button type="button" onClick={() => void checkCloud()} className={btnGhost} disabled={cloudChecking}>
+              <RefreshCw className={`w-3.5 h-3.5 ${cloudChecking ? 'animate-spin' : ''}`} />
+              {cloudChecking ? 'Checking…' : 'Check & back up to Cloud SQL'}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Models */}
       <div className={card}>

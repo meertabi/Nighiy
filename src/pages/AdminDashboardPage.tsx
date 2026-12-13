@@ -47,6 +47,7 @@ import { formatFileSize } from '../lib/validation.ts';
 import { AdminAppReleasesTab } from '../components/AdminAppReleasesTab.tsx';
 import { AdminExclusivesTab } from '../components/AdminExclusivesTab.tsx';
 import { AdminBuddyModelsTab } from '../components/AdminBuddyModelsTab.tsx';
+import { AdminUsersApiTab } from '../components/AdminUsersApiTab.tsx';
 import { AdminTranslateCodesTab } from '../components/AdminTranslateCodesTab.tsx';
 import { AdminTranslationEnginesTab } from '../components/AdminTranslationEnginesTab.tsx';
 import { AdminApiKeysTab } from '../components/AdminApiKeysTab.tsx';
@@ -380,6 +381,7 @@ type AdminTab =
   | 'translate'
   | 'engines'
   | 'apikeys'
+  | 'usersapi'
   | 'releases'
   | 'reports'
   | 'settings';
@@ -1123,6 +1125,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 { id: 'translate', label: 'AI Translate Codes', icon: BookOpen },
                 { id: 'engines', label: 'Translation Engines', icon: Cpu },
                 { id: 'apikeys', label: 'API Keys & Secrets', icon: KeyRound },
+                { id: 'usersapi', label: 'Users API', icon: KeyRound },
                 { id: 'releases', label: 'App Releases', icon: Download },
                 { id: 'reports', label: 'Reports', icon: Flag },
                 { id: 'settings', label: 'Platform Settings', icon: Settings },
@@ -1153,6 +1156,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         {tab === 'translate' && <AdminTranslateCodesTab />}
         {tab === 'engines' && <AdminTranslationEnginesTab onSwitchToApiKeys={() => setTab('apikeys')} />}
         {tab === 'apikeys' && <AdminApiKeysTab />}
+        {tab === 'usersapi' && <AdminUsersApiTab />}
         {tab === 'releases' && <AdminAppReleasesTab />}
 
         {loadingData && !overview ? (

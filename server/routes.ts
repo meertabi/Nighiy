@@ -144,6 +144,7 @@ import {
   adminCreateBuddyCode,
   adminDeleteBuddyCode,
   adminDeleteBuddyModel,
+  adminBuddyCloudCheck,
   adminListBuddy,
   adminSaveBuddyModel,
   adminUpdateBuddyCode,
@@ -7346,6 +7347,15 @@ export function createApiRouter(): express.Router {
   router.get('/khuljasimsim/buddy-models', requireAdmin, async (_req: AuthedRequest, res) => {
     await ensureBuddyHydrated();
     res.json(adminListBuddy());
+  });
+
+  router.post('/khuljasimsim/buddy-cloud-check', requireAdmin, async (_req: AuthedRequest, res) => {
+    try {
+      const result = await adminBuddyCloudCheck();
+      res.json({ ...result, list: adminListBuddy() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Cloud SQL check failed.' });
+    }
   });
 
   router.post(

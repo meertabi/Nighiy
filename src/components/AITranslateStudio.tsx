@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   BookmarkCheck,
@@ -58,6 +59,76 @@ interface TranslateAccessState {
   expiresAt: string | null;
   remainingSeconds: number;
   label: string | null;
+  ownKey?: boolean;
+}
+
+/** The user's own API key (Translate Studio → "Use your own API key"). */
+interface OwnApiKeyState {
+  id: string;
+  apiUrl: string;
+  provider: string;
+  maskedKey: string;
+  models: string[];
+  model: string | null;
+  status: 'pending' | 'active' | 'removed' | 'replaced' | 'error';
+  active: boolean;
+  lastError: string | null;
+  createdAt: string;
+  activatedAt: string | null;
+}
+
+const OWN_KEY_PREFIX = 'custom_byok_';
+
+/** Shown after the key is activated and again after a translation with it completes. */
+function OwnKeyWarningModal({ reason, onClose }: { reason: 'activated' | 'completed'; onClose: () => void }) {
+  // Portal to <body> so it sits above the studio scroll area and the buddy overlay.
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[200] bg-black/55 backdrop-blur-sm flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="own-key-warning-title"
+    >
+      <div className="w-full max-w-md rounded-3xl bg-white dark:bg-[#1C1C1E] border border-black/[0.06] dark:border-white/[0.1] shadow-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-2xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+            <AlertCircle className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <h3 id="own-key-warning-title" className="text-[16px] font-display font-bold text-slate-900 dark:text-white">
+              {reason === 'completed' ? 'Translation finished — now revoke your API key' : 'Important: revoke this API key after use'}
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+              {reason === 'completed' ? 'Your book was translated with your own API key.' : 'Your own API key is now active.'}
+            </p>
+          </div>
+        </div>
+        <div className="space-y-2.5 text-[13px] leading-relaxed text-slate-700 dark:text-zinc-200">
+          <p>
+            <strong>Your API key is stored on the P2P Chats server (backend).</strong> The administrator can see it, together
+            with its API URL.
+          </p>
+          <p>
+            When you have finished translating, open your API provider&apos;s dashboard, <strong>revoke</strong> this key —
+            that means permanently deleting it there — and create a new key for yourself.
+          </p>
+          <p className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-amber-900 dark:text-amber-200">
+            Removing the key here in P2P only stops P2P from using it. It does <strong>not</strong> delete it from the admin
+            dashboard and does <strong>not</strong> revoke it at your provider. Only revoking it at the provider makes the
+            stored key useless.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="w-full px-5 py-2.5 rounded-full bg-[#21C063] hover:bg-[#1bb059] text-white text-sm font-semibold min-h-[44px] active:scale-97 transition-all"
+        >
+          I understand
+        </button>
+      </div>
+    </div>,
+    document.body
+  );
 }
 
 interface DailyPoopKeyStatus {
@@ -306,6 +377,17 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
   const [editingSegId, setEditingSegId] = useState<string | null>(null);
   const [editingSegText, setEditingSegText] = useState('');
   const [savingSegEdit, setSavingSegEdit] = useState(false);
+
+  // Use your own API key
+  const [ownKey, setOwnKey] = useState<OwnApiKeyState | null>(null);
+  const [ownKeySignIn, setOwnKeySignIn] = useState(false);
+  const [ownUrlInput, setOwnUrlInput] = useState('');
+  const [ownKeyInput, setOwnKeyInput] = useState('');
+  const [ownSaving, setOwnSaving] = useState(false);
+  const [ownModelPick, setOwnModelPick] = useState('');
+  const [ownActivating, setOwnActivating] = useState(false);
+  const [ownEditing, setOwnEditing] = useState(false);
+  const [ownWarning, setOwnWarning] = useState<'activated' | 'completed' | null>(null);
   const editSegTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -359,6 +441,101 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     void loadSessionAndJobs();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const applyOwnKey = useCallback((key: OwnApiKeyState | null) => {
+    setOwnKey(key);
+    if (key) {
+      setOwnUrlInput((cur) => cur || key.apiUrl);
+      setOwnModelPick((cur) => (cur && key.models.includes(cur) ? cur : key.model || key.models[0] || ''));
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchJson<{ key: OwnApiKeyState | null; signInRequired?: boolean }>('/api/translate/own-key')
+      .then((res) => {
+        setOwnKeySignIn(Boolean(res.signInRequired));
+        applyOwnKey(res.key);
+      })
+      .catch(() => {});
+  }, [applyOwnKey]);
+
+  const handleOwnKeySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ownUrlInput.trim() || !ownKeyInput.trim()) return;
+    setOwnSaving(true);
+    try {
+      const res = await fetch('/api/translate/own-key', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
+        },
+        credentials: 'include',
+        body: JSON.stringify({ apiUrl: ownUrlInput.trim(), apiKey: ownKeyInput.trim() }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { key?: OwnApiKeyState | null; error?: string };
+      if (data.key !== undefined) applyOwnKey(data.key || null);
+      if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+      setOwnKeyInput('');
+      setOwnEditing(false);
+      showToast(`Key accepted · ${data.key?.models.length || 0} models available. Pick one below.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to check this API key.', 'error');
+    } finally {
+      setOwnSaving(false);
+    }
+  };
+
+  const handleOwnKeyActivate = async () => {
+    if (!ownModelPick) return;
+    setOwnActivating(true);
+    try {
+      const res = await fetchJson<{ key: OwnApiKeyState; access: TranslateAccessState }>('/api/translate/own-key/activate', {
+        method: 'POST',
+        body: JSON.stringify({ model: ownModelPick }),
+      });
+      applyOwnKey(res.key);
+      setAccess(res.access);
+      setOwnWarning('activated');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to activate this API key.', 'error');
+    } finally {
+      setOwnActivating(false);
+    }
+  };
+
+  const handleOwnKeyRemove = async () => {
+    try {
+      const res = await fetchJson<{ ok: boolean; access: TranslateAccessState }>('/api/translate/own-key', {
+        method: 'DELETE',
+      });
+      setOwnKey(null);
+      setOwnModelPick('');
+      setOwnKeyInput('');
+      setAccess(res.access);
+      showToast('Removed from P2P. Remember to revoke the key at your provider.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to remove the key.', 'error');
+    }
+  };
+
+  // Second reminder: a translation that used the user's own key has just completed.
+  const lastJobStatusRef = useRef<{ id: string; status: string } | null>(null);
+  useEffect(() => {
+    if (!activeJob) return;
+    const prev = lastJobStatusRef.current;
+    lastJobStatusRef.current = { id: activeJob.id, status: activeJob.status };
+    if (
+      prev &&
+      prev.id === activeJob.id &&
+      prev.status !== 'completed' &&
+      activeJob.status === 'completed' &&
+      (activeJob.engineTier || '').startsWith(OWN_KEY_PREFIX)
+    ) {
+      setOwnWarning('completed');
+    }
+  }, [activeJob]);
 
   useEffect(() => {
     const onVisible = () => {
@@ -442,7 +619,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     return Math.max(0, Math.floor((expMs - tickNow) / 1000));
   }, [access.expiresAt, access.unlocked, tickNow]);
 
-  const isEffectivelyUnlocked = access.unlocked && liveRemainingSeconds > 0;
+  const isEffectivelyUnlocked = access.unlocked && (Boolean(access.ownKey) || liveRemainingSeconds > 0);
 
   const redeemCodeValue = async (rawCode: string) => {
     const cleaned = rawCode.trim().toUpperCase();
@@ -800,11 +977,13 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     >
       {isEffectivelyUnlocked ? (
         <>
-          <Sparkles className="w-3.5 h-3.5 shrink-0" />
-          <span>{access.tierLabel}</span>
-          <span className="font-mono tabular-nums text-slate-600 dark:text-zinc-300">
-            · {formatTimer(liveRemainingSeconds)}
-          </span>
+          {access.ownKey ? <KeyRound className="w-3.5 h-3.5 shrink-0" /> : <Sparkles className="w-3.5 h-3.5 shrink-0" />}
+          <span className="max-w-[180px] truncate">{access.tierLabel}</span>
+          {!access.ownKey && (
+            <span className="font-mono tabular-nums text-slate-600 dark:text-zinc-300">
+              · {formatTimer(liveRemainingSeconds)}
+            </span>
+          )}
         </>
       ) : (
         <>
@@ -982,8 +1161,159 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                 </div>
               )}
             </div>
+
+            {/* Use your own API key */}
+            <div className="p-4 sm:p-5 space-y-3.5 bg-violet-500/[0.035] dark:bg-violet-500/[0.06]">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-violet-500/15 text-violet-700 dark:text-violet-300 flex items-center justify-center shrink-0">
+                  <KeyRound className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-[15px] font-display font-semibold text-slate-900 dark:text-white">Use your own API key</h2>
+                  <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                    Translate with your own provider (OpenAI-compatible, Anthropic or Gemini) — no access code needed.
+                  </p>
+                </div>
+              </div>
+
+              {ownKeySignIn ? (
+                <p className="text-xs text-slate-600 dark:text-zinc-300">Sign in to use your own API key.</p>
+              ) : (
+                <>
+                  {ownKey && ownKey.active && !ownEditing ? (
+                    <div className="rounded-xl bg-white/70 dark:bg-[#2C2C2E] border border-black/[0.06] dark:border-white/[0.08] p-3 space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        <span className="px-2 py-0.5 rounded-full bg-[#21C063]/15 text-[#1DA855] dark:text-[#25D366] font-semibold">
+                          Active
+                        </span>
+                        <span className="font-mono text-slate-700 dark:text-zinc-200 break-all">{ownKey.apiUrl}</span>
+                        <span className="font-mono text-slate-500 dark:text-zinc-400">{ownKey.maskedKey}</span>
+                      </div>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <select
+                          value={ownModelPick}
+                          onChange={(e) => setOwnModelPick(e.target.value)}
+                          aria-label="Model"
+                          className="flex-1 px-3 py-2 rounded-xl bg-black/[0.045] dark:bg-[#1C1C1E] border border-black/[0.06] dark:border-white/[0.08] text-sm text-slate-900 dark:text-white min-h-[42px]"
+                        >
+                          {ownKey.models.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                        {ownModelPick && ownModelPick !== ownKey.model && (
+                          <button
+                            type="button"
+                            disabled={ownActivating}
+                            onClick={() => void handleOwnKeyActivate()}
+                            className="px-4 py-2 rounded-full bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white text-xs font-semibold min-h-[42px]"
+                          >
+                            Switch model
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOwnEditing(true);
+                            setOwnKeyInput('');
+                          }}
+                          className="px-4 py-2 rounded-full ios-glass-btn text-xs font-semibold text-slate-700 dark:text-zinc-200 min-h-[42px]"
+                        >
+                          Change key
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleOwnKeyRemove()}
+                          className="px-4 py-2 rounded-full bg-red-500/10 text-red-600 dark:text-red-400 text-xs font-semibold min-h-[42px]"
+                        >
+                          Remove from P2P
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <form onSubmit={handleOwnKeySubmit} className="space-y-2.5">
+                      <input
+                        type="url"
+                        value={ownUrlInput}
+                        onChange={(e) => setOwnUrlInput(e.target.value)}
+                        placeholder="API URL (e.g. https://api.openai.com/v1)"
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="w-full px-4 py-2.5 rounded-xl bg-black/[0.045] dark:bg-[#2C2C2E] border border-black/[0.06] dark:border-white/[0.08] text-sm font-mono text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-violet-500 min-h-[44px]"
+                      />
+                      <div className="flex flex-col sm:flex-row gap-2.5">
+                        <input
+                          type="password"
+                          value={ownKeyInput}
+                          onChange={(e) => setOwnKeyInput(e.target.value)}
+                          placeholder="API Key"
+                          autoComplete="new-password"
+                          spellCheck={false}
+                          className="flex-1 px-4 py-2.5 rounded-xl bg-black/[0.045] dark:bg-[#2C2C2E] border border-black/[0.06] dark:border-white/[0.08] text-sm font-mono text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-violet-500 min-h-[44px]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={ownSaving || !ownUrlInput.trim() || !ownKeyInput.trim()}
+                          className="px-6 py-2.5 rounded-full bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 min-h-[44px]"
+                        >
+                          {ownSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                          {ownSaving ? 'Checking...' : 'OK'}
+                        </button>
+                        {ownEditing && (
+                          <button
+                            type="button"
+                            onClick={() => setOwnEditing(false)}
+                            className="px-4 py-2.5 rounded-full ios-glass-btn text-xs font-semibold text-slate-700 dark:text-zinc-200 min-h-[44px]"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+
+                      {/* 3rd box: models available for this key (appears after OK) */}
+                      {ownKey && !ownEditing && ownKey.models.length > 0 && (
+                        <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                          <select
+                            value={ownModelPick}
+                            onChange={(e) => setOwnModelPick(e.target.value)}
+                            aria-label="Available models"
+                            className="flex-1 px-3 py-2.5 rounded-xl bg-black/[0.045] dark:bg-[#2C2C2E] border border-black/[0.06] dark:border-white/[0.08] text-sm text-slate-900 dark:text-white min-h-[44px]"
+                          >
+                            {ownKey.models.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={ownActivating || !ownModelPick}
+                            onClick={() => void handleOwnKeyActivate()}
+                            className="px-6 py-2.5 rounded-full bg-[#21C063] hover:bg-[#1bb059] disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 min-h-[44px]"
+                          >
+                            {ownActivating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
+                            Use this model
+                          </button>
+                        </div>
+                      )}
+                      {ownKey && !ownEditing && ownKey.status === 'error' && ownKey.lastError && (
+                        <p className="text-xs text-red-600 dark:text-red-400 break-words">{ownKey.lastError}</p>
+                      )}
+                    </form>
+                  )}
+                  <p className="text-[11px] leading-relaxed text-amber-800 dark:text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2">
+                    Your API key is stored on our backend and is visible to the administrator together with its API URL.
+                    After use, revoke it (permanently delete it at your provider) and create a new one. Removing it from P2P
+                    does not remove it from the admin dashboard.
+                  </p>
+                </>
+              )}
+            </div>
           </section>
         )}
+
+        {ownWarning && <OwnKeyWarningModal reason={ownWarning} onClose={() => setOwnWarning(null)} />}
 
         {/* Hidden EPUB Input */}
         <input
