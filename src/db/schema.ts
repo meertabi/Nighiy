@@ -3,6 +3,7 @@ import {
   integer,
   pgTable,
   primaryKey,
+  real,
   text,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
@@ -508,5 +509,81 @@ export const mikoVoiceUsage = pgTable(
   },
   (table) => [primaryKey({ columns: [table.userId, table.day] })]
 );
+
+// ----------------------------------------------------------------------------
+// P2P Buddy models (admin uploads, redeem codes, animation settings, shared clips).
+// These tables MUST stay listed here: publishing syncs Cloud SQL to this schema file, and any
+// table missing from it is dropped — that is what wiped the uploaded buddy models on every
+// republish. Column types/defaults/constraint names match server/buddyModels.ts (ensurePgTables).
+// ----------------------------------------------------------------------------
+export const buddyModels = pgTable('buddy_models', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  description: text('description').notNull().default(''),
+  source: text('source').notNull().default('upload'),
+  sourceUrl: text('source_url'),
+  sizeBytes: integer('size_bytes').notNull().default(0),
+  version: text('version').notNull(),
+  status: text('status').notNull().default('live'),
+  isFree: integer('is_free').notNull().default(0),
+  sortOrder: integer('sort_order').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+  scale: real('scale').notNull().default(1),
+  hiddenClips: text('hidden_clips').notNull().default('[]'),
+});
+
+export const buddyModelAssets = pgTable('buddy_model_assets', {
+  id: text('id').primaryKey(),
+  version: text('version').notNull(),
+  dataB64: text('data_b64').notNull(),
+});
+
+export const buddyAnimConfigs = pgTable('buddy_anim_configs', {
+  modelId: text('model_id').primaryKey(),
+  config: text('config').notNull().default('{}'),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const buddySharedClips = pgTable('buddy_shared_clips', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  sourceModelId: text('source_model_id').notNull().default(''),
+  data: text('data').notNull(),
+  sizeBytes: integer('size_bytes').notNull().default(0),
+  enabled: integer('enabled').notNull().default(1),
+  sortOrder: integer('sort_order').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const buddyRedeemCodes = pgTable('buddy_redeem_codes', {
+  id: text('id').primaryKey(),
+  code: text('code').notNull().unique('buddy_redeem_codes_code_key'),
+  label: text('label').notNull().default(''),
+  modelIds: text('model_ids').notNull(),
+  maxUses: integer('max_uses').notNull().default(0),
+  expiresAt: text('expires_at'),
+  status: text('status').notNull().default('live'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const buddyCodeRedemptions = pgTable(
+  'buddy_code_redemptions',
+  {
+    codeId: text('code_id').notNull(),
+    userId: text('user_id').notNull(),
+    redeemedAt: text('redeemed_at').notNull(),
+  },
+  (table) => [primaryKey({ name: 'buddy_code_redemptions_pkey', columns: [table.codeId, table.userId] })]
+);
+
+export const buddyUserModels = pgTable('buddy_user_models', {
+  userId: text('user_id').primaryKey(),
+  unlockedJson: text('unlocked_json').notNull().default('[]'),
+  selectedModelId: text('selected_model_id'),
+  updatedAt: text('updated_at').notNull(),
+});
 
 

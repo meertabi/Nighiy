@@ -241,11 +241,49 @@ let hydratePromise: Promise<void> | null = null;
 /** Built /buddy/shared-clips.json pack (reset whenever shared animations change). */
 let sharedPackCache: { version: string; json: Buffer; gz: Buffer } | null = null;
 
+/**
+ * Cloud SQL write-through. Writes start right away and are tracked: every admin action (and the
+ * user's redeem / select) waits for them before answering. On Cloud Run the CPU is paused after a
+ * response is sent, so un-awaited writes — especially the big model files — could be lost when the
+ * app is republished; waiting keeps every uploaded model / code / setting safe in Cloud SQL.
+ */
+const pendingCloud = new Set<Promise<string | null>>();
 function cloudBg(task: () => Promise<unknown>): void {
   if (!pgDb) return;
-  void task().catch((err) => {
-    console.warn('[buddy-models] Cloud SQL write failed:', err instanceof Error ? err.message : err);
-  });
+  const p: Promise<string | null> = task()
+    .then(() => null)
+    .catch((err) => {
+      const cause = err instanceof Error ? (err as Error & { cause?: unknown }).cause : undefined;
+      const msg = cause instanceof Error ? cause.message : err instanceof Error ? err.message : String(err);
+      console.warn('[buddy-models] Cloud SQL write failed:', msg);
+      return msg;
+    });
+  pendingCloud.add(p);
+  void p.finally(() => pendingCloud.delete(p));
+}
+
+/** Waits for the pending Cloud SQL writes; returns their error messages (empty = all saved). */
+export async function flushBuddyCloudWrites(): Promise<string[]> {
+  const errors: string[] = [];
+  while (pendingCloud.size) {
+    const batch = [...pendingCloud];
+    const res = await Promise.all(batch);
+    batch.forEach((p) => pendingCloud.delete(p));
+    res.forEach((m) => m && errors.push(m));
+  }
+  return errors;
+}
+
+/** End of every admin action: everything is in Cloud SQL, then the fresh admin list. */
+async function adminDone() {
+  const errors = await flushBuddyCloudWrites();
+  if (errors.length) {
+    throw new Error(
+      `Saved on this server, but the Cloud SQL copy failed (${errors[0].slice(0, 160)}). ` +
+        'It would be lost after republishing — please try again.'
+    );
+  }
+  return adminListBuddy();
 }
 
 async function ensurePgTables(): Promise<void> {
@@ -880,7 +918,7 @@ export async function adminSaveBuddyModel(input: {
        updated_at = excluded.updated_at`
   ).run(id, name, description, source, sourceUrl, sizeBytes, version, status, isFree, sortOrder, scale, hiddenClips, existing?.created_at || now, now);
   pgUpsertModel(id);
-  return adminListBuddy();
+  return adminDone();
 }
 
 export async function adminDeleteBuddyModel(id: string) {
@@ -893,7 +931,7 @@ export async function adminDeleteBuddyModel(id: string) {
     await pgDb!.execute(sql`DELETE FROM buddy_model_assets WHERE id = ${id}`);
     await pgDb!.execute(sql`DELETE FROM buddy_anim_configs WHERE model_id = ${id}`);
   });
-  return adminListBuddy();
+  return adminDone();
 }
 
 export async function adminCreateBuddyCode(input: {
@@ -923,7 +961,7 @@ export async function adminCreateBuddyCode(input: {
      VALUES (?, ?, ?, ?, ?, ?, 'live', ?, ?)`
   ).run(id, code, String(input.label || '').trim().slice(0, 60), JSON.stringify(modelIds), maxUses, expiresAt, now, now);
   pgUpsertCode(id);
-  return adminListBuddy();
+  return adminDone();
 }
 
 export async function adminUpdateBuddyCode(id: string, status: string) {
@@ -931,14 +969,14 @@ export async function adminUpdateBuddyCode(id: string, status: string) {
   const next = status === 'revoked' ? 'revoked' : 'live';
   db.prepare('UPDATE buddy_redeem_codes SET status = ?, updated_at = ? WHERE id = ?').run(next, nowIso(), id);
   pgUpsertCode(id);
-  return adminListBuddy();
+  return adminDone();
 }
 
 export async function adminDeleteBuddyCode(id: string) {
   await ensureBuddyHydrated();
   db.prepare('DELETE FROM buddy_redeem_codes WHERE id = ?').run(id);
   cloudBg(() => pgDb!.execute(sql`DELETE FROM buddy_redeem_codes WHERE id = ${id}`));
-  return adminListBuddy();
+  return adminDone();
 }
 
 // ---------------------------------------------------------------------------
@@ -981,7 +1019,7 @@ export async function adminSaveAnimConfig(modelId: string, raw: unknown) {
     pgDb!.execute(sql`INSERT INTO buddy_anim_configs (model_id, config, updated_at) VALUES (${id}, ${config}, ${now})
       ON CONFLICT (model_id) DO UPDATE SET config = EXCLUDED.config, updated_at = EXCLUDED.updated_at`)
   );
-  return adminListBuddy();
+  return adminDone();
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,7 +1101,7 @@ export async function adminShareBuddyClip(input: { modelId: string; name?: strin
   ).run(id, name, modelId, data, data.length, existing ? existing.sort_order : Number(maxSort.m || 0) + 1, existing?.created_at || now, now);
   sharedPackCache = null;
   pgUpsertSharedClip(id);
-  return adminListBuddy();
+  return adminDone();
 }
 
 export async function adminUpdateSharedClip(id: string, input: { name?: unknown; enabled?: unknown }) {
@@ -1089,7 +1127,7 @@ export async function adminUpdateSharedClip(id: string, input: { name?: unknown;
   );
   sharedPackCache = null;
   pgUpsertSharedClip(id);
-  return adminListBuddy();
+  return adminDone();
 }
 
 export async function adminDeleteSharedClip(id: string) {
@@ -1097,7 +1135,7 @@ export async function adminDeleteSharedClip(id: string) {
   db.prepare('DELETE FROM buddy_shared_clips WHERE id = ?').run(id);
   sharedPackCache = null;
   cloudBg(() => pgDb!.execute(sql`DELETE FROM buddy_shared_clips WHERE id = ${id}`));
-  return adminListBuddy();
+  return adminDone();
 }
 
 /** GET /buddy/shared-clips.json?v=<version> — every enabled shared animation in one gzip pack. */

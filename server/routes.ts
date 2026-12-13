@@ -155,6 +155,7 @@ import {
   adminSaveAnimConfig,
   adminUpdateSharedClip,
   adminDeleteSharedClip,
+  flushBuddyCloudWrites,
 } from './buddyModels.ts';
 import { isUserOnline, onlineUserIds, sendToUser } from './ws.ts';
 import {
@@ -698,7 +699,9 @@ export function createApiRouter(): express.Router {
       try {
         await ensureBuddyHydrated();
         const { code } = (req.body || {}) as { code?: unknown };
-        res.json(redeemBuddyCode(req.userId!, typeof code === 'string' ? code : ''));
+        const out = redeemBuddyCode(req.userId!, typeof code === 'string' ? code : '');
+        await flushBuddyCloudWrites(); // keep the unlock in Cloud SQL (survives republish)
+        res.json(out);
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to redeem this code.' });
       }
@@ -709,7 +712,9 @@ export function createApiRouter(): express.Router {
     try {
       await ensureBuddyHydrated();
       const { modelId } = (req.body || {}) as { modelId?: unknown };
-      res.json(selectUserBuddyModel(req.userId!, typeof modelId === 'string' ? modelId : ''));
+      const out = selectUserBuddyModel(req.userId!, typeof modelId === 'string' ? modelId : '');
+      await flushBuddyCloudWrites();
+      res.json(out);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to select this model.' });
     }
@@ -7396,7 +7401,11 @@ export function createApiRouter(): express.Router {
   );
 
   router.delete('/khuljasimsim/buddy-models/:id', requireAdmin, async (req: AuthedRequest, res) => {
-    res.json(await adminDeleteBuddyModel(String(req.params.id || '')));
+    try {
+      res.json(await adminDeleteBuddyModel(String(req.params.id || '')));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save this change.' });
+    }
   });
 
   // Share one of a model's own animations with EVERY model (packed clip JSON as a file field).
@@ -7440,7 +7449,11 @@ export function createApiRouter(): express.Router {
   });
 
   router.delete('/khuljasimsim/buddy-shared-clips/:id', requireAdmin, async (req: AuthedRequest, res) => {
-    res.json(await adminDeleteSharedClip(String(req.params.id || '')));
+    try {
+      res.json(await adminDeleteSharedClip(String(req.params.id || '')));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save this change.' });
+    }
   });
 
   router.post('/khuljasimsim/buddy-codes', requireAdmin, async (req: AuthedRequest, res) => {
@@ -7462,11 +7475,19 @@ export function createApiRouter(): express.Router {
 
   router.patch('/khuljasimsim/buddy-codes/:id', requireAdmin, async (req: AuthedRequest, res) => {
     const { status } = (req.body || {}) as { status?: unknown };
-    res.json(await adminUpdateBuddyCode(String(req.params.id || ''), String(status || '')));
+    try {
+      res.json(await adminUpdateBuddyCode(String(req.params.id || ''), String(status || '')));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save this change.' });
+    }
   });
 
   router.delete('/khuljasimsim/buddy-codes/:id', requireAdmin, async (req: AuthedRequest, res) => {
-    res.json(await adminDeleteBuddyCode(String(req.params.id || '')));
+    try {
+      res.json(await adminDeleteBuddyCode(String(req.params.id || '')));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save this change.' });
+    }
   });
 
   // ============================================================================
