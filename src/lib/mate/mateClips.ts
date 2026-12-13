@@ -15,12 +15,34 @@ import type { VRMHumanBoneName, VRMHumanoid } from '@pixiv/three-vrm';
 export const MATE_CLIPS_URL = '/buddy/mate-clips.json?v=1';
 const CACHE_STORAGE_NAME = 'p2p-buddy-glb-v1';
 
-interface PackedClip {
+export interface PackedClip {
   d: number; // duration (s)
   n: number; // frame count at pack fps
   hy: number; // rest hips height of the source animation
   b: Record<string, [string, string]>; // bone -> [Uint16 frame idx b64, Int16 xyzw b64]
   h: [string, string] | null; // hips translation [idx, Int16 mm]
+}
+
+/** A model's own animation (or one the admin shared with every model), with its play hints. */
+export interface MateEmoteMeta {
+  id: string;
+  label: string;
+  duration: number;
+  /** The clip is a sitting animation (hips low) — used while sitting on a perch. */
+  seated: boolean;
+  /** Forward speed of the original motion (sprite heights / second; 0 = in place). */
+  move: number;
+  source: 'own' | 'shared' | 'base';
+  /** May be picked by the autonomous random playlist. */
+  random: boolean;
+}
+
+/** Packed clip + its emote hints, as stored on the server for shared animations. */
+export interface PackedEmoteClip extends PackedClip {
+  name: string;
+  seated: boolean;
+  /** forward speed in hips heights / second */
+  moveH: number;
 }
 interface ClipPack {
   v: number;
@@ -72,6 +94,103 @@ async function fetchJsonCached(url: string): Promise<ClipPack> {
   return (await res.json()) as ClipPack;
 }
 
+function unpackClip(id: string, c: PackedClip): MateClipData {
+  const step = c.d / Math.max(1, c.n - 1);
+  const rotations = new Map<VRMHumanBoneName, { times: Float32Array; values: Float32Array }>();
+  for (const [bone, [idxB64, valB64]] of Object.entries(c.b)) {
+    const idx = u16(idxB64);
+    const raw = i16(valB64);
+    const times = new Float32Array(idx.length);
+    for (let i = 0; i < idx.length; i++) times[i] = idx[i] * step;
+    const values = new Float32Array(raw.length);
+    for (let i = 0; i < raw.length; i++) values[i] = raw[i] / 32767;
+    rotations.set(bone as VRMHumanBoneName, { times, values });
+  }
+  let hips: MateClipData['hips'] = null;
+  if (c.h) {
+    const idx = u16(c.h[0]);
+    const raw = i16(c.h[1]);
+    const times = new Float32Array(idx.length);
+    for (let i = 0; i < idx.length; i++) times[i] = idx[i] * step;
+    const values = new Float32Array(raw.length);
+    for (let i = 0; i < raw.length; i++) values[i] = raw[i] / 1000;
+    hips = { times, values };
+  }
+  return { id, duration: c.d, restHipsY: c.hy, rotations, hips };
+}
+
+function bytesToB64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + 0x8000)));
+  }
+  return btoa(bin);
+}
+
+/**
+ * Packs a clip that was sampled at a fixed rate (every track has the same `n` keys at
+ * i * duration / (n - 1)) into the compact shared format. Hips must be in hips heights (restHipsY 1).
+ */
+export function packMateClip(data: MateClipData): PackedClip {
+  let n = 0;
+  data.rotations.forEach((tr) => (n = Math.max(n, tr.times.length)));
+  if (data.hips) n = Math.max(n, data.hips.times.length);
+  const idx = new Uint16Array(n);
+  for (let i = 0; i < n; i++) idx[i] = i;
+  const idxB64 = bytesToB64(new Uint8Array(idx.buffer));
+  const b: Record<string, [string, string]> = {};
+  data.rotations.forEach((tr, bone) => {
+    if (tr.times.length !== n) return;
+    const q = new Int16Array(tr.values.length);
+    for (let i = 0; i < q.length; i++) q[i] = Math.round(Math.max(-1, Math.min(1, tr.values[i])) * 32767);
+    b[bone] = [idxB64, bytesToB64(new Uint8Array(q.buffer))];
+  });
+  let h: [string, string] | null = null;
+  if (data.hips && data.hips.times.length === n) {
+    const v = new Int16Array(data.hips.values.length);
+    for (let i = 0; i < v.length; i++) v[i] = Math.round(Math.max(-32.7, Math.min(32.7, data.hips.values[i])) * 1000);
+    h = [idxB64, bytesToB64(new Uint8Array(v.buffer))];
+  }
+  return { d: data.duration, n, hy: data.restHipsY || 1, b, h };
+}
+
+const sharedPromises = new Map<string, Promise<Array<{ data: MateClipData; meta: Omit<MateEmoteMeta, 'move'> & { moveH: number } }>>>();
+
+/** Animations the admin shared with every model (/buddy/shared-clips.json?v=…). Never throws. */
+export function loadSharedEmoteClips(
+  url: string
+): Promise<Array<{ data: MateClipData; meta: Omit<MateEmoteMeta, 'move'> & { moveH: number } }>> {
+  if (!url) return Promise.resolve([]);
+  let p = sharedPromises.get(url);
+  if (p) return p;
+  p = (async () => {
+    try {
+      const pack = (await fetchJsonCached(url)) as unknown as { clips?: Record<string, PackedEmoteClip> };
+      return Object.entries(pack.clips || {}).map(([sid, c]) => {
+        const id = `x:${sid}`;
+        const data = unpackClip(id, c);
+        return {
+          data,
+          meta: {
+            id,
+            label: String(c.name || sid).slice(0, 40),
+            duration: c.d,
+            seated: Boolean(c.seated),
+            moveH: Number(c.moveH) || 0,
+            source: 'shared' as const,
+            random: !/\b(run|jog|sprint)/i.test(String(c.name || '')),
+          },
+        };
+      });
+    } catch {
+      sharedPromises.delete(url);
+      return [];
+    }
+  })();
+  sharedPromises.set(url, p);
+  return p;
+}
+
 let packPromise: Promise<Map<string, MateClipData>> | null = null;
 
 /** Loads + decodes the shared clip pack once per page. */
@@ -82,29 +201,8 @@ export function loadMateClips(): Promise<Map<string, MateClipData>> {
     const out = new Map<string, MateClipData>();
     const fps = pack.fps || 20;
     for (const [id, c] of Object.entries(pack.clips)) {
-      const step = c.d / Math.max(1, c.n - 1);
-      const rotations = new Map<VRMHumanBoneName, { times: Float32Array; values: Float32Array }>();
-      for (const [bone, [idxB64, valB64]] of Object.entries(c.b)) {
-        const idx = u16(idxB64);
-        const raw = i16(valB64);
-        const times = new Float32Array(idx.length);
-        for (let i = 0; i < idx.length; i++) times[i] = idx[i] * step;
-        const values = new Float32Array(raw.length);
-        for (let i = 0; i < raw.length; i++) values[i] = raw[i] / 32767;
-        rotations.set(bone as VRMHumanBoneName, { times, values });
-      }
-      let hips: MateClipData['hips'] = null;
-      if (c.h) {
-        const idx = u16(c.h[0]);
-        const raw = i16(c.h[1]);
-        const times = new Float32Array(idx.length);
-        for (let i = 0; i < idx.length; i++) times[i] = idx[i] * step;
-        const values = new Float32Array(raw.length);
-        for (let i = 0; i < raw.length; i++) values[i] = raw[i] / 1000;
-        hips = { times, values };
-      }
       void fps;
-      out.set(id, { id, duration: c.d, restHipsY: c.hy, rotations, hips });
+      out.set(id, unpackClip(id, c));
     }
     for (const proc of buildProceduralClips()) out.set(proc.id, proc);
     return out;

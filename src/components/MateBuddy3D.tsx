@@ -13,7 +13,13 @@ import React, { forwardRef, useEffect, useImperativeHandle, useRef } from 'react
 import * as THREE from 'three';
 import { isPerfLite, shouldYieldToScroll } from '../lib/perf.ts';
 import { loadMateAvatar, MATE_TARGET_HEIGHT, type MateAvatar } from '../lib/mate/mateAvatar.ts';
-import { bindMateClip, loadMateClips, type MateClipData } from '../lib/mate/mateClips.ts';
+import {
+  bindMateClip,
+  loadMateClips,
+  loadSharedEmoteClips,
+  type MateClipData,
+  type MateEmoteMeta,
+} from '../lib/mate/mateClips.ts';
 import { DEFAULT_BUDDY_POSE, type BadgeMode, type BuddyMateHandle, type BuddyPose } from '../types/buddy.ts';
 import type { GlbModelReport } from './ChitandaGlbMate.tsx';
 
@@ -23,7 +29,31 @@ export interface MateBuddy3DProps {
   onReady?: (report: GlbModelReport) => void;
   onFallbackRequired?: (reason: string) => void;
   className?: string;
+  /** Use the animations embedded in the model file (default true; off for the built-in Nezuko). */
+  useOwnClips?: boolean;
+  /** Names of the model's own animations the admin turned off. */
+  hiddenClips?: string[];
+  /** Animations the admin shared with every model (/buddy/shared-clips.json?v=…). */
+  sharedClipsUrl?: string;
+  /** Full emote list (own → shared → base) once known; play one with behavior `emote:<id>`. */
+  onEmotes?: (emotes: MateEmoteMeta[]) => void;
 }
+
+/** Base emotes from the shared library that every model can do (shown in the emote wheel). */
+const BASE_EMOTES: Array<[string, string]> = [
+  ['wave', 'Wave'],
+  ['bow', 'Bow'],
+  ['clap', 'Clap'],
+  ['laugh', 'Laugh'],
+  ['danceHipHop', 'Hip-hop dance'],
+  ['danceDisco', 'Disco dance'],
+  ['backflip', 'Backflip'],
+  ['bashful', 'Shy'],
+  ['surprised', 'Surprised'],
+  ['thinking', 'Thinking'],
+  ['shrug', 'Shrug'],
+  ['waveBoth', 'Big wave'],
+];
 
 /** Where the seat (hips) sits inside the sprite while sitting on the chat box (0 = top, 1 = bottom). */
 export const MATE_SEAT_RATIO = 0.66;
@@ -171,7 +201,17 @@ function faceFor(expr: string): ExprTargets {
 }
 
 export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(function MateBuddy3D(
-  { modelUrl = '/buddy/neziko.glb', paused = false, onReady, onFallbackRequired, className = '' },
+  {
+    modelUrl = '/buddy/neziko.glb',
+    paused = false,
+    onReady,
+    onFallbackRequired,
+    className = '',
+    useOwnClips = true,
+    hiddenClips,
+    sharedClipsUrl = '',
+    onEmotes,
+  },
   ref
 ) {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -195,6 +235,15 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
   onReadyRef.current = onReady;
   const onFallbackRef = useRef(onFallbackRequired);
   onFallbackRef.current = onFallbackRequired;
+  const onEmotesRef = useRef(onEmotes);
+  onEmotesRef.current = onEmotes;
+  const emoteOptsRef = useRef({ useOwnClips, hiddenClips: hiddenClips || [], sharedClipsUrl });
+  emoteOptsRef.current = { useOwnClips, hiddenClips: hiddenClips || [], sharedClipsUrl };
+  const refreshEmotesRef = useRef<(() => void) | null>(null);
+  const hiddenKey = (hiddenClips || []).join('\n');
+  useEffect(() => {
+    refreshEmotesRef.current?.();
+  }, [sharedClipsUrl, hiddenKey, useOwnClips]);
   const lastBadgeRef = useRef<BadgeMode>('none');
 
   const syncBadges = (badgeMode: BadgeMode) => {
@@ -335,6 +384,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
     let avatar: MateAvatar | null = null;
     let mixer: THREE.AnimationMixer | null = null;
     let clipData: Map<string, MateClipData> | null = null;
+    const emoteMeta = new Map<string, MateEmoteMeta>();
     const actions = new Map<string, THREE.AnimationAction>();
     let current: { choice: ClipChoice; action: THREE.AnimationAction } | null = null;
 
@@ -379,7 +429,15 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
     let perched = false;
     const PERCH_KEEP = new Set(['wave', 'curious', 'emotion', 'pet', 'excited', 'secret', 'yawn']);
 
-    const choose = (behavior: string, pose: BuddyPose, badge: BadgeMode, now: number): ClipChoice => {
+    const choose = (behavior: string, pose: BuddyPose, badge: BadgeMode, now: number, sitEmote = ''): ClipChoice => {
+      if (behavior.startsWith('emote:')) {
+        const id = behavior.slice(6);
+        // The sim decides how long an emote lasts; looping covers short clips.
+        return { id: clipData?.has(id) ? id : 'happy', loop: true, speed: 1, fade: 0.3 };
+      }
+      if (sitEmote && (behavior === 'ledgeSit' || behavior === 'sit') && clipData?.has(sitEmote)) {
+        return { id: sitEmote, loop: true, speed: 1, fade: 0.45 };
+      }
       switch (behavior) {
         case 'walk':
         case 'edgePeek':
@@ -452,26 +510,32 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       t += dt;
       const now = performance.now();
       const pose = poseRef.current;
-      const rawBehavior = behaviorRef.current;
+      // "ledgeSit@<clip>" = sit on a perch with a seated animation of the model.
+      const fullBehavior = behaviorRef.current;
+      const atIdx = fullBehavior.indexOf('@');
+      const rawBehavior = atIdx >= 0 ? fullBehavior.slice(0, atIdx) : fullBehavior;
+      const sitEmoteRaw = atIdx >= 0 ? fullBehavior.slice(atIdx + 1) : '';
       const badge = badgeRef.current;
       // Perched on the chat box: reactions (wave, curious, emotions…) happen while staying seated.
       if (rawBehavior === 'ledgeSit') perched = true;
       else if (!PERCH_KEEP.has(rawBehavior)) perched = false;
       const behavior = perched ? 'ledgeSit' : rawBehavior;
+      const sitEmote = behavior === 'ledgeSit' && rawBehavior === 'ledgeSit' ? sitEmoteRaw : '';
+      const behaviorKey = sitEmote ? `${behavior}@${sitEmote}` : behavior;
       const seatedWave = perched && rawBehavior === 'wave';
 
-      if (behavior !== lastBehavior || (behavior === 'emotion' && pose.expression !== lastExpr)) {
+      if (behaviorKey !== lastBehavior || (behavior === 'emotion' && pose.expression !== lastExpr)) {
         if (behavior === 'excited' && lastBehavior !== 'excited') {
           excitedClip = EXCITED_POOL[Math.floor(Math.random() * EXCITED_POOL.length)];
         }
         if (lastBehavior === 'drag') avatar.resetPhysics();
-        lastBehavior = behavior;
+        lastBehavior = behaviorKey;
         lastExpr = pose.expression;
-        play(choose(behavior, pose, badge, now));
+        play(choose(behavior, pose, badge, now, sitEmote));
       } else if (!behavior || behavior === 'idle') {
         const c = choose('idle', pose, badge, now);
         if (!current || current.choice.id !== c.id) play(c);
-      } else if (behavior === 'ledgeSit' || behavior === 'sit') {
+      } else if ((behavior === 'ledgeSit' || behavior === 'sit') && !sitEmote) {
         const c = choose(behavior, pose, badge, now);
         if (current) current.action.timeScale = c.speed;
       }
@@ -488,7 +552,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       // ---- procedural layers (same for every model) ----
       const sleeping = behavior === 'sleep' || pose.sleepingPose;
       const ledge = behavior === 'ledgeSit';
-      if (ledge) {
+      if (ledge && !sitEmote) {
         const sw = Math.sin(t * 4.2) * 0.12;
         addRot(N('leftUpperLeg'), sw * 0.5, 0, 0);
         addRot(N('rightUpperLeg'), -sw * 0.5, 0, 0);
@@ -640,7 +704,8 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
           return;
         }
         avatar = av;
-        clipData = clips;
+        // Per-instance copy: the model's own + shared animations are added next to the library.
+        clipData = new Map(clips);
         actor.add(av.root);
         renderer.toneMapping = av.isVrm ? THREE.NoToneMapping : THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = 1.06;
@@ -683,6 +748,65 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
           sitTopRatio,
           engine: av.report.kind === 'vrm' ? 'mate-vrm' : 'mate-glb',
         });
+
+        // ---- emotes: the model's OWN animations + admin-shared ones + base library emotes ----
+        // Forward speed: hips heights/s → sprite heights/s (the sprite shows VIS_H world units).
+        const hipsWorld = Math.max(0.2, av.restHipsY * av.fitScale);
+        // Walk-style clips (catwalk, walks, jogs) move the buddy across the screen while playing;
+        // everything else plays in place. In-place walk clips get a natural default speed.
+        const moveFor = (name: string, moveH: number) => {
+          if (!/walk|jog|run|strut|march|stroll/i.test(name) || /turn/i.test(name)) return 0;
+          const mv = (moveH * hipsWorld) / VIS_H;
+          return mv < 0.1 ? 0.3 : Math.min(0.6, Math.max(0.22, mv));
+        };
+        let emoteJob = 0;
+        const refreshEmotes = () => {
+          const job = ++emoteJob;
+          const opts = emoteOptsRef.current;
+          void Promise.all([
+            opts.useOwnClips ? av.extractOwnClips() : Promise.resolve([]),
+            loadSharedEmoteClips(opts.sharedClipsUrl),
+          ]).then(([own, shared]) => {
+            if (disposed || job !== emoteJob || !clipData) return;
+            const list: MateEmoteMeta[] = [];
+            const hidden = new Set(emoteOptsRef.current.hiddenClips);
+            // No running on the buddy (walk only) — run / sprint clips are never offered.
+            const NO_RUN = /\b(run|running|sprint)\b/i;
+            own.forEach((c) => {
+              clipData!.set(c.data.id, c.data);
+              if (hidden.has(c.name) || NO_RUN.test(c.name)) return;
+              list.push({
+                id: c.data.id,
+                label: c.name,
+                duration: c.data.duration,
+                seated: c.seated,
+                move: moveFor(c.name, c.moveH),
+                source: 'own',
+                random: !/\bjog/i.test(c.name),
+              });
+            });
+            const ownNames = new Set(own.map((c) => c.name.toLowerCase()));
+            shared.forEach(({ data, meta }) => {
+              // The model that shared it already has this animation as its own.
+              if (ownNames.has(meta.label.toLowerCase()) || NO_RUN.test(meta.label)) return;
+              clipData!.set(data.id, data);
+              const { moveH, ...rest } = meta;
+              list.push({ ...rest, move: moveFor(rest.label, moveH) });
+            });
+            BASE_EMOTES.forEach(([id, label]) => {
+              const d = clipData!.get(id);
+              if (d) list.push({ id, label, duration: d.duration, seated: false, move: 0, source: 'base', random: false });
+            });
+            emoteMeta.clear();
+            list.forEach((m) => emoteMeta.set(m.id, m));
+            onEmotesRef.current?.(list);
+          });
+        };
+        refreshEmotesRef.current = refreshEmotes;
+        // Let the first frames render before sampling the model's own animations.
+        window.setTimeout(() => {
+          if (!disposed) refreshEmotes();
+        }, 600);
       })
       .catch((err) => {
         if (disposed) return;
@@ -691,6 +815,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
 
     return () => {
       disposed = true;
+      refreshEmotesRef.current = null;
       window.cancelAnimationFrame(frameId);
       window.clearTimeout(frameId);
       if (resizeRaf) cancelAnimationFrame(resizeRaf);

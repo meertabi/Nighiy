@@ -151,6 +151,9 @@ import {
   getUserBuddyState,
   redeemBuddyCode,
   selectUserBuddyModel,
+  adminShareBuddyClip,
+  adminUpdateSharedClip,
+  adminDeleteSharedClip,
 } from './buddyModels.ts';
 import { isUserOnline, onlineUserIds, sendToUser } from './ws.ts';
 import {
@@ -7382,6 +7385,7 @@ export function createApiRouter(): express.Router {
             isFree: body.isFree === undefined ? undefined : body.isFree === true || body.isFree === 'true',
             sortOrder: body.sortOrder === undefined ? undefined : Number(body.sortOrder),
             scale: body.scale === undefined || body.scale === '' ? undefined : Number(body.scale),
+            hiddenClips: body.hiddenClips === undefined ? undefined : body.hiddenClips,
           })
         );
       } catch (err) {
@@ -7392,6 +7396,40 @@ export function createApiRouter(): express.Router {
 
   router.delete('/khuljasimsim/buddy-models/:id', requireAdmin, async (req: AuthedRequest, res) => {
     res.json(await adminDeleteBuddyModel(String(req.params.id || '')));
+  });
+
+  // Share one of a model's own animations with EVERY model (packed clip JSON as a file field).
+  router.post(
+    '/khuljasimsim/buddy-models/:id/share-clip',
+    requireAdmin,
+    uploadBuddyModelMemory.single('clip'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const body = (req.body || {}) as Record<string, unknown>;
+        res.status(201).json(
+          await adminShareBuddyClip({
+            modelId: String(req.params.id || ''),
+            name: typeof body.name === 'string' ? body.name : undefined,
+            buffer: req.file?.buffer,
+          })
+        );
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to share this animation.' });
+      }
+    }
+  );
+
+  router.patch('/khuljasimsim/buddy-shared-clips/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      res.json(await adminUpdateSharedClip(String(req.params.id || ''), { name: body.name, enabled: body.enabled }));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update this animation.' });
+    }
+  });
+
+  router.delete('/khuljasimsim/buddy-shared-clips/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    res.json(await adminDeleteSharedClip(String(req.params.id || '')));
   });
 
   router.post('/khuljasimsim/buddy-codes', requireAdmin, async (req: AuthedRequest, res) => {

@@ -22,11 +22,15 @@ export interface BuddyModelItem {
   unlocked: boolean;
   /** Display size set by the admin (1 = default). */
   scale?: number;
+  /** Names of the model's own animations the admin turned off. */
+  hiddenClips?: string[];
 }
 
 export interface BuddyModelsState {
   models: BuddyModelItem[];
   selectedId: string;
+  /** Animations the admin shared with every model ('' = none). */
+  sharedClipsUrl?: string;
 }
 
 export interface RedeemResult extends BuddyModelsState {
@@ -39,6 +43,15 @@ interface SelectedModel {
   url: string;
   name: string;
   scale: number;
+  hiddenClips?: string[];
+  sharedClipsUrl?: string;
+}
+
+function safeNames(v: unknown): string[] {
+  return Array.isArray(v) ? v.map(String).slice(0, 200) : [];
+}
+function safeSharedUrl(v: unknown): string {
+  return typeof v === 'string' && v.startsWith('/buddy/shared-clips.json') ? v : '';
 }
 
 function safeScale(v: unknown): number {
@@ -69,6 +82,8 @@ function loadSelected(): SelectedModel {
         url: parsed.url,
         name: typeof parsed.name === 'string' ? parsed.name : '',
         scale: safeScale(parsed.scale),
+        hiddenClips: safeNames(parsed.hiddenClips),
+        sharedClipsUrl: safeSharedUrl(parsed.sharedClipsUrl),
       };
     }
   } catch {
@@ -78,7 +93,16 @@ function loadSelected(): SelectedModel {
 }
 
 function setSelected(next: SelectedModel): void {
-  if (next.id === current.id && next.url === current.url && next.scale === current.scale && next.name === current.name) return;
+  if (
+    next.id === current.id &&
+    next.url === current.url &&
+    next.scale === current.scale &&
+    next.name === current.name &&
+    (next.hiddenClips || []).join('\n') === (current.hiddenClips || []).join('\n') &&
+    (next.sharedClipsUrl || '') === (current.sharedClipsUrl || '')
+  ) {
+    return;
+  }
   current = next;
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
@@ -91,7 +115,19 @@ function setSelected(next: SelectedModel): void {
 /** Applies a server state (selected model must be unlocked, otherwise falls back to Nezuko). */
 export function applyBuddyModelsState(state: BuddyModelsState): void {
   const sel = state.models.find((m) => m.id === state.selectedId && m.unlocked);
-  setSelected(sel ? { id: sel.id, url: sel.url, name: sel.name, scale: safeScale(sel.scale) } : DEFAULT_SELECTED);
+  const sharedClipsUrl = safeSharedUrl(state.sharedClipsUrl);
+  setSelected(
+    sel
+      ? {
+          id: sel.id,
+          url: sel.url,
+          name: sel.name,
+          scale: safeScale(sel.scale),
+          hiddenClips: safeNames(sel.hiddenClips),
+          sharedClipsUrl,
+        }
+      : { ...DEFAULT_SELECTED, sharedClipsUrl }
+  );
 }
 
 export async function fetchBuddyModels(): Promise<BuddyModelsState> {
@@ -171,6 +207,21 @@ export function useSelectedBuddyModelScale(): number {
     };
   }, []);
   return scale;
+}
+
+/** Emote settings of the selected model: own animations the admin turned off + shared animations. */
+export function useSelectedBuddyEmoteSettings(): { hiddenClips: string[]; sharedClipsUrl: string } {
+  const pick = (m: SelectedModel) => ({ hiddenClips: m.hiddenClips || [], sharedClipsUrl: m.sharedClipsUrl || '' });
+  const [v, setV] = useState(() => pick(current));
+  useEffect(() => {
+    const fn = (m: SelectedModel) => setV(pick(m));
+    listeners.add(fn);
+    setV(pick(current));
+    return () => {
+      listeners.delete(fn);
+    };
+  }, []);
+  return v;
 }
 
 export function formatModelSize(bytes: number): string {

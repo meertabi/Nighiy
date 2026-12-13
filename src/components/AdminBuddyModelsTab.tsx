@@ -1,8 +1,9 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import { Ban, Check, Copy, Eye, EyeOff, Gift, Link2, Plus, RefreshCw, Sparkles, Trash2, Upload } from 'lucide-react';
+import { Ban, Check, Copy, Eye, EyeOff, Film, Gift, Link2, Plus, RefreshCw, Sparkles, Trash2, Upload } from 'lucide-react';
 import { adminApiRequest } from '../lib/api.ts';
 import { checkMateModel, optimizeModelFile } from '../lib/mate/optimizeModel.ts';
 import { useToast } from '../context/ToastContext.tsx';
+import { AdminBuddyAnimationsPanel, AdminSharedClipsList, type AdminSharedClip } from './AdminBuddyAnimationsPanel.tsx';
 
 // Live preview of the picked model (lazy: the 3D engine loads only when the admin picks a file).
 const LazyMateBuddy3D = lazy(() => import('./MateBuddy3D.tsx'));
@@ -22,6 +23,7 @@ interface AdminBuddyModel {
   isFree: boolean;
   sortOrder: number;
   scale?: number;
+  hiddenClips?: string[];
   url: string;
   createdAt: string;
   updatedAt: string;
@@ -44,6 +46,7 @@ interface AdminBuddyPayload {
   builtin: { id: string; name: string; sizeBytes: number };
   models: AdminBuddyModel[];
   codes: AdminBuddyCode[];
+  sharedClips?: AdminSharedClip[];
 }
 
 function fmtSize(bytes: number): string {
@@ -70,6 +73,8 @@ export function AdminBuddyModelsTab() {
   const { showToast } = useToast();
   const [data, setData] = useState<AdminBuddyPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  // Model whose own animations panel is open (one at a time — each panel renders a 3D preview).
+  const [animModelId, setAnimModelId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   // New model form
@@ -347,18 +352,42 @@ export function AdminBuddyModelsTab() {
                   )}
                 </select>
               </label>
+              <button
+                type="button"
+                className={btnGhost}
+                onClick={() => setAnimModelId((cur) => (cur === m.id ? null : m.id))}
+                title="Animations inside this model: preview, turn off, or share with every model"
+              >
+                <Film className="w-3.5 h-3.5" /> Animations
+              </button>
               <a href={m.url} target="_blank" rel="noreferrer" className={btnGhost}>
                 <Link2 className="w-3.5 h-3.5" /> File
               </a>
               <button type="button" className={`${btnGhost} text-red-600 dark:text-red-400`} onClick={() => void deleteModel(m)}>
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
+              {animModelId === m.id && (
+                <AdminBuddyAnimationsPanel<AdminBuddyPayload>
+                  key={m.url}
+                  modelId={m.id}
+                  modelUrl={m.url}
+                  hiddenClips={m.hiddenClips || []}
+                  sharedClips={data?.sharedClips || []}
+                  onSaveHidden={(names) => patchModel(m.id, { hiddenClips: JSON.stringify(names) })}
+                  onData={setData}
+                />
+              )}
             </div>
           ))}
           {!loading && (data?.models.length || 0) === 0 && (
             <div className="px-4 py-3 text-xs text-slate-500">No extra models yet. Add one below.</div>
           )}
         </div>
+        <AdminSharedClipsList<AdminBuddyPayload>
+          clips={data?.sharedClips || []}
+          modelName={(id) => data?.models.find((x) => x.id === id)?.name || id}
+          onData={setData}
+        />
 
         <form onSubmit={addModel} className="grid gap-3 sm:grid-cols-2 pt-2">
           <input className={input} placeholder="Model name (e.g. Rem)" value={name} onChange={(e) => setName(e.target.value)} maxLength={40} />

@@ -13,7 +13,7 @@ import { attachMikoVoiceServer } from './server/mikoVoice.ts';
 
 import { applyAdminSecretOverrides } from './server/adminSecrets.ts';
 import { serveBuddyModel, serveMateClips } from './server/buddyModelMirror.ts';
-import { serveAdminBuddyModel } from './server/buddyModels.ts';
+import { serveAdminBuddyModel, serveSharedBuddyClips } from './server/buddyModels.ts';
 import {
   createLimiter,
   extractClientIp,
@@ -182,7 +182,7 @@ async function startServer() {
     capacity: 300,
     refillPerSec: 300 / (10 * 60),
   });
-  app.get(['/buddy/models/:file', '/buddy/*.glb', '/buddy/mate-clips.json'], (req, res, next) => {
+  app.get(['/buddy/models/:file', '/buddy/*.glb', '/buddy/mate-clips.json', '/buddy/shared-clips.json'], (req, res, next) => {
     const ip = extractClientIp(req);
     const userId = getSessionUserIdFast(req);
     const key = userId ? `u:${userId}` : `ip:${ip}`;
@@ -205,6 +205,10 @@ async function startServer() {
   // Shared desktop-mate animation library (drives every buddy model).
   app.get('/buddy/mate-clips.json', (req, res) => {
     void serveMateClips(req, res);
+  });
+  // Animations the admin shared with every buddy model.
+  app.get('/buddy/shared-clips.json', (req, res) => {
+    void serveSharedBuddyClips(req, res);
   });
   // Extra buddy models added by the admin (unlocked with redeem codes).
   app.get('/buddy/models/:file', (req, res) => {

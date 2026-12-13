@@ -2,7 +2,14 @@ import React, { Component, Suspense, lazy, useCallback, useEffect, useRef, useSt
 import { apiRequest } from '../lib/api.ts';
 import { playBuddySfx } from '../lib/buddySfx.ts';
 import { shouldYieldToScroll } from '../lib/perf.ts';
-import { DEFAULT_BUDDY_MODEL_URL, useSelectedBuddyModelScale, useSelectedBuddyModelUrl } from '../lib/buddyModels.ts';
+import {
+  DEFAULT_BUDDY_MODEL_URL,
+  useSelectedBuddyEmoteSettings,
+  useSelectedBuddyModelScale,
+  useSelectedBuddyModelUrl,
+} from '../lib/buddyModels.ts';
+import type { MateEmoteMeta } from '../lib/mate/mateClips.ts';
+import BuddyEmoteWheel, { type EmoteWheelHandle } from './BuddyEmoteWheel.tsx';
 import { useCalls } from '../context/CallContext.tsx';
 import {
   incrementBuddyPetCount,
@@ -60,7 +67,16 @@ type BehaviorState =
   | 'drag'
   | 'excited'
   | 'secret'
-  | 'emotion';
+  | 'emotion'
+  // plays one animation of the model (own / admin-shared / base) — see simRef.emoteId
+  | 'emote';
+
+/** Hold still this long on the buddy to open the animation wheel (phone / APK / PWA). */
+const WHEEL_LONG_PRESS_MS = 600;
+/** Moving more than this cancels the long press (so dragging never opens the wheel). */
+const WHEEL_MOVE_TOLERANCE_PX = 8;
+/** Three mouse clicks within this gap each open the wheel on PC. */
+const TRIPLE_CLICK_GAP_MS = 450;
 
 type BuddyMood = 'curious' | 'happy' | 'bored' | 'sleepy' | 'affectionate';
 
@@ -165,6 +181,20 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   const selectedModelUrl = useSelectedBuddyModelUrl(adminEnabled);
   // Admin-set display size of the selected model (1 = default sprite size).
   const selectedModelScale = useSelectedBuddyModelScale();
+  const emoteSettings = useSelectedBuddyEmoteSettings();
+  // Animations the current model can play (own → admin-shared → base), reported by the mate engine.
+  const emotesRef = useRef<MateEmoteMeta[]>([]);
+  const emotePlaylistRef = useRef<string[]>([]);
+  const [wheel, setWheel] = useState<{ x: number; y: number; items: { id: string; label: string }[] } | null>(null);
+  const wheelOpenRef = useRef(false);
+  wheelOpenRef.current = Boolean(wheel);
+  const wheelRef = useRef<EmoteWheelHandle | null>(null);
+  // Seated animation picked from the wheel: played once the buddy sits on the perch it walks to.
+  const pendingPerchClipRef = useRef('');
+  const handleEmotes = useCallback((list: MateEmoteMeta[]) => {
+    emotesRef.current = list;
+    emotePlaylistRef.current = [];
+  }, []);
   const [failedModelUrl, setFailedModelUrl] = useState<string | null>(null);
   const activeModelUrl =
     failedModelUrl && failedModelUrl === selectedModelUrl ? DEFAULT_BUDDY_MODEL_URL : selectedModelUrl;
@@ -183,6 +213,13 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   const sitTopRatioRef = useRef(0.1);
   // Models the mate engine could not drive (no humanoid skeleton) use the legacy renderer.
   const [legacyModelUrl, setLegacyModelUrl] = useState<string | null>(null);
+  useEffect(() => {
+    // New model: forget the old model's animations until the engine reports the new list.
+    emotesRef.current = [];
+    emotePlaylistRef.current = [];
+    pendingPerchClipRef.current = '';
+    setWheel(null);
+  }, [activeModelUrl, legacyModelUrl]);
   const handleMateFailure = useCallback(() => {
     setLegacyModelUrl(activeModelUrl);
   }, [activeModelUrl]);
@@ -276,6 +313,11 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     lastAttentionAt: 0,
     rapidTapCount: 0,
     lastTapAt: 0,
+    mouseClickCount: 0,
+    lastMouseClickAt: 0,
+    emoteId: '',
+    emoteMove: 0,
+    perchClip: '',
     dragTiltDeg: 0,
     initialized: false,
     reducedMotion: false,
@@ -295,6 +337,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     headLastDx: number;
     headDirChanges: number;
     petTriggered: boolean;
+    wheelOpened: boolean;
     longPressTimer: number | null;
   }>({
     active: false,
@@ -310,6 +353,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     headLastDx: 0,
     headDirChanges: 0,
     petTriggered: false,
+    wheelOpened: false,
     longPressTimer: null,
   });
 
@@ -348,10 +392,56 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     const prev = s.behavior;
     s.behavior = next;
     s.stateUntil = Date.now() + durationMs;
+    if (next !== 'emote') s.emoteMove = 0;
+    if (prev === 'ledgeSit' && next !== 'ledgeSit') s.perchClip = '';
     if ((prev === 'ledgeSit') !== (next === 'ledgeSit')) {
       setIsLedgeSitting(next === 'ledgeSit');
     }
   }, []);
+
+  /**
+   * Plays one of the model's animations. Walk-style ones (catwalk…) stroll across the screen at
+   * their own speed; seated ones are played sitting on a perch; the rest play in place.
+   */
+  const playEmote = useCallback(
+    (meta: MateEmoteMeta, fromUser: boolean): boolean => {
+      const s = simRef.current;
+      const now = Date.now();
+      const minMs = fromUser ? 5000 : 3600;
+      const clipMs = Math.max(400, meta.duration * 1000);
+      const durMs = Math.min(fromUser ? 24000 : 16000, clipMs * Math.max(1, Math.ceil(minMs / clipMs)));
+      const bounds = getViewportBounds(s.spriteW, s.spriteH);
+      if (meta.seated) {
+        if (s.behavior === 'ledgeSit') {
+          s.perchClip = meta.id;
+          s.perchSleep = false;
+          s.ledgeSatAt = now;
+          s.stateUntil = now + Math.max(durMs, 9000);
+          return true;
+        }
+        return false;
+      }
+      if (s.behavior === 'ledgeSit' || s.behavior === 'climb' || s.behavior === 'approachComposer') {
+        // Hop off the perch first, then play it on the floor.
+        s.perchSleep = false;
+        s.falling = true;
+        s.vy = -120;
+        s.fallTargetY = Math.min(bounds.maxY, Math.max(bounds.minY, s.y + (s.perchKind === 'composer' ? 52 : 110)));
+      }
+      s.emoteId = meta.id;
+      setBehaviorState('emote', durMs);
+      if (meta.move > 0.02) {
+        // Stroll toward the side with more room, at the clip's own speed (sprite heights / s).
+        s.emoteMove = meta.move;
+        const goRight = s.x < (bounds.minX + bounds.maxX) / 2;
+        s.targetX = goRight ? bounds.maxX : bounds.minX;
+        s.targetY = Math.max(bounds.minY, Math.min(bounds.maxY, s.falling ? s.fallTargetY : s.y));
+        s.facing = goRight ? 1 : -1;
+      }
+      return true;
+    },
+    [setBehaviorState]
+  );
 
   const triggerSmartCompanionReaction = useCallback(
     async (
@@ -839,6 +929,20 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         return;
       }
 
+      // The model's own (and admin-shared) animations play now and then in a shuffled rotation.
+      const pool = emotesRef.current.filter((m) => m.random && !m.seated && m.source !== 'base');
+      if (pool.length && Math.random() < (prefsRef.current.animationFrequency === 'low' ? 0.14 : 0.24)) {
+        let list = emotePlaylistRef.current.filter((id) => pool.some((m) => m.id === id));
+        if (!list.length) {
+          list = pool.map((m) => m.id).sort(() => Math.random() - 0.5);
+          if (list.length > 1 && list[0] === s.emoteId) list.push(list.shift() as string);
+        }
+        const id = list.shift() as string;
+        emotePlaylistRef.current = list;
+        const meta = pool.find((m) => m.id === id);
+        if (meta && playEmote(meta, false)) return;
+      }
+
       const roll = Math.random();
       const wanderBias = prefsRef.current.animationFrequency === 'low' ? 0.22 : 0.36;
       if (roll < wanderBias) {
@@ -970,6 +1074,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
             s.y += (geo.perchY - s.y) * Math.min(1, dt * 10);
             const typingHere = s.perchKind === 'composer' && (s.composerFocused || now - s.lastKeyAt < 8000);
             if (typingHere) {
+              s.perchClip = '';
               const cg = getComposerGeometry();
               if (cg) s.facing = cg.caretX < s.x + s.spriteW * 0.5 ? -1 : 1;
               const silenceMs = now - Math.max(s.lastKeyAt, s.ledgeSatAt);
@@ -994,6 +1099,15 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
               'ledgeSit',
               typingNow ? 60000 : s.perchSleep ? 14000 + Math.random() * 8000 : 7000 + Math.random() * 7000
             );
+            // Sometimes use one of the model's own seated animations (e.g. "Sitting Talking").
+            const seated = emotesRef.current.filter((m) => m.seated && m.random);
+            if (pendingPerchClipRef.current) {
+              s.perchClip = pendingPerchClipRef.current;
+              pendingPerchClipRef.current = '';
+              s.stateUntil = now + 16000;
+            } else if (!typingNow && !s.perchSleep && seated.length && Math.random() < 0.5) {
+              s.perchClip = seated[Math.floor(Math.random() * seated.length)].id;
+            }
           }
         } else if (s.behavior === 'approachComposer') {
           const geo = getPerchGeometry(s.perchKind);
@@ -1048,7 +1162,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
           s.behavior === 'walk' ||
           s.behavior === 'run' ||
           s.behavior === 'approachComposer' ||
-          s.behavior === 'edgePeek'
+          s.behavior === 'edgePeek' ||
+          (s.behavior === 'emote' && s.emoteMove > 0 && !s.falling)
         ) {
           const dx = s.targetX - s.x;
           const dy = s.targetY - s.y;
@@ -1064,6 +1179,10 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
               setBehaviorState('climb', 900);
             } else if (s.behavior === 'edgePeek') {
               s.facing = s.peekSide === 'left' ? 1 : -1;
+            } else if (s.behavior === 'emote') {
+              // Reached the edge: turn around and keep strolling until the animation is over.
+              const b = getViewportBounds(s.spriteW, s.spriteH);
+              s.targetX = s.x > (b.minX + b.maxX) / 2 ? b.minX : b.maxX;
             } else if (now < s.stateUntil - 600) {
               setBehaviorState('idle', 2400);
             }
@@ -1074,8 +1193,14 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
               s.turnPauseUntil = now + 85;
             }
             const speedCap =
-              s.behavior === 'run' ? 130 : s.behavior === 'approachComposer' ? 128 : 74;
-            const slowFactor = Math.min(1, dist / 28);
+              s.behavior === 'emote'
+                ? Math.max(30, Math.min(140, s.emoteMove * s.spriteH))
+                : s.behavior === 'run'
+                  ? 130
+                  : s.behavior === 'approachComposer'
+                    ? 128
+                    : 74;
+            const slowFactor = s.behavior === 'emote' ? 1 : Math.min(1, dist / 28);
             const targetVx = now < s.turnPauseUntil ? 0 : (dx / dist) * speedCap * slowFactor;
             const targetVy = now < s.turnPauseUntil ? 0 : (dy / dist) * speedCap * slowFactor;
             const accel = Math.min(1, dt * 8);
@@ -1109,7 +1234,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         (s.behavior === 'walk' ||
           s.behavior === 'run' ||
           s.behavior === 'approachComposer' ||
-          s.behavior === 'edgePeek') &&
+          s.behavior === 'edgePeek' ||
+          (s.behavior === 'emote' && s.emoteMove > 0)) &&
         speed > 8;
 
       const blinkAmt = isBlinking
@@ -1384,7 +1510,15 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         containerRef.current.style.transform = `translate3d(${Math.round(s.x)}px, ${Math.round(s.y)}px, 0)`;
       }
       if (glb3DRef.current) {
-        glb3DRef.current.applyPose(pose, badgeMode, s.behavior === 'ledgeSit' && s.perchSleep ? 'sleep' : s.behavior);
+        const behaviorKey =
+          s.behavior === 'ledgeSit' && s.perchSleep
+            ? 'sleep'
+            : s.behavior === 'emote'
+              ? `emote:${s.emoteId}`
+              : s.behavior === 'ledgeSit' && s.perchClip
+                ? `ledgeSit@${s.perchClip}`
+                : s.behavior;
+        glb3DRef.current.applyPose(pose, badgeMode, behaviorKey);
       }
 
       rafId = window.requestAnimationFrame(tick);
@@ -1403,7 +1537,65 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       window.cancelAnimationFrame(rafId);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [isMounted, mood, getComposerGeometry, getPerchGeometry, setBehaviorState, spawnParticle, triggerSmartCompanionReaction]);
+  }, [
+    isMounted,
+    mood,
+    getComposerGeometry,
+    getPerchGeometry,
+    setBehaviorState,
+    spawnParticle,
+    triggerSmartCompanionReaction,
+    playEmote,
+  ]);
+
+  /** Opens the GTA-style animation wheel next to the buddy (only for models on the mate engine). */
+  const openEmoteWheel = useCallback((): boolean => {
+    const list = emotesRef.current;
+    if (!list.length) return false;
+    const s = simRef.current;
+    s.lastInteractionAt = Date.now();
+    setWheel({
+      x: s.x + s.spriteW * 0.5,
+      y: s.y + s.spriteH * 0.5,
+      items: list.map((m) => ({ id: m.id, label: m.label })),
+    });
+    playBuddySfx('tap', prefsRef.current.soundEnabled);
+    return true;
+  }, []);
+
+  const pickEmoteFromWheel = useCallback(
+    (id: string) => {
+      setWheel(null);
+      const meta = emotesRef.current.find((m) => m.id === id);
+      if (!meta) return;
+      const s = simRef.current;
+      s.lastInteractionAt = Date.now();
+      if (meta.seated && s.behavior !== 'ledgeSit') {
+        // Seated animation: walk to a perch and play it there (never sitting mid-screen).
+        const kinds = [...PERCH_KINDS].sort(() => Math.random() - 0.5);
+        for (const kind of kinds) {
+          s.perchFrac = 0.12 + Math.random() * 0.76;
+          const geo = getPerchGeometry(kind, true);
+          if (!geo) continue;
+          const b = getViewportBounds(s.spriteW, s.spriteH);
+          s.perchKind = kind;
+          s.perchSleep = false;
+          s.perchX = geo.perchX;
+          s.perchY = geo.perchY;
+          s.targetX = Math.max(b.minX, Math.min(b.maxX, geo.perchX));
+          s.targetY = Math.max(b.minY, Math.min(b.maxY, geo.perchY + 34));
+          setBehaviorState('approachComposer', 7000);
+          pendingPerchClipRef.current = meta.id;
+          return;
+        }
+        // No perch on this screen — she only ever sits on the real perches, never mid-screen.
+        showBubble('No place to sit here~ open a chat and try again!', 2600);
+        return;
+      }
+      playEmote(meta, true);
+    },
+    [getPerchGeometry, playEmote, setBehaviorState, showBubble]
+  );
 
   const triggerPetReaction = useCallback(() => {
     const newCount = incrementBuddyPetCount();
@@ -1446,15 +1638,23 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     d.headLastDx = 0;
     d.headDirChanges = 0;
     d.petTriggered = false;
+    d.wheelOpened = false;
 
-    // Long press on head or body only triggers affectionate pet reaction (NEVER any menu)
+    // Long press (holding still) opens the animation wheel; any drag cancels it. Models without
+    // animations (legacy renderer) keep the old affectionate pet reaction.
     if (d.longPressTimer !== null) window.clearTimeout(d.longPressTimer);
     d.longPressTimer = window.setTimeout(() => {
-      if (dragRef.current.active && dragRef.current.movedDistance < 10) {
-        dragRef.current.petTriggered = true;
+      const cur = dragRef.current;
+      cur.longPressTimer = null;
+      if (!cur.active || cur.petTriggered || cur.movedDistance > WHEEL_MOVE_TOLERANCE_PX) return;
+      if (simRef.current.behavior === 'drag') return;
+      if (openEmoteWheel()) {
+        cur.wheelOpened = true;
+      } else {
+        cur.petTriggered = true;
         triggerPetReaction();
       }
-    }, 440);
+    }, WHEEL_LONG_PRESS_MS);
 
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -1473,9 +1673,14 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     const dist = Math.hypot(dxTotal, dyTotal);
     const stepDx = e.clientX - d.lastClientX;
     d.lastClientX = e.clientX;
+    if (d.wheelOpened) {
+      // Finger still down after the long press: slide onto a number (GTA style).
+      wheelRef.current?.hover(e.clientX, e.clientY);
+      return;
+    }
     d.movedDistance = Math.max(d.movedDistance, dist);
 
-    if (d.movedDistance > 10 && d.longPressTimer !== null) {
+    if (d.movedDistance > WHEEL_MOVE_TOLERANCE_PX && d.longPressTimer !== null) {
       window.clearTimeout(d.longPressTimer);
       d.longPressTimer = null;
     }
@@ -1540,6 +1745,11 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     const s = simRef.current;
     s.dragTiltDeg = 0;
 
+    if (d.wheelOpened) {
+      d.wheelOpened = false;
+      if (e.type === 'pointerup') wheelRef.current?.release(e.clientX, e.clientY);
+      return;
+    }
     if (d.petTriggered) return;
 
     if (d.movedDistance > 10) {
@@ -1585,6 +1795,18 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     }
 
     const now = Date.now();
+    // PC: triple click opens the animation wheel.
+    if (e.pointerType === 'mouse' && e.type === 'pointerup') {
+      s.mouseClickCount = now - s.lastMouseClickAt < TRIPLE_CLICK_GAP_MS ? s.mouseClickCount + 1 : 1;
+      s.lastMouseClickAt = now;
+      if (s.mouseClickCount >= 3 && emotesRef.current.length) {
+        s.mouseClickCount = 0;
+        s.rapidTapCount = 0;
+        if (s.behavior === 'jump') setBehaviorState('idle', 2400);
+        openEmoteWheel();
+        return;
+      }
+    }
     const gap = now - s.lastTapAt;
     s.lastTapAt = now;
     s.rapidTapCount = gap < 1800 ? s.rapidTapCount + 1 : 1;
@@ -1632,6 +1854,17 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       aria-hidden={suspended}
       aria-live="off"
     >
+      {wheel && (
+        <BuddyEmoteWheel
+          ref={wheelRef}
+          items={wheel.items}
+          anchorX={wheel.x}
+          anchorY={wheel.y}
+          onPick={pickEmoteFromWheel}
+          onClose={() => setWheel(null)}
+        />
+      )}
+
       {miniGame.active && (
         <div className="pointer-events-none fixed top-16 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-xl bg-white/95 dark:bg-[#202C33]/95 border border-slate-200 dark:border-slate-700 shadow-lg text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-3 tabular-nums">
           <span>Catch Miko</span>
@@ -1705,6 +1938,9 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
                       setGlbStatus('ready');
                     }}
                     onFallbackRequired={handleMateFailure}
+                    hiddenClips={emoteSettings.hiddenClips}
+                    sharedClipsUrl={emoteSettings.sharedClipsUrl || undefined}
+                    onEmotes={handleEmotes}
                   />
                 )}
               </div>
@@ -1717,7 +1953,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
           role="button"
           data-no-tab-swipe="true"
           tabIndex={0}
-          aria-label="Miko — tap, pet her head, or drag her around"
+          aria-label="Miko — tap, pet her head, drag her around, or long-press (triple-click on PC) for animations"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMoveOnBuddy}
           onPointerUp={finishPointerInteraction}

@@ -29,6 +29,7 @@ import {
   type VRMHumanBones,
 } from '@pixiv/three-vrm';
 import { detectHumanoidRig, type RigSlot } from '../buddyRig.ts';
+import type { MateClipData } from './mateClips.ts';
 
 export const MATE_TARGET_HEIGHT = 1.55;
 const CACHE_STORAGE_NAME = 'p2p-buddy-glb-v1';
@@ -54,6 +55,207 @@ export interface MateAvatar {
   resetPhysics: () => void;
   dispose: () => void;
   report: { boneCount: number; meshCount: number; morphs: string[]; kind: 'vrm' | 'glb' };
+  /** Number of animations embedded in the file (before filtering). */
+  ownClipCount: number;
+  /**
+   * The model's OWN animations (embedded in the .glb), converted onto the normalized humanoid so
+   * they play on this model exactly as authored — and can be shared with every other model.
+   * Runs lazily in small slices (never blocks a frame for long) and is cached per model URL.
+   */
+  extractOwnClips: () => Promise<OwnMateClip[]>;
+}
+
+export interface OwnMateClip {
+  /** Name from the file (e.g. "Catwalk Walk"). */
+  name: string;
+  /** Normalized humanoid clip; hips translation is in hips heights (restHipsY = 1), drift removed. */
+  data: MateClipData;
+  /** Sitting animation (hips stay low). */
+  seated: boolean;
+  /** Forward speed of the original motion, in hips heights per second (0 = in place). */
+  moveH: number;
+}
+
+const OWN_CLIP_FPS = 20;
+const ownClipCache = new Map<string, Promise<OwnMateClip[]>>();
+
+/** Own animations already extracted for a model URL (admin: share one of them with every model). */
+export function getCachedOwnClips(url: string): Promise<OwnMateClip[]> | undefined {
+  return ownClipCache.get(url);
+}
+const yieldToMain = () => new Promise<void>((r) => setTimeout(r, 0));
+
+/** Plain copy of a node tree (transforms + names only) used to sample the original animations. */
+function buildGhostTree(src: THREE.Object3D): { root: THREE.Object3D; map: Map<THREE.Object3D, THREE.Object3D> } {
+  const map = new Map<THREE.Object3D, THREE.Object3D>();
+  const root = new THREE.Object3D();
+  map.set(src, root);
+  const walk = (s: THREE.Object3D, g: THREE.Object3D) => {
+    for (const c of s.children) {
+      const n = new THREE.Object3D();
+      n.name = c.name;
+      n.position.copy(c.position);
+      n.quaternion.copy(c.quaternion);
+      n.scale.copy(c.scale);
+      g.add(n);
+      map.set(c, n);
+      walk(c, n);
+    }
+  };
+  walk(src, root);
+  return { root, map };
+}
+
+interface OwnClipSource {
+  anims: THREE.AnimationClip[];
+  ghost: { root: THREE.Object3D; map: Map<THREE.Object3D, THREE.Object3D> };
+  restWorld: Map<VRMHumanBoneName, THREE.Quaternion>;
+  ghostOf: Map<VRMHumanBoneName, THREE.Object3D>;
+  parentOf: Map<VRMHumanBoneName, VRMHumanBoneName | null>;
+  msMatrix: THREE.Matrix4;
+  restHips: [number, number, number];
+}
+
+/**
+ * Converts embedded clips to normalized-humanoid clips by SAMPLING world rotations on an untouched
+ * copy of the original skeleton: N_world = W_original(t) · W_rest⁻¹, N_local = N_parent⁻¹ · N_world.
+ * This stays exact even though the loader re-poses (T-pose) and re-parents bones for the shared clips.
+ */
+async function sampleOwnClips(src: OwnClipSource): Promise<OwnMateClip[]> {
+  const out: OwnMateClip[] = [];
+  const { anims, ghost, restWorld, ghostOf, parentOf, msMatrix, restHips } = src;
+  const names = Array.from(restWorld.keys()).filter((n) => ghostOf.has(n));
+  if (!names.includes('hips')) return out;
+  const keep = new Set<string>();
+  names.forEach((n) => {
+    let g: THREE.Object3D | null = ghostOf.get(n) || null;
+    while (g && g !== ghost.root) {
+      keep.add(g.name);
+      g = g.parent;
+    }
+  });
+  const restInv = new Map<VRMHumanBoneName, THREE.Quaternion>();
+  names.forEach((n) => restInv.set(n, restWorld.get(n)!.clone().invert()));
+  const msPos = new THREE.Vector3();
+  const msQ = new THREE.Quaternion();
+  const msS = new THREE.Vector3();
+  msMatrix.decompose(msPos, msQ, msS);
+  const restY = Math.abs(restHips[1]) > 1e-6 ? restHips[1] : 1;
+  const initial = new Map<THREE.Object3D, [THREE.Vector3, THREE.Quaternion, THREE.Vector3]>();
+  ghost.root.traverse((o) => initial.set(o, [o.position.clone(), o.quaternion.clone(), o.scale.clone()]));
+  const qW = new THREE.Quaternion();
+  const qL = new THREE.Quaternion();
+  const vP = new THREE.Vector3();
+  const nWorld = new Map<VRMHumanBoneName, THREE.Quaternion>();
+  names.forEach((n) => nWorld.set(n, new THREE.Quaternion()));
+  const usedNames = new Set<string>();
+
+  for (const anim of anims) {
+    await yieldToMain();
+    const tracks = anim.tracks.filter((t) => {
+      const parsed = THREE.PropertyBinding.parseTrackName(t.name);
+      return keep.has(parsed.nodeName) && parsed.propertyName !== 'morphTargetInfluences';
+    });
+    if (!tracks.length) continue;
+    const dur = Math.min(60, anim.duration);
+    if (dur < 0.25) continue;
+    initial.forEach(([p, q, sc], o) => {
+      o.position.copy(p);
+      o.quaternion.copy(q);
+      o.scale.copy(sc);
+    });
+    const mixer = new THREE.AnimationMixer(ghost.root);
+    const clip = new THREE.AnimationClip(anim.name, anim.duration, tracks);
+    const action = mixer.clipAction(clip);
+    action.play();
+    const n = Math.max(2, Math.round(dur * OWN_CLIP_FPS) + 1);
+    const rot = new Map<VRMHumanBoneName, Float32Array>();
+    names.forEach((nm) => rot.set(nm, new Float32Array(n * 4)));
+    const hips = new Float32Array(n * 3);
+    let maxAngle = 0;
+    for (let i = 0; i < n; i++) {
+      if (i % 90 === 89) await yieldToMain();
+      mixer.setTime(Math.min(dur, anim.duration - 1e-4, (i * dur) / (n - 1)));
+      ghost.root.updateMatrixWorld(true);
+      for (const nm of names) {
+        ghostOf.get(nm)!.getWorldQuaternion(qW);
+        nWorld.get(nm)!.copy(msQ).multiply(qW).multiply(restInv.get(nm)!);
+      }
+      for (const nm of names) {
+        const par = parentOf.get(nm);
+        qL.copy(nWorld.get(nm)!);
+        if (par && nWorld.has(par)) qL.premultiply(qW.copy(nWorld.get(par)!).invert());
+        const arr = rot.get(nm)!;
+        const o = i * 4;
+        if (i > 0 && arr[o - 4] * qL.x + arr[o - 3] * qL.y + arr[o - 2] * qL.z + arr[o - 1] * qL.w < 0) {
+          qL.set(-qL.x, -qL.y, -qL.z, -qL.w);
+        }
+        arr[o] = qL.x;
+        arr[o + 1] = qL.y;
+        arr[o + 2] = qL.z;
+        arr[o + 3] = qL.w;
+        if (i > 0) {
+          const dot = Math.abs(arr[0] * qL.x + arr[1] * qL.y + arr[2] * qL.z + arr[3] * qL.w);
+          maxAngle = Math.max(maxAngle, 2 * Math.acos(Math.min(1, dot)));
+        }
+      }
+      ghostOf.get('hips')!.getWorldPosition(vP).applyMatrix4(msMatrix);
+      hips[i * 3] = (vP.x - restHips[0]) / restY;
+      hips[i * 3 + 1] = vP.y / restY;
+      hips[i * 3 + 2] = (vP.z - restHips[2]) / restY;
+    }
+    mixer.stopAllAction();
+    mixer.uncacheRoot(ghost.root);
+    // Remove travel (play in place): subtract a ~1 s moving average of the hips path, keeping
+    // only the sway. The path length gives the walking speed, so walks can move the buddy instead.
+    const win = Math.max(1, Math.round(OWN_CLIP_FPS * 0.5));
+    const lowX = new Float32Array(n);
+    const lowZ = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      let sx = 0;
+      let sz = 0;
+      let c = 0;
+      for (let j = Math.max(0, i - win); j <= Math.min(n - 1, i + win); j++) {
+        sx += hips[j * 3];
+        sz += hips[j * 3 + 2];
+        c++;
+      }
+      lowX[i] = sx / c;
+      lowZ[i] = sz / c;
+    }
+    let path = 0;
+    for (let i = 1; i < n; i++) path += Math.hypot(lowX[i] - lowX[i - 1], lowZ[i] - lowZ[i - 1]);
+    const dx = lowX[n - 1] - lowX[0];
+    const dz = lowZ[n - 1] - lowZ[0];
+    let sumY = 0;
+    let travel = 0;
+    for (let i = 0; i < n; i++) {
+      hips[i * 3] -= lowX[i];
+      hips[i * 3 + 2] -= lowZ[i];
+      sumY += hips[i * 3 + 1];
+      travel = Math.max(travel, Math.abs(hips[i * 3 + 1] - hips[1]));
+    }
+    // Junk clips (T-pose holders, shape-key only, single frames) are skipped.
+    if (maxAngle < 0.06 && travel < 0.02 && path < 0.05) continue;
+    void dx;
+    void dz;
+    const times = new Float32Array(n);
+    for (let i = 0; i < n; i++) times[i] = (i * dur) / (n - 1);
+    const rotations = new Map<VRMHumanBoneName, { times: Float32Array; values: Float32Array }>();
+    rot.forEach((values, nm) => rotations.set(nm, { times, values }));
+    let base = String(anim.name || 'Animation').replace(/^.*\|/, '').replace(/[_]+/g, ' ').trim().slice(0, 40) || 'Animation';
+    let label = base;
+    for (let k = 2; usedNames.has(label); k++) label = `${base} ${k}`;
+    usedNames.add(label);
+    base = label;
+    out.push({
+      name: base,
+      data: { id: `own:${out.length}`, duration: dur, restHipsY: 1, rotations, hips: { times, values: hips } },
+      seated: sumY / n < 0.72,
+      moveH: path / dur,
+    });
+  }
+  return out;
 }
 
 async function fetchBufferCached(url: string): Promise<ArrayBuffer> {
@@ -261,6 +463,8 @@ export async function loadMateAvatar(url: string): Promise<MateAvatar> {
   let morphNames: string[] = [];
   let boneCount = 0;
   let meshCount = 0;
+  let ownSource: OwnClipSource | null = null;
+  const embeddedAnims = (gltf.animations || []).filter((a) => a.tracks.length > 0);
 
   if (vrm && vrm.humanoid) {
     // ---------- Native VRM ----------
@@ -279,6 +483,8 @@ export async function loadMateAvatar(url: string): Promise<MateAvatar> {
   } else {
     // ---------- Plain humanoid GLB -> auto humanoid ----------
     const modelScene = gltf.scene;
+    // Untouched copy of the original skeleton, used to sample the model's own animations later.
+    const ghost = embeddedAnims.length ? buildGhostTree(modelScene) : null;
     const parser = gltf.parser;
     const rawNameOf = new Map<THREE.Object3D, string>();
     parser.associations.forEach((assoc, obj) => {
@@ -329,6 +535,26 @@ export async function loadMateAvatar(url: string): Promise<MateAvatar> {
         .replace(/[._-](l|r|x)$|left|right|^c_|_?(stretch|twist|ref|bend|def|deform)|[0-9]+/g, '')
         .replace(/[^a-z]/g, '');
     const rawOf = (o: THREE.Object3D) => (rawNameOf.get(o) || o.name).toLowerCase();
+    // Head must hang under the spine: some rigs also have a "…_Head" mesh-holder bone at the root.
+    {
+      const hip = node('hip');
+      const head = node('head');
+      if (hip && head && !isAncestor(hip, head)) {
+        const under = node('neck') || node('chest') || node('spineMid') || hip;
+        let best: THREE.Object3D | null = null;
+        let bestD = Infinity;
+        boneSet.forEach((b) => {
+          const n = rawOf(b);
+          if (!/head/.test(n) || /end|tip|top|nub|null/.test(n) || !isAncestor(under, b)) return;
+          const d = depthOf(b);
+          if (d < bestD) {
+            bestD = d;
+            best = b;
+          }
+        });
+        if (best) slotNode.set('head', best);
+      }
+    }
     // Split-limb rigs (Auto-Rig Pro flat export): the *_twist bone sits on the real hip /
     // shoulder joint while *_stretch starts mid-limb. Use the joint-side bone as the pivot.
     (['thighL', 'thighR', 'upperArmL', 'upperArmR'] as RigSlot[]).forEach((slot) => {
@@ -533,6 +759,40 @@ export async function loadMateAvatar(url: string): Promise<MateAvatar> {
     holder.add(humanoid.normalizedHumanBonesRoot);
     scene = holder;
 
+    if (ghost) {
+      // Rest pose AS THE HUMANOID SEES IT (after the T-pose / re-parent repairs), in holder space.
+      holder.updateMatrixWorld(true);
+      modelScene.updateMatrix();
+      const restWorld = new Map<VRMHumanBoneName, THREE.Quaternion>();
+      const ghostOf = new Map<VRMHumanBoneName, THREE.Object3D>();
+      const byNormalized = new Map<THREE.Object3D, VRMHumanBoneName>();
+      (Object.keys(humanBones) as VRMHumanBoneName[]).forEach((name) => {
+        const raw = humanBones[name]!.node;
+        const g = ghost.map.get(raw);
+        if (!g) return;
+        restWorld.set(name, raw.getWorldQuaternion(new THREE.Quaternion()));
+        ghostOf.set(name, g);
+        const nn = humanoid.getNormalizedBoneNode(name);
+        if (nn) byNormalized.set(nn, name);
+      });
+      const parentOf = new Map<VRMHumanBoneName, VRMHumanBoneName | null>();
+      byNormalized.forEach((name, nn) => {
+        let p: THREE.Object3D | null = nn.parent;
+        while (p && !byNormalized.has(p)) p = p.parent;
+        parentOf.set(name, p ? byNormalized.get(p)! : null);
+      });
+      const hp = humanoid.normalizedRestPose.hips?.position;
+      ownSource = {
+        anims: embeddedAnims,
+        ghost,
+        restWorld,
+        ghostOf,
+        parentOf,
+        msMatrix: modelScene.matrix.clone(),
+        restHips: hp ? [hp[0], hp[1], hp[2]] : [0, 1, 0],
+      };
+    }
+
     const humanSet = new Set<THREE.Object3D>(Object.values(humanBones).map((b) => b!.node));
     springs = buildAutoSprings(holder, humanSet);
     const ex = buildExpressionsFromMorphs(holder);
@@ -600,5 +860,15 @@ export async function loadMateAvatar(url: string): Promise<MateAvatar> {
     resetPhysics,
     dispose,
     report: { boneCount, meshCount, morphs: morphNames, kind: vrm ? 'vrm' : 'glb' },
+    ownClipCount: embeddedAnims.length,
+    extractOwnClips: () => {
+      const src = ownSource;
+      if (!src) return Promise.resolve([]);
+      const cached = !isBlob ? ownClipCache.get(url) : undefined;
+      if (cached) return cached;
+      const job = sampleOwnClips(src).catch(() => [] as OwnMateClip[]);
+      if (!isBlob) ownClipCache.set(url, job);
+      return job;
+    },
   };
 }

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
 import type { Request, Response } from 'express';
@@ -54,8 +55,37 @@ export interface BuddyModelRow {
   is_free: number;
   sort_order: number;
   scale?: number;
+  hidden_clips?: string;
   created_at: string;
   updated_at: string;
+}
+
+/** An animation the admin shared with EVERY model (taken from a model's own animations). */
+export interface BuddySharedClipRow {
+  id: string;
+  name: string;
+  source_model_id: string;
+  data: string;
+  size_bytes: number;
+  enabled: number;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+const MAX_SHARED_CLIP_BYTES = 1_500_000;
+
+function parseNameList(raw: unknown): string[] {
+  let list: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      list = JSON.parse(raw || '[]');
+    } catch {
+      list = [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return Array.from(new Set(list.map((v) => String(v).trim().slice(0, 60)).filter(Boolean))).slice(0, 200);
 }
 
 export interface BuddyCodeRow {
@@ -80,6 +110,8 @@ export interface PublicBuddyModel {
   isFree: boolean;
   unlocked: boolean;
   scale: number;
+  /** Names of the model's own animations the admin turned off. */
+  hiddenClips: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -135,11 +167,32 @@ try {
 } catch {
   // column already exists
 }
+// Per-model list of its own animations that the admin turned off.
+try {
+  db.exec("ALTER TABLE buddy_models ADD COLUMN hidden_clips TEXT NOT NULL DEFAULT '[]'");
+} catch {
+  // column already exists
+}
+db.exec(`
+  CREATE TABLE IF NOT EXISTS buddy_shared_clips (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    source_model_id TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+`);
 
 // ---------------------------------------------------------------------------
 // Cloud SQL durability (own tables, raw parameterized SQL)
 // ---------------------------------------------------------------------------
 let hydratePromise: Promise<void> | null = null;
+/** Built /buddy/shared-clips.json pack (reset whenever shared animations change). */
+let sharedPackCache: { version: string; json: Buffer; gz: Buffer } | null = null;
 
 function cloudBg(task: () => Promise<unknown>): void {
   if (!pgDb) return;
@@ -159,6 +212,16 @@ async function ensurePgTables(): Promise<void> {
     );`)
   );
   await pgDb.execute(sql.raw('ALTER TABLE buddy_models ADD COLUMN IF NOT EXISTS scale real NOT NULL DEFAULT 1'));
+  await pgDb.execute(
+    sql.raw("ALTER TABLE buddy_models ADD COLUMN IF NOT EXISTS hidden_clips text NOT NULL DEFAULT '[]'")
+  );
+  await pgDb.execute(
+    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_shared_clips (
+      id text PRIMARY KEY, name text NOT NULL, source_model_id text NOT NULL DEFAULT '',
+      data text NOT NULL, size_bytes integer NOT NULL DEFAULT 0, enabled integer NOT NULL DEFAULT 1,
+      sort_order integer NOT NULL DEFAULT 0, created_at text NOT NULL, updated_at text NOT NULL
+    );`)
+  );
   await pgDb.execute(
     sql.raw(`CREATE TABLE IF NOT EXISTS buddy_model_assets (
       id text PRIMARY KEY, version text NOT NULL, data_b64 text NOT NULL
@@ -197,22 +260,35 @@ export function ensureBuddyHydrated(): Promise<void> {
   if (!hydratePromise) {
     hydratePromise = (async () => {
       await ensurePgTables();
-      const [models, codes, redemptions, users] = await Promise.all([
+      const [models, codes, redemptions, users, sharedClips] = await Promise.all([
         pgSelect('SELECT * FROM buddy_models'),
         pgSelect('SELECT * FROM buddy_redeem_codes'),
         pgSelect('SELECT * FROM buddy_code_redemptions'),
         pgSelect('SELECT * FROM buddy_user_models'),
+        pgSelect('SELECT * FROM buddy_shared_clips'),
       ]);
+      const insClip = db.prepare(
+        `INSERT OR REPLACE INTO buddy_shared_clips (id, name, source_model_id, data, size_bytes, enabled, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of sharedClips) {
+        insClip.run(
+          String(r.id), String(r.name), String(r.source_model_id || ''), String(r.data || '{}'),
+          Number(r.size_bytes || 0), Number(r.enabled ?? 1), Number(r.sort_order || 0),
+          String(r.created_at), String(r.updated_at)
+        );
+      }
+      sharedPackCache = null;
       const insModel = db.prepare(
-        `INSERT OR REPLACE INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, scale, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT OR REPLACE INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, scale, hidden_clips, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const r of models) {
         insModel.run(
           String(r.id), String(r.name), String(r.description || ''), String(r.source || 'upload'),
           r.source_url ? String(r.source_url) : null, Number(r.size_bytes || 0), String(r.version),
           String(r.status || 'live'), Number(r.is_free || 0), Number(r.sort_order || 0),
-          clampScale(r.scale), String(r.created_at), String(r.updated_at)
+          clampScale(r.scale), JSON.stringify(parseNameList(r.hidden_clips)), String(r.created_at), String(r.updated_at)
         );
       }
       const insCode = db.prepare(
@@ -251,11 +327,12 @@ function pgUpsertModel(id: string): void {
   const r = db.prepare('SELECT * FROM buddy_models WHERE id = ?').get(id) as BuddyModelRow | undefined;
   if (!r) return;
   cloudBg(() =>
-    pgDb!.execute(sql`INSERT INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, scale, created_at, updated_at)
-      VALUES (${r.id}, ${r.name}, ${r.description}, ${r.source}, ${r.source_url}, ${r.size_bytes}, ${r.version}, ${r.status}, ${r.is_free}, ${r.sort_order}, ${clampScale(r.scale)}, ${r.created_at}, ${r.updated_at})
+    pgDb!.execute(sql`INSERT INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, scale, hidden_clips, created_at, updated_at)
+      VALUES (${r.id}, ${r.name}, ${r.description}, ${r.source}, ${r.source_url}, ${r.size_bytes}, ${r.version}, ${r.status}, ${r.is_free}, ${r.sort_order}, ${clampScale(r.scale)}, ${JSON.stringify(parseNameList(r.hidden_clips))}, ${r.created_at}, ${r.updated_at})
       ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description, source = EXCLUDED.source,
         source_url = EXCLUDED.source_url, size_bytes = EXCLUDED.size_bytes, version = EXCLUDED.version, status = EXCLUDED.status,
-        is_free = EXCLUDED.is_free, sort_order = EXCLUDED.sort_order, scale = EXCLUDED.scale, updated_at = EXCLUDED.updated_at`)
+        is_free = EXCLUDED.is_free, sort_order = EXCLUDED.sort_order, scale = EXCLUDED.scale, hidden_clips = EXCLUDED.hidden_clips,
+        updated_at = EXCLUDED.updated_at`)
   );
 }
 
@@ -364,7 +441,11 @@ function writeUserRow(userId: string, unlocked: string[], selected: string | nul
 // ---------------------------------------------------------------------------
 // User API
 // ---------------------------------------------------------------------------
-export function getUserBuddyState(userId: string): { models: PublicBuddyModel[]; selectedId: string } {
+export function getUserBuddyState(userId: string): {
+  models: PublicBuddyModel[];
+  selectedId: string;
+  sharedClipsUrl: string;
+} {
   const { unlocked, selected } = readUserRow(userId);
   const models: PublicBuddyModel[] = [
     {
@@ -372,6 +453,7 @@ export function getUserBuddyState(userId: string): { models: PublicBuddyModel[];
       isDefault: true,
       isFree: true,
       unlocked: true,
+      hiddenClips: [],
     },
   ];
   for (const r of listModelRows()) {
@@ -390,10 +472,16 @@ export function getUserBuddyState(userId: string): { models: PublicBuddyModel[];
       isFree,
       unlocked: true,
       scale: clampScale(r.scale),
+      hiddenClips: parseNameList(r.hidden_clips),
     });
   }
   const selectedOk = models.find((m) => m.id === selected && m.unlocked);
-  return { models, selectedId: selectedOk ? selectedOk.id : BUILTIN_MODEL_ID };
+  const v = sharedClipsVersion();
+  return {
+    models,
+    selectedId: selectedOk ? selectedOk.id : BUILTIN_MODEL_ID,
+    sharedClipsUrl: v ? `/buddy/shared-clips.json?v=${v}` : '',
+  };
 }
 
 export function selectUserBuddyModel(userId: string, modelId: string) {
@@ -486,9 +574,18 @@ export function adminListBuddy() {
     isFree: Number(r.is_free) === 1,
     sortOrder: Number(r.sort_order || 0),
     scale: clampScale(r.scale),
+    hiddenClips: parseNameList(r.hidden_clips),
     url: modelFileUrl(r),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
+  }));
+  const sharedClips = listSharedClipRows().map((r) => ({
+    id: r.id,
+    name: r.name,
+    sourceModelId: r.source_model_id,
+    sizeBytes: Number(r.size_bytes || 0),
+    enabled: Number(r.enabled) === 1,
+    createdAt: r.created_at,
   }));
   const codes = (
     db.prepare('SELECT * FROM buddy_redeem_codes ORDER BY created_at DESC').all() as unknown as BuddyCodeRow[]
@@ -517,6 +614,7 @@ export function adminListBuddy() {
     builtin: { ...BUILTIN_MODEL, isDefault: true, isFree: true },
     models,
     codes,
+    sharedClips,
   };
 }
 
@@ -569,6 +667,7 @@ export async function adminSaveBuddyModel(input: {
   isFree?: boolean;
   sortOrder?: number;
   scale?: number;
+  hiddenClips?: unknown;
   isUpdate?: boolean;
 }) {
   await ensureBuddyHydrated();
@@ -627,14 +726,18 @@ export async function adminSaveBuddyModel(input: {
     input.scale !== undefined && Number.isFinite(input.scale)
       ? clampScale(input.scale)
       : clampScale(existing?.scale);
+  const hiddenClips = JSON.stringify(
+    input.hiddenClips !== undefined ? parseNameList(input.hiddenClips) : parseNameList(existing?.hidden_clips)
+  );
 
   db.prepare(
-    `INSERT INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, scale, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, scale, hidden_clips, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, source = excluded.source,
        source_url = excluded.source_url, size_bytes = excluded.size_bytes, version = excluded.version, status = excluded.status,
-       is_free = excluded.is_free, sort_order = excluded.sort_order, scale = excluded.scale, updated_at = excluded.updated_at`
-  ).run(id, name, description, source, sourceUrl, sizeBytes, version, status, isFree, sortOrder, scale, existing?.created_at || now, now);
+       is_free = excluded.is_free, sort_order = excluded.sort_order, scale = excluded.scale, hidden_clips = excluded.hidden_clips,
+       updated_at = excluded.updated_at`
+  ).run(id, name, description, source, sourceUrl, sizeBytes, version, status, isFree, sortOrder, scale, hiddenClips, existing?.created_at || now, now);
   pgUpsertModel(id);
   return adminListBuddy();
 }
@@ -693,6 +796,155 @@ export async function adminDeleteBuddyCode(id: string) {
   db.prepare('DELETE FROM buddy_redeem_codes WHERE id = ?').run(id);
   cloudBg(() => pgDb!.execute(sql`DELETE FROM buddy_redeem_codes WHERE id = ${id}`));
   return adminListBuddy();
+}
+
+// ---------------------------------------------------------------------------
+// Shared animations: the admin picks animations from a model (e.g. a catwalk or a dance) and
+// shares them with EVERY model. Stored compact (normalized humanoid clip, ≈ 20–150 KB each).
+// ---------------------------------------------------------------------------
+function listSharedClipRows(): BuddySharedClipRow[] {
+  return db
+    .prepare(
+      'SELECT id, name, source_model_id, size_bytes, enabled, sort_order, created_at, updated_at, \'\' AS data FROM buddy_shared_clips ORDER BY sort_order ASC, created_at ASC'
+    )
+    .all() as unknown as BuddySharedClipRow[];
+}
+
+function sharedClipsVersion(): string {
+  const rows = listSharedClipRows().filter((r) => Number(r.enabled) === 1);
+  if (!rows.length) return '';
+  const h = crypto.createHash('sha1');
+  rows.forEach((r) => h.update(`${r.id}|${r.updated_at}|${r.name};`));
+  return h.digest('hex').slice(0, 12);
+}
+
+function pgUpsertSharedClip(id: string): void {
+  const r = db.prepare('SELECT * FROM buddy_shared_clips WHERE id = ?').get(id) as BuddySharedClipRow | undefined;
+  if (!r) return;
+  cloudBg(() =>
+    pgDb!.execute(sql`INSERT INTO buddy_shared_clips (id, name, source_model_id, data, size_bytes, enabled, sort_order, created_at, updated_at)
+      VALUES (${r.id}, ${r.name}, ${r.source_model_id}, ${r.data}, ${r.size_bytes}, ${r.enabled}, ${r.sort_order}, ${r.created_at}, ${r.updated_at})
+      ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, source_model_id = EXCLUDED.source_model_id, data = EXCLUDED.data,
+        size_bytes = EXCLUDED.size_bytes, enabled = EXCLUDED.enabled, sort_order = EXCLUDED.sort_order, updated_at = EXCLUDED.updated_at`)
+  );
+}
+
+/** Validates a packed clip (see src/lib/mate/mateClips.ts PackedEmoteClip) and stores it. */
+export async function adminShareBuddyClip(input: { modelId: string; name?: string; buffer?: Buffer }) {
+  await ensureBuddyHydrated();
+  if (!input.buffer || !input.buffer.length) throw new Error('Animation data is missing.');
+  if (input.buffer.length > MAX_SHARED_CLIP_BYTES) throw new Error('This animation is too long to share (max ≈ 1.5 MB).');
+  let clip: Record<string, unknown>;
+  try {
+    clip = JSON.parse(input.buffer.toString('utf8')) as Record<string, unknown>;
+  } catch {
+    throw new Error('Animation data is not valid.');
+  }
+  const d = Number(clip.d);
+  const n = Number(clip.n);
+  const bones = clip.b;
+  if (!Number.isFinite(d) || d <= 0 || d > 120 || !Number.isFinite(n) || n < 2 || n > 4000) {
+    throw new Error('Animation data is not valid.');
+  }
+  if (!bones || typeof bones !== 'object' || !Object.keys(bones as object).length) throw new Error('Animation has no bones.');
+  const isTuple = (v: unknown) => Array.isArray(v) && v.length === 2 && v.every((x) => typeof x === 'string');
+  if (!Object.values(bones as Record<string, unknown>).every(isTuple)) throw new Error('Animation data is not valid.');
+  if (clip.h !== null && clip.h !== undefined && !isTuple(clip.h)) throw new Error('Animation data is not valid.');
+  const name = String(input.name || clip.name || 'Animation').trim().slice(0, 40) || 'Animation';
+  const modelId = String(input.modelId || '').slice(0, 60);
+  const clean = {
+    d,
+    n: Math.floor(n),
+    hy: Number(clip.hy) || 1,
+    b: bones,
+    h: clip.h || null,
+    name,
+    seated: clip.seated === true,
+    moveH: Math.max(0, Math.min(10, Number(clip.moveH) || 0)),
+  };
+  const data = JSON.stringify(clean);
+  const id = slugify(`${modelId}-${name}`) || crypto.randomBytes(4).toString('hex');
+  const now = nowIso();
+  const existing = db.prepare('SELECT created_at, sort_order FROM buddy_shared_clips WHERE id = ?').get(id) as
+    | { created_at: string; sort_order: number }
+    | undefined;
+  const maxSort = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM buddy_shared_clips').get() as { m: number };
+  db.prepare(
+    `INSERT INTO buddy_shared_clips (id, name, source_model_id, data, size_bytes, enabled, sort_order, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data, size_bytes = excluded.size_bytes,
+       enabled = 1, updated_at = excluded.updated_at`
+  ).run(id, name, modelId, data, data.length, existing ? existing.sort_order : Number(maxSort.m || 0) + 1, existing?.created_at || now, now);
+  sharedPackCache = null;
+  pgUpsertSharedClip(id);
+  return adminListBuddy();
+}
+
+export async function adminUpdateSharedClip(id: string, input: { name?: unknown; enabled?: unknown }) {
+  await ensureBuddyHydrated();
+  const row = db.prepare('SELECT * FROM buddy_shared_clips WHERE id = ?').get(id) as BuddySharedClipRow | undefined;
+  if (!row) throw new Error('Animation not found.');
+  const name = typeof input.name === 'string' && input.name.trim() ? input.name.trim().slice(0, 40) : row.name;
+  const enabled = typeof input.enabled === 'boolean' ? (input.enabled ? 1 : 0) : Number(row.enabled);
+  let data = row.data;
+  if (name !== row.name) {
+    try {
+      data = JSON.stringify({ ...(JSON.parse(row.data) as object), name });
+    } catch {
+      // keep data
+    }
+  }
+  db.prepare('UPDATE buddy_shared_clips SET name = ?, enabled = ?, data = ?, updated_at = ? WHERE id = ?').run(
+    name,
+    enabled,
+    data,
+    nowIso(),
+    id
+  );
+  sharedPackCache = null;
+  pgUpsertSharedClip(id);
+  return adminListBuddy();
+}
+
+export async function adminDeleteSharedClip(id: string) {
+  await ensureBuddyHydrated();
+  db.prepare('DELETE FROM buddy_shared_clips WHERE id = ?').run(id);
+  sharedPackCache = null;
+  cloudBg(() => pgDb!.execute(sql`DELETE FROM buddy_shared_clips WHERE id = ${id}`));
+  return adminListBuddy();
+}
+
+/** GET /buddy/shared-clips.json?v=<version> — every enabled shared animation in one gzip pack. */
+export async function serveSharedBuddyClips(req: Request, res: Response): Promise<void> {
+  await ensureBuddyHydrated();
+  const version = sharedClipsVersion();
+  if (!sharedPackCache || sharedPackCache.version !== version) {
+    const rows = db
+      .prepare('SELECT id, data FROM buddy_shared_clips WHERE enabled = 1 ORDER BY sort_order ASC, created_at ASC')
+      .all() as Array<{ id: string; data: string }>;
+    const clips: Record<string, unknown> = {};
+    rows.forEach((r) => {
+      try {
+        clips[r.id] = JSON.parse(r.data);
+      } catch {
+        // skip broken rows
+      }
+    });
+    const json = Buffer.from(JSON.stringify({ v: 1, fps: 20, clips }));
+    sharedPackCache = { version, json, gz: zlib.gzipSync(json, { level: 9 }) };
+  }
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader(
+    'Cache-Control',
+    req.query.v && String(req.query.v) === version ? 'public, max-age=31536000, immutable' : 'no-cache'
+  );
+  res.setHeader('Vary', 'Accept-Encoding');
+  if (/\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
+    res.setHeader('Content-Encoding', 'gzip');
+    res.end(sharedPackCache.gz);
+  } else {
+    res.end(sharedPackCache.json);
+  }
 }
 
 // ---------------------------------------------------------------------------
