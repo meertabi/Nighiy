@@ -556,13 +556,23 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         const c = choose(behavior, pose, badge, now);
         if (current) current.action.timeScale = c.speed;
       }
-      // Walk / run clips picked by the admin: match the steps to the real on-screen speed (no sliding).
-      if (current && (current.choice.id === roles.walk || current.choice.id === roles.run) && renderer) {
-        const mv = current.choice.id === roles.run ? roles.runMove : roles.walkMove;
+      // Walk / run clips (admin roles, or a walking / running animation picked from the wheel):
+      // match the steps to the real on-screen speed, within a natural range (no frantic legs).
+      if (current && renderer) {
+        const id = current.choice.id;
+        const isEmote = behavior.startsWith('emote:');
+        const mv =
+          id === roles.run && !isEmote
+            ? roles.runMove
+            : id === roles.walk && !isEmote
+              ? roles.walkMove
+              : isEmote
+                ? emoteMeta.get(id)?.move || 0
+                : 0;
         const px = Math.hypot(pose.velX || 0, pose.velY || 0);
         const spriteH = renderer.domElement.clientHeight || 124;
         if (mv > 0.02 && px > 8) {
-          const want = THREE.MathUtils.clamp(px / (mv * spriteH), 0.6, 1.8);
+          const want = THREE.MathUtils.clamp(px / (mv * spriteH), 0.6, 1.35);
           current.action.timeScale += (want - current.action.timeScale) * Math.min(1, dt * 4);
         }
       }

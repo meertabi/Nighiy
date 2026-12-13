@@ -156,6 +156,28 @@ function getViewportBounds(spriteW: number, spriteH: number) {
   return { vw, vh, offsetLeft, offsetTop, minX, maxX, minY, maxY };
 }
 
+/**
+ * Next spot for a roaming walk / run animation: a random point anywhere on the screen, far enough
+ * away (≥ 35 % of the screen) that she really travels, with only a gentle change in height.
+ */
+function pickRoamTarget(
+  s: { x: number; y: number; spriteW: number; spriteH: number; targetX: number; targetY: number },
+  fromY: number
+): void {
+  const b = getViewportBounds(s.spriteW, s.spriteH);
+  const spanX = b.maxX - b.minX;
+  const minDist = Math.max(90, spanX * 0.35);
+  let tx = s.x;
+  let ty = fromY;
+  for (let i = 0; i < 8; i++) {
+    tx = b.minX + Math.random() * spanX;
+    ty = Math.max(b.minY, Math.min(b.maxY, fromY + (Math.random() * 2 - 1) * Math.min(220, (b.maxY - b.minY) * 0.4)));
+    if (Math.hypot(tx - s.x, ty - s.y) >= minDist) break;
+  }
+  s.targetX = tx;
+  s.targetY = ty;
+}
+
 function freqFactor(freq: BuddyAnimationFrequency): number {
   if (freq === 'low') return 0.45;
   if (freq === 'lively') return 1.45;
@@ -355,6 +377,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     lastMouseClickAt: 0,
     emoteId: '',
     emoteMove: 0,
+    /** On-screen speed (px/s) of a walking / running animation picked from the wheel or the rotation. */
+    emoteSpeed: 0,
     // forward speed (sprite heights / s) of the walk / run clips the admin picked (0 = default)
     walkMove: 0,
     runMove: 0,
@@ -433,7 +457,10 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     const prev = s.behavior;
     s.behavior = next;
     s.stateUntil = Date.now() + durationMs;
-    if (next !== 'emote') s.emoteMove = 0;
+    if (next !== 'emote') {
+      s.emoteMove = 0;
+      s.emoteSpeed = 0;
+    }
     if (prev === 'ledgeSit' && next !== 'ledgeSit') s.perchClip = '';
     if ((prev === 'ledgeSit') !== (next === 'ledgeSit')) {
       setIsLedgeSitting(next === 'ledgeSit');
@@ -470,15 +497,19 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         s.fallTargetY = Math.min(bounds.maxY, Math.max(bounds.minY, s.y + (s.perchKind === 'composer' ? 52 : 110)));
       }
       s.emoteId = meta.id;
-      setBehaviorState('emote', durMs);
       if (meta.move > 0.02) {
-        // Stroll toward the side with more room, at the clip's own speed (sprite heights / s).
+        // Walking / running animations: the clip loops while she roams freely around the screen
+        // like her normal walk — how long the clip itself is never shows.
+        const runLike = /run|jog|sprint|dash/i.test(meta.label);
         s.emoteMove = meta.move;
-        const goRight = s.x < (bounds.minX + bounds.maxX) / 2;
-        s.targetX = goRight ? bounds.maxX : bounds.minX;
-        s.targetY = Math.max(bounds.minY, Math.min(bounds.maxY, s.falling ? s.fallTargetY : s.y));
-        s.facing = goRight ? 1 : -1;
+        s.emoteSpeed = runLike
+          ? Math.max(105, Math.min(155, 1.05 * s.spriteH))
+          : Math.max(48, Math.min(95, Math.max(meta.move, 0.42) * s.spriteH));
+        setBehaviorState('emote', fromUser ? 8000 + Math.random() * 2500 : 5500 + Math.random() * 2500);
+        pickRoamTarget(s, s.falling ? s.fallTargetY : s.y);
+        return true;
       }
+      setBehaviorState('emote', durMs);
       return true;
     },
     [setBehaviorState]
@@ -1241,9 +1272,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
             } else if (s.behavior === 'edgePeek') {
               s.facing = s.peekSide === 'left' ? 1 : -1;
             } else if (s.behavior === 'emote') {
-              // Reached the edge: turn around and keep strolling until the animation is over.
-              const b = getViewportBounds(s.spriteW, s.spriteH);
-              s.targetX = s.x > (b.minX + b.maxX) / 2 ? b.minX : b.maxX;
+              // Reached the spot: keep roaming to another one until the animation time is over.
+              pickRoamTarget(s, s.y);
             } else if (now < s.stateUntil - 600) {
               setBehaviorState('idle', 2400);
             }
@@ -1256,7 +1286,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
             const fast = s.behavior === 'run' || s.behavior === 'approachComposer';
             const speedCap =
               s.behavior === 'emote'
-                ? Math.max(30, Math.min(140, s.emoteMove * s.spriteH))
+                ? s.emoteSpeed || Math.max(30, Math.min(140, s.emoteMove * s.spriteH))
                 : fast && s.runMove > 0
                   ? Math.max(95, Math.min(150, s.runMove * s.spriteH))
                   : fast

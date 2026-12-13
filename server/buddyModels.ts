@@ -379,7 +379,85 @@ export function ensureBuddyHydrated(): Promise<void> {
       console.warn('[buddy-models] Cloud SQL hydrate failed:', err instanceof Error ? err.message : err);
     });
   }
-  return hydratePromise;
+  return hydratePromise.then(() => refreshBuddyLive());
+}
+
+/**
+ * Light re-sync (at most every 20 s) of the admin's animation settings and shared animations from
+ * Cloud SQL, so a change saved on one server instance shows up on the others too.
+ * Newer rows win; rows written here a moment ago are never replaced by older cloud data.
+ */
+let liveSyncAt = 0;
+let liveSyncing: Promise<void> | null = null;
+function refreshBuddyLive(): Promise<void> {
+  if (!pgDb || !hydratePromise) return Promise.resolve();
+  if (liveSyncing) return liveSyncing;
+  if (Date.now() - liveSyncAt < 20_000) return Promise.resolve();
+  liveSyncAt = Date.now();
+  liveSyncing = (async () => {
+    const [cfgs, clipMeta] = await Promise.all([
+      pgSelect('SELECT model_id, config, updated_at FROM buddy_anim_configs'),
+      pgSelect('SELECT id, updated_at FROM buddy_shared_clips'),
+    ]);
+    const localCfg = new Map(
+      (db.prepare('SELECT model_id, updated_at FROM buddy_anim_configs').all() as Array<{ model_id: string; updated_at: string }>).map(
+        (r) => [r.model_id, r.updated_at]
+      )
+    );
+    const insCfg = db.prepare(
+      'INSERT OR REPLACE INTO buddy_anim_configs (model_id, config, updated_at) VALUES (?, ?, ?)'
+    );
+    for (const r of cfgs) {
+      const id = String(r.model_id);
+      const at = String(r.updated_at);
+      const mine = localCfg.get(id);
+      if (mine === undefined || at > mine) insCfg.run(id, JSON.stringify(cleanAnimConfig(r.config)), at);
+    }
+    const localClips = new Map(
+      (db.prepare('SELECT id, updated_at FROM buddy_shared_clips').all() as Array<{ id: string; updated_at: string }>).map(
+        (r) => [r.id, r.updated_at]
+      )
+    );
+    const newer = clipMeta.some((r) => {
+      const mine = localClips.get(String(r.id));
+      return mine === undefined || String(r.updated_at) > mine;
+    });
+    let changed = false;
+    if (newer) {
+      const rows = await pgSelect('SELECT * FROM buddy_shared_clips');
+      const insClip = db.prepare(
+        `INSERT OR REPLACE INTO buddy_shared_clips (id, name, source_model_id, data, size_bytes, enabled, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of rows) {
+        const mine = localClips.get(String(r.id));
+        if (mine !== undefined && String(r.updated_at) <= mine) continue;
+        insClip.run(
+          String(r.id), String(r.name), String(r.source_model_id || ''), String(r.data || '{}'),
+          Number(r.size_bytes || 0), Number(r.enabled ?? 1), Number(r.sort_order || 0),
+          String(r.created_at), String(r.updated_at)
+        );
+        changed = true;
+      }
+    }
+    // Removed on another instance (only rows that are not brand new here).
+    const remoteIds = new Set(clipMeta.map((r) => String(r.id)));
+    const oldEnough = new Date(Date.now() - 2 * 60_000).toISOString();
+    localClips.forEach((at, id) => {
+      if (!remoteIds.has(id) && at < oldEnough) {
+        db.prepare('DELETE FROM buddy_shared_clips WHERE id = ?').run(id);
+        changed = true;
+      }
+    });
+    if (changed) sharedPackCache = null;
+  })()
+    .catch((err) => {
+      console.warn('[buddy-models] live sync failed:', err instanceof Error ? err.message : err);
+    })
+    .finally(() => {
+      liveSyncing = null;
+    });
+  return liveSyncing;
 }
 
 function pgUpsertModel(id: string): void {

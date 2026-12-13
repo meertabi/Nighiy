@@ -277,6 +277,12 @@ export function AdminBuddyModelsTab() {
   };
 
   const modelName = (id: string) => data?.models.find((m) => m.id === id)?.name || id;
+  // Every other model (and the built-in Nezuko): their animations can be used in a model's panel.
+  const otherModelsFor = (selfId: string) =>
+    [
+      { id: 'neziko', name: data?.builtin.name || 'Nezuko', url: data?.builtin.url || '/buddy/neziko.glb' },
+      ...(data?.models || []).map((m) => ({ id: m.id, name: m.name, url: m.url })),
+    ].filter((m) => m.id !== selfId);
 
   return (
     <div className="space-y-6">
@@ -318,12 +324,13 @@ export function AdminBuddyModelsTab() {
           {animModelId === 'neziko' && (
             <div className="px-4 pb-3">
               <AdminBuddyAnimationsPanel<AdminBuddyPayload>
-                key={`neziko|${data?.sharedClipsUrl || ''}`}
+                key="neziko"
                 modelId="neziko"
                 modelUrl={data?.builtin.url || '/buddy/neziko.glb'}
                 animConfig={data?.builtin.animConfig || {}}
                 sharedClips={data?.sharedClips || []}
                 sharedClipsUrl={data?.sharedClipsUrl || ''}
+                otherModels={otherModelsFor('neziko')}
                 onData={setData}
               />
             </div>
@@ -396,12 +403,13 @@ export function AdminBuddyModelsTab() {
               </button>
               {animModelId === m.id && (
                 <AdminBuddyAnimationsPanel<AdminBuddyPayload>
-                  key={`${m.url}|${data?.sharedClipsUrl || ''}`}
+                  key={m.url}
                   modelId={m.id}
                   modelUrl={m.url}
                   animConfig={m.animConfig || {}}
                   sharedClips={data?.sharedClips || []}
                   sharedClipsUrl={data?.sharedClipsUrl || ''}
+                  otherModels={otherModelsFor(m.id)}
                   onData={setData}
                 />
               )}

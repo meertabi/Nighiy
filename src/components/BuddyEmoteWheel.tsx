@@ -31,6 +31,10 @@ interface Props {
 
 const SLOTS = 8;
 const GAP_DEG = 2.4;
+/** Safety pause after opening before a slot can be picked (ms). */
+const ARM_MS = 650;
+/** How far the finger must slide from where the wheel opened before release-to-pick counts (px). */
+const SLIDE_PX = 26;
 
 function polar(cx: number, cy: number, r: number, deg: number): [number, number] {
   const a = (deg * Math.PI) / 180;
@@ -57,6 +61,19 @@ export const BuddyEmoteWheel = forwardRef<EmoteWheelHandle, Props>(function Budd
   const [page, setPage] = useState(0);
   const [hover, setHover] = useState<number | null>(null);
   const [shown, setShown] = useState(false);
+  // Short safety pause right after opening: lifting the finger (or a 4th click on PC) must not
+  // pick the slot that happens to be under it. Picks only count once the wheel is "armed".
+  const [armed, setArmed] = useState(false);
+  const armedRef = useRef(false);
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      armedRef.current = true;
+      setArmed(true);
+    }, ARM_MS);
+    return () => window.clearTimeout(id);
+  }, []);
+  /** A press that started on the open wheel (not the hold / click that opened it). */
+  const downOnWheelRef = useRef(false);
   const pages = Math.max(1, Math.ceil(items.length / SLOTS));
 
   const vw = typeof window !== 'undefined' ? window.innerWidth : 400;
@@ -94,19 +111,24 @@ export const BuddyEmoteWheel = forwardRef<EmoteWheelHandle, Props>(function Budd
     [items, page, onPick]
   );
 
-  // Finger still down from the long press: GTA-style slide + release.
+  // Finger still down from the long press: GTA-style slide + release. Only a clear slide (well
+  // away from where the finger was when the wheel opened), after the safety pause, picks a slot;
+  // a small wobble while lifting the finger never does — the wheel just stays open for a tap.
   const movedRef = useRef(false);
+  const startRef = useRef<{ x: number; y: number } | null>(null);
   useImperativeHandle(
     ref,
     () => ({
       hover(x: number, y: number) {
+        if (!startRef.current) startRef.current = { x, y };
         const s = slotAt(x, y);
-        if (typeof s === 'number') movedRef.current = true;
+        const far = Math.hypot(x - startRef.current.x, y - startRef.current.y) > SLIDE_PX;
+        if (typeof s === 'number' && far && armedRef.current) movedRef.current = true;
         setHover(typeof s === 'number' ? s : null);
       },
       release(x: number, y: number) {
         const s = slotAt(x, y);
-        if (movedRef.current && typeof s === 'number') pickSlot(s);
+        if (armedRef.current && movedRef.current && typeof s === 'number') pickSlot(s);
         setHover(null);
       },
     }),
@@ -160,7 +182,13 @@ export const BuddyEmoteWheel = forwardRef<EmoteWheelHandle, Props>(function Budd
         const s = slotAt(e.clientX, e.clientY);
         setHover(typeof s === 'number' ? s : null);
       }}
+      onPointerDown={() => {
+        downOnWheelRef.current = armedRef.current;
+      }}
       onPointerUp={(e) => {
+        // Ignore the release / extra click of the gesture that opened the wheel.
+        if (!downOnWheelRef.current || !armedRef.current) return;
+        downOnWheelRef.current = false;
         const s = slotAt(e.clientX, e.clientY);
         if (typeof s === 'number') pickSlot(s);
         else if (s === 'outside') onClose();
@@ -185,7 +213,7 @@ export const BuddyEmoteWheel = forwardRef<EmoteWheelHandle, Props>(function Budd
           const [tx, ty] = polar(cx, cy, (r0 + R) / 2, mid);
           const active = hover === i && item;
           return (
-            <g key={i} opacity={item ? 1 : 0.35}>
+            <g key={i} opacity={item ? (armed ? 1 : 0.55) : 0.35} style={{ transition: 'opacity 160ms ease' }}>
               <path
                 d={sectorPath(cx, cy, r0, R, a0, a1)}
                 fill={active ? 'rgba(0,168,132,0.94)' : 'rgba(14,17,23,0.8)'}

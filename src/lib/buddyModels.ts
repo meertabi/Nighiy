@@ -155,7 +155,27 @@ export async function selectBuddyModel(modelId: string): Promise<BuddyModelsStat
   return res;
 }
 
-/** Selected model URL for the 3D buddy. Syncs with the server once per session (after login). */
+let lastSyncAt = 0;
+let resyncInstalled = false;
+/**
+ * Admin changes (animation settings, shared animations, model size…) reach open apps without a
+ * restart: re-sync when the app comes back to the foreground (at most once a minute) and every
+ * 10 minutes while it stays open.
+ */
+function installBuddyResync(): void {
+  if (resyncInstalled || typeof window === 'undefined') return;
+  resyncInstalled = true;
+  const maybeSync = (minGapMs: number) => {
+    if (document.visibilityState !== 'visible' || Date.now() - lastSyncAt < minGapMs) return;
+    lastSyncAt = Date.now();
+    void fetchBuddyModels().catch(() => undefined);
+  };
+  document.addEventListener('visibilitychange', () => maybeSync(60_000));
+  window.addEventListener('focus', () => maybeSync(60_000));
+  window.setInterval(() => maybeSync(9 * 60_000), 10 * 60_000);
+}
+
+/** Selected model URL for the 3D buddy. Syncs with the server after login and when the app is reopened. */
 export function useSelectedBuddyModelUrl(enabled = true): string {
   const [url, setUrl] = useState<string>(current.url);
   useEffect(() => {
@@ -166,9 +186,12 @@ export function useSelectedBuddyModelUrl(enabled = true): string {
       syncedOnce = true;
       // Idle-time sync so it never competes with first paint.
       const run = () => {
-        void fetchBuddyModels().catch(() => {
-          syncedOnce = false;
-        });
+        lastSyncAt = Date.now();
+        void fetchBuddyModels()
+          .then(() => installBuddyResync())
+          .catch(() => {
+            syncedOnce = false;
+          });
       };
       const ric = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number })
         .requestIdleCallback;
