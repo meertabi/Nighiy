@@ -12,7 +12,16 @@ import type { BuddyAnimConfig } from './mate/mateClips.ts';
 export const DEFAULT_BUDDY_MODEL_ID = 'neziko';
 export const DEFAULT_BUDDY_MODEL_URL = '/buddy/neziko.glb';
 
+/** A voice line of a model: `key` = animation key it plays with, or 'tap' (random line on tap). */
+export interface BuddyVoice {
+  id: string;
+  key: string;
+  url: string;
+}
+
 export interface BuddyModelItem {
+  /** Voice lines the admin attached (per animation, and 'tap' lines). */
+  voices?: BuddyVoice[];
   id: string;
   name: string;
   description: string;
@@ -46,6 +55,23 @@ interface SelectedModel {
   scale: number;
   animConfig?: BuddyAnimConfig;
   sharedClipsUrl?: string;
+  voices?: BuddyVoice[];
+}
+
+function safeVoices(v: unknown): BuddyVoice[] {
+  if (!Array.isArray(v)) return [];
+  return v
+    .filter(
+      (x): x is BuddyVoice =>
+        !!x &&
+        typeof x === 'object' &&
+        typeof (x as BuddyVoice).id === 'string' &&
+        typeof (x as BuddyVoice).key === 'string' &&
+        typeof (x as BuddyVoice).url === 'string' &&
+        (x as BuddyVoice).url.startsWith('/buddy/voices/')
+    )
+    .slice(0, 80)
+    .map((x) => ({ id: x.id, key: x.key, url: x.url }));
 }
 
 function safeConfig(v: unknown): BuddyAnimConfig {
@@ -85,6 +111,7 @@ function loadSelected(): SelectedModel {
         scale: safeScale(parsed.scale),
         animConfig: safeConfig(parsed.animConfig),
         sharedClipsUrl: safeSharedUrl(parsed.sharedClipsUrl),
+        voices: safeVoices(parsed.voices),
       };
     }
   } catch {
@@ -100,7 +127,8 @@ function setSelected(next: SelectedModel): void {
     next.scale === current.scale &&
     next.name === current.name &&
     JSON.stringify(next.animConfig || {}) === JSON.stringify(current.animConfig || {}) &&
-    (next.sharedClipsUrl || '') === (current.sharedClipsUrl || '')
+    (next.sharedClipsUrl || '') === (current.sharedClipsUrl || '') &&
+    JSON.stringify(next.voices || []) === JSON.stringify(current.voices || [])
   ) {
     return;
   }
@@ -126,8 +154,13 @@ export function applyBuddyModelsState(state: BuddyModelsState): void {
           scale: safeScale(sel.scale),
           animConfig: safeConfig(sel.animConfig),
           sharedClipsUrl,
+          voices: safeVoices(sel.voices),
         }
-      : { ...DEFAULT_SELECTED, sharedClipsUrl }
+      : {
+          ...DEFAULT_SELECTED,
+          sharedClipsUrl,
+          voices: safeVoices(state.models.find((m) => m.id === DEFAULT_BUDDY_MODEL_ID)?.voices),
+        }
   );
 }
 
@@ -243,6 +276,22 @@ export function useSelectedBuddyEmoteSettings(): { animConfig: BuddyAnimConfig; 
     const fn = (m: SelectedModel) => setV(pick(m));
     listeners.add(fn);
     setV(pick(current));
+    return () => {
+      listeners.delete(fn);
+    };
+  }, []);
+  return v;
+}
+
+const EMPTY_VOICES: BuddyVoice[] = [];
+
+/** Voice lines of the selected model (per animation key + 'tap' lines). */
+export function useSelectedBuddyVoices(): BuddyVoice[] {
+  const [v, setV] = useState<BuddyVoice[]>(() => current.voices || EMPTY_VOICES);
+  useEffect(() => {
+    const fn = (m: SelectedModel) => setV(m.voices || EMPTY_VOICES);
+    listeners.add(fn);
+    setV(current.voices || EMPTY_VOICES);
     return () => {
       listeners.delete(fn);
     };

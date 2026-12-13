@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import { Check, Eye, EyeOff, Play, Share2, Trash2 } from 'lucide-react';
+import { Check, Eye, EyeOff, Mic, Play, Plus, Share2, Square, Trash2 } from 'lucide-react';
 import { adminApiRequest } from '../lib/api.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import type { BuddyAnimConfig, EmoteMode, MateEmoteMeta } from '../lib/mate/mateClips.ts';
@@ -32,11 +32,166 @@ const SOURCE_LABEL: Record<MateEmoteMeta['source'], string> = {
   base: 'Default library',
 };
 
+/** A voice line (admin list): plays with one animation of a model, or on tap (key 'tap'). */
+export interface AdminBuddyVoice {
+  id: string;
+  modelId: string;
+  key: string;
+  name: string;
+  sizeBytes: number;
+  url: string;
+  createdAt: string;
+}
+
+const TAP_KEY = 'tap';
+let previewAudio: HTMLAudioElement | null = null;
+
+/**
+ * Voice lines of one animation (or the 'tap' lines): list, preview, delete, add (mp3 / m4a / ogg /
+ * wav, max 3 MB). Saved right away (not part of the ✓ Save draft).
+ */
+function VoiceLines<T>({
+  modelId,
+  voiceKey,
+  voices,
+  onData,
+  compact = false,
+}: {
+  modelId: string;
+  voiceKey: string;
+  voices: AdminBuddyVoice[];
+  onData: (next: T) => void;
+  compact?: boolean;
+}) {
+  const { showToast } = useToast();
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const [open, setOpen] = useState(!compact);
+  const [busy, setBusy] = useState(false);
+  const [playingId, setPlayingId] = useState('');
+  const mine = voices.filter((v) => v.key === voiceKey);
+
+  const preview = (v: AdminBuddyVoice) => {
+    if (previewAudio) previewAudio.pause();
+    if (playingId === v.id) {
+      setPlayingId('');
+      return;
+    }
+    previewAudio = new Audio(v.url);
+    previewAudio.onended = () => setPlayingId('');
+    void previewAudio.play().catch(() => setPlayingId(''));
+    setPlayingId(v.id);
+  };
+  const add = async (file: File) => {
+    if (file.size > 3 * 1024 * 1024) {
+      showToast('Voice file is too big (max 3 MB). Cut it shorter.', 'error');
+      return;
+    }
+    setBusy(true);
+    try {
+      const fd = new FormData();
+      fd.append('modelId', modelId);
+      fd.append('key', voiceKey);
+      fd.append('name', file.name.replace(/\.[a-z0-9]+$/i, '').slice(0, 60));
+      fd.append('audio', file, file.name);
+      onData(await adminApiRequest<T>('/khuljasimsim/buddy-voices', { method: 'POST', body: fd }));
+      setOpen(true);
+      showToast('Voice added.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to add this voice.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = async (v: AdminBuddyVoice) => {
+    if (!window.confirm(`Delete the voice "${v.name}"?`)) return;
+    setBusy(true);
+    try {
+      onData(await adminApiRequest<T>(`/khuljasimsim/buddy-voices/${encodeURIComponent(v.id)}`, { method: 'DELETE' }));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to delete this voice.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const picker = (
+    <input
+      ref={fileRef}
+      type="file"
+      accept="audio/*,.mp3,.m4a,.ogg,.wav,.aac"
+      className="hidden"
+      data-voice-input={voiceKey}
+      onChange={(ev) => {
+        const f = ev.target.files?.[0];
+        ev.target.value = '';
+        if (f) void add(f);
+      }}
+    />
+  );
+  const addBtn = (
+    <button type="button" className={btnGhost} disabled={busy} onClick={() => fileRef.current?.click()} title="Add a voice line (mp3, m4a, ogg, wav · max 3 MB)">
+      <Plus className="w-3 h-3" /> {busy ? 'Saving…' : 'Add voice'}
+    </button>
+  );
+
+  if (compact && !open) {
+    return (
+      <>
+        {picker}
+        <button
+          type="button"
+          className={btnGhost}
+          onClick={() => (mine.length ? setOpen(true) : fileRef.current?.click())}
+          disabled={busy}
+          title={mine.length ? 'Voice lines of this animation' : 'Add a voice that plays with this animation'}
+          data-voice-btn={voiceKey}
+        >
+          <Mic className={`w-3 h-3 ${mine.length ? 'text-[#00A884]' : ''}`} />
+          {busy ? '…' : mine.length ? `${mine.length}` : 'Voice'}
+        </button>
+      </>
+    );
+  }
+  return (
+    <div className={`${compact ? 'basis-full ml-6' : ''} flex flex-col gap-1`} data-voice-list={voiceKey}>
+      {picker}
+      {mine.map((v) => (
+        <div key={v.id} className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <Mic className="w-3 h-3 text-[#00A884]" />
+          <span className="flex-1 min-w-[100px] truncate text-slate-700 dark:text-slate-200">
+            {v.name}
+            <span className="ml-1 text-[10px] text-slate-500">{Math.max(1, Math.round(v.sizeBytes / 1024))} KB</span>
+          </span>
+          <button type="button" className={btnGhost} onClick={() => preview(v)} title="Listen">
+            {playingId === v.id ? <Square className="w-3 h-3 text-[#00A884]" /> : <Play className="w-3 h-3" />}
+          </button>
+          <button type="button" className={`${btnGhost} text-red-600 dark:text-red-400`} disabled={busy} onClick={() => void remove(v)} title="Delete this voice">
+            <Trash2 className="w-3 h-3" />
+          </button>
+        </div>
+      ))}
+      <div className="flex items-center gap-1.5">
+        {addBtn}
+        {compact && (
+          <button type="button" className={btnGhost} onClick={() => setOpen(false)}>
+            Close
+          </button>
+        )}
+        {mine.length > 1 && <span className="text-[10px] text-slate-500">A random one plays each time.</span>}
+      </div>
+    </div>
+  );
+}
+
 export interface AdminOtherModel {
   id: string;
   name: string;
   url: string;
 }
+
+/** Own animations of the other models (by model file URL), read once per admin session. */
+const otherCatalogCache = new Map<string, MateEmoteMeta[]>();
+type OtherRole = 'walk' | 'run' | 'sit' | 'add';
 
 /**
  * Admin → Buddy Models → "Animations" of one model (the built-in Nezuko too).
@@ -55,6 +210,7 @@ export function AdminBuddyAnimationsPanel<T>({
   sharedClips,
   sharedClipsUrl,
   otherModels = [],
+  voices = [],
   onData,
 }: {
   modelId: string;
@@ -65,6 +221,8 @@ export function AdminBuddyAnimationsPanel<T>({
   sharedClipsUrl: string;
   /** Every other model (incl. the built-in Nezuko) — their animations can be used here. */
   otherModels?: AdminOtherModel[];
+  /** Voice lines of THIS model. */
+  voices?: AdminBuddyVoice[];
   onData: (next: T) => void;
 }) {
   const { showToast } = useToast();
@@ -82,10 +240,51 @@ export function AdminBuddyAnimationsPanel<T>({
     if (!dirty) setCfg(animConfig || {});
   }, [configKey]);
 
-  // Animations of another model (picked in the "Animations of other models" box).
-  const [otherId, setOtherId] = useState('');
-  const [otherEmotes, setOtherEmotes] = useState<MateEmoteMeta[] | null>(null);
-  const other = otherModels.find((m) => m.id === otherId) || null;
+  // Animations of ALL other models: every model is read once (one after the other, in the small
+  // viewer) and all of their animations are listed, ready to be used here.
+  const [catalog, setCatalog] = useState<Record<string, MateEmoteMeta[]>>(() => {
+    const o: Record<string, MateEmoteMeta[]> = {};
+    otherModels.forEach((m) => {
+      const c = otherCatalogCache.get(m.url);
+      if (c) o[m.url] = c;
+    });
+    return o;
+  });
+  const [viewUrl, setViewUrl] = useState('');
+  const lastViewUrlRef = useRef('');
+  const pendingPlayRef = useRef<{ url: string; id: string } | null>(null);
+  const releaseTimerRef = useRef<number | null>(null);
+  const byUrl = (u: string) => (u ? otherModels.find((m) => m.url === u) : undefined);
+  const missingModel = otherModels.find((m) => !catalog[m.url]);
+  const viewerModel = byUrl(viewUrl) || missingModel || byUrl(lastViewUrlRef.current) || otherModels[0] || null;
+  if (viewerModel) lastViewUrlRef.current = viewerModel.url;
+  const viewerUrl = viewerModel?.url || '';
+
+  const gotOtherEmotes = useCallback((url: string, list: MateEmoteMeta[]) => {
+    const own = list.filter((x) => x.source === 'own');
+    otherCatalogCache.set(url, own);
+    setCatalog((c) => (c[url] ? c : { ...c, [url]: own }));
+    const pend = pendingPlayRef.current;
+    if (pend && pend.url === url) {
+      pendingPlayRef.current = null;
+      window.setTimeout(() => otherRef.current?.applyPose({ ...DEFAULT_BUDDY_POSE }, 'none', `emote:${pend.id}`), 150);
+    }
+  }, []);
+
+  // A model that cannot be read (broken file) does not block the others.
+  useEffect(() => {
+    if (!viewerUrl || catalog[viewerUrl]) return;
+    const t = window.setTimeout(() => {
+      setCatalog((c) => (c[viewerUrl] ? c : { ...c, [viewerUrl]: [] }));
+    }, 30_000);
+    return () => window.clearTimeout(t);
+  }, [viewerUrl, catalog]);
+  useEffect(
+    () => () => {
+      if (releaseTimerRef.current) window.clearTimeout(releaseTimerRef.current);
+    },
+    []
+  );
 
   const sharedNames = new Set(sharedClips.filter((c) => c.sourceModelId === modelId).map((c) => c.name.toLowerCase()));
   const modeOf = (e: MateEmoteMeta): EmoteMode => cfg.modes?.[e.key] || e.mode;
@@ -125,10 +324,21 @@ export function AdminBuddyAnimationsPanel<T>({
     setPlaying(id);
     mateRef.current?.applyPose({ ...DEFAULT_BUDDY_POSE }, 'none', `emote:${id}`);
   }, []);
-  const playOther = useCallback((id: string) => {
-    setPlaying(`o:${id}`);
-    otherRef.current?.applyPose({ ...DEFAULT_BUDDY_POSE }, 'none', `emote:${id}`);
-  }, []);
+  /** Preview an animation of another model in the small viewer (switches the viewer to that model). */
+  const playOther = (m: AdminOtherModel, e: MateEmoteMeta) => {
+    setPlaying(`o:${m.id}:${e.id}`);
+    if (viewerUrl === m.url && catalog[m.url]) {
+      otherRef.current?.applyPose({ ...DEFAULT_BUDDY_POSE }, 'none', `emote:${e.id}`);
+    } else {
+      pendingPlayRef.current = { url: m.url, id: e.id };
+      setViewUrl(m.url);
+    }
+    // While other models are still being read, the viewer goes back to reading after the preview.
+    if (releaseTimerRef.current) window.clearTimeout(releaseTimerRef.current);
+    releaseTimerRef.current = window.setTimeout(() => {
+      if (otherModels.some((x) => !otherCatalogCache.has(x.url))) setViewUrl('');
+    }, Math.min(15_000, e.duration * 1000 + 3000));
+  };
 
   /** Shares one animation of model `srcId` with every model; returns the shared id. */
   const shareClip = async (srcId: string, srcUrl: string, e: MateEmoteMeta): Promise<string | null> => {
@@ -176,24 +386,24 @@ export function AdminBuddyAnimationsPanel<T>({
     }
   };
 
-  /** Use an animation of another model here: as walking, as running, or just in the circle. */
-  const applyFromOther = async (e: MateEmoteMeta, role: 'walk' | 'run' | 'add') => {
-    if (!other) return;
-    setBusy(`o:${role}:${e.id}`);
+  /** Use an animation of another model here: as walking, running, sitting, or just in the circle. */
+  const applyFromOther = async (other: AdminOtherModel, e: MateEmoteMeta, role: OtherRole) => {
+    setBusy(`o:${role}:${other.id}:${e.id}`);
     try {
       const id = await shareClip(other.id, other.url, e);
       if (!id) throw new Error('Unable to share this animation.');
       const key = `x:${id}`;
-      const next: BuddyAnimConfig =
-        role === 'add'
-          ? { ...cfg, modes: { ...(cfg.modes || {}), [key]: cfg.modes?.[key] === 'off' ? 'wheel' : cfg.modes?.[key] || 'wheel' } }
-          : { ...cfg, [role]: key };
+      const modes = { ...(cfg.modes || {}) };
+      // Used for a role here: never switched off on this model.
+      if (role === 'add' || modes[key] === 'off') modes[key] = modes[key] && modes[key] !== 'off' ? modes[key] : 'wheel';
+      const next: BuddyAnimConfig = role === 'add' ? { ...cfg, modes } : { ...cfg, modes, [role]: key };
       // Saved right away (the admin pressed a clear action button).
       if (await save(next)) {
+        const what = role === 'walk' ? 'walking' : role === 'run' ? 'running' : 'sitting on the spots';
         showToast(
           role === 'add'
             ? `"${e.label}" is now in this model's animation circle.`
-            : `"${e.label}" (${other.name}) is now used for ${role === 'walk' ? 'walking' : 'running'}.`,
+            : `"${e.label}" (${other.name}) is now used for ${what}.`,
           'success'
         );
       }
@@ -204,6 +414,8 @@ export function AdminBuddyAnimationsPanel<T>({
     }
   };
 
+  const sharedIdFor = (srcId: string, label: string) =>
+    sharedClips.find((c) => c.sourceModelId === srcId && c.name.toLowerCase() === label.trim().slice(0, 40).toLowerCase())?.id;
   const all = emotes || [];
   const moving = all.filter((e) => !e.seated);
   const seated = all.filter((e) => e.seated);
@@ -219,8 +431,18 @@ export function AdminBuddyAnimationsPanel<T>({
       <select
         className={selectCls}
         value={cfg[role] || ''}
+        aria-label={label}
+        disabled={busy !== ''}
         onChange={(ev) => {
           const v = ev.target.value;
+          if (v.startsWith('o|')) {
+            // An animation of another model: shared + used here right away.
+            const [, mid, eid] = v.split('|');
+            const om = otherModels.find((x) => x.id === mid);
+            const oe = om ? (catalog[om.url] || []).find((x) => x.id === eid) : undefined;
+            if (om && oe) void applyFromOther(om, oe, role);
+            return;
+          }
           change({ ...cfg, [role]: v || undefined });
           const meta = all.find((m) => m.key === v);
           if (meta) play(meta.id);
@@ -236,6 +458,21 @@ export function AdminBuddyAnimationsPanel<T>({
             {m.label} ({m.source === 'own' ? 'own' : m.source === 'shared' ? 'shared' : 'default'})
           </option>
         ))}
+        {otherModels.map((om) => {
+          const list = (catalog[om.url] || []).filter(
+            (e) => (role === 'sit' ? e.seated : !e.seated) && !sharedIdFor(om.id, e.label)
+          );
+          if (!list.length) return null;
+          return (
+            <optgroup key={om.id} label={`From ${om.name}`}>
+              {list.map((e) => (
+                <option key={e.id} value={`o|${om.id}|${e.id}`}>
+                  {e.label} ({om.name})
+                </option>
+              ))}
+            </optgroup>
+          );
+        })}
       </select>
       <span className="text-[10px] text-slate-500">{hint}</span>
     </label>
@@ -262,8 +499,6 @@ export function AdminBuddyAnimationsPanel<T>({
   );
 
   const usedKeys = new Set([cfg.walk, cfg.run].filter(Boolean) as string[]);
-  const sharedIdFor = (srcId: string, label: string) =>
-    sharedClips.find((c) => c.sourceModelId === srcId && c.name.toLowerCase() === label.trim().slice(0, 40).toLowerCase())?.id;
 
   return (
     <div className="mt-2 w-full rounded-xl border border-slate-200 dark:border-slate-700 p-3 flex flex-col sm:flex-row gap-3">
@@ -305,6 +540,16 @@ export function AdminBuddyAnimationsPanel<T>({
               ],
               [...seated, ...moving.filter((m) => m.source === 'own')]
             )}
+          </div>
+        )}
+        {emotes !== null && (
+          <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-2.5 space-y-1.5" data-voice-tap>
+            <p className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">Voice when tapped</p>
+            <p className="text-[10px] text-slate-500">
+              A random one of these plays when the user taps the buddy. Voices for one animation: press{' '}
+              <b>🎤 Voice</b> next to that animation — it plays when the user picks it in the circle.
+            </p>
+            <VoiceLines<T> modelId={modelId} voiceKey={TAP_KEY} voices={voices} onData={onData} />
           </div>
         )}
         {(['own', 'shared', 'base'] as const).map((src) => {
@@ -358,6 +603,7 @@ export function AdminBuddyAnimationsPanel<T>({
                         {isShared ? 'Shared' : busy === `s:${e.id}` ? 'Sharing…' : 'Share with all'}
                       </button>
                     )}
+                    <VoiceLines<T> modelId={modelId} voiceKey={e.key} voices={voices} onData={onData} compact />
                   </div>
                 );
               })}
@@ -367,102 +613,125 @@ export function AdminBuddyAnimationsPanel<T>({
 
         {otherModels.length > 0 && (
           <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-600 p-2.5 space-y-2" data-anim-other>
-            <div className="flex flex-wrap items-center gap-2">
-              <p className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide flex-1 min-w-[160px]">
-                Animations of other models
-              </p>
-              <select
-                className={selectCls}
-                value={otherId}
-                aria-label="Take animations from"
-                onChange={(ev) => {
-                  setOtherId(ev.target.value);
-                  setOtherEmotes(null);
-                }}
-              >
-                <option value="">Choose a model…</option>
-                {otherModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            {other && (
-              <div className="flex flex-col sm:flex-row gap-2">
-                <div className="relative w-full sm:w-[110px] h-[140px] shrink-0 rounded-lg bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                  <div className="absolute bottom-1 left-1/2 -translate-x-1/2" style={{ width: 96, height: 124 }}>
-                    <Suspense fallback={null}>
-                      <LazyMateBuddy3D
-                        key={other.url}
-                        ref={otherRef}
-                        modelUrl={other.url}
-                        onEmotes={(list) => setOtherEmotes(list.filter((x) => x.source === 'own'))}
-                      />
-                    </Suspense>
-                  </div>
-                </div>
-                <div className="flex-1 min-w-0 space-y-1">
-                  {otherEmotes === null && <p className="text-[11px] text-slate-500">Reading {other.name}'s animations…</p>}
-                  {otherEmotes !== null && otherEmotes.length === 0 && (
-                    <p className="text-[11px] text-slate-500">{other.name} has no usable animations inside.</p>
-                  )}
-                  {(otherEmotes || []).map((e, i) => {
-                    const sid = sharedIdFor(other.id, e.label);
-                    const key = sid ? `x:${sid}` : '';
-                    const tag = key && cfg.walk === key ? 'walking' : key && cfg.run === key ? 'running' : '';
-                    return (
-                      <div key={e.id} className="flex flex-wrap items-center gap-1.5 text-xs">
-                        <span className="w-5 text-right tabular-nums text-slate-400">{i + 1}</span>
-                        <span className="flex-1 min-w-[110px] truncate text-slate-800 dark:text-slate-100">
-                          {e.label}
-                          <span className="ml-1 text-[10px] text-slate-500">
-                            {e.duration.toFixed(1)}s{e.seated ? ' · sitting' : ''}
-                            {e.move > 0 ? ' · moves' : ''}
-                            {tag ? ` · ${tag} here` : ''}
-                          </span>
-                        </span>
-                        <button type="button" className={btnGhost} onClick={() => playOther(e.id)} title="Preview">
-                          <Play className={`w-3 h-3 ${playing === `o:${e.id}` ? 'text-[#00A884]' : ''}`} />
-                        </button>
-                        {!e.seated && e.move > 0 && (
-                          <>
-                            <button
-                              type="button"
-                              className={btnGhost}
-                              disabled={busy !== ''}
-                              onClick={() => void applyFromOther(e, 'walk')}
-                              title="Use this animation when she walks"
-                            >
-                              {busy === `o:walk:${e.id}` ? '…' : 'Use as walking'}
-                            </button>
-                            <button
-                              type="button"
-                              className={btnGhost}
-                              disabled={busy !== ''}
-                              onClick={() => void applyFromOther(e, 'run')}
-                              title="Use this animation when she hurries"
-                            >
-                              {busy === `o:run:${e.id}` ? '…' : 'Use as running'}
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          className={btnGhost}
-                          disabled={busy !== ''}
-                          onClick={() => void applyFromOther(e, 'add')}
-                          title="Put this animation in the circle of this model (and every model)"
-                        >
-                          {sid ? <Check className="w-3 h-3 text-[#00A884]" /> : <Share2 className="w-3 h-3" />}
-                          {busy === `o:add:${e.id}` ? '…' : sid ? 'In circle' : 'Add to circle'}
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
+            <p className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+              Animations of other models{' '}
+              <span className="normal-case font-normal">
+                — every animation of every model. Use one here as walking, running, sitting, or in the circle.
+              </span>
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <div className="relative w-full sm:w-[110px] h-[140px] shrink-0 rounded-lg bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                {viewerModel && (
+                  <>
+                    <div className="absolute bottom-1 left-1/2 -translate-x-1/2" style={{ width: 96, height: 124 }}>
+                      <Suspense fallback={null}>
+                        <LazyMateBuddy3D
+                          key={viewerModel.url}
+                          ref={otherRef}
+                          modelUrl={viewerModel.url}
+                          onEmotes={(list) => gotOtherEmotes(viewerModel.url, list)}
+                        />
+                      </Suspense>
+                    </div>
+                    <span className="absolute top-1 left-1 right-1 truncate text-[10px] font-semibold text-slate-500">
+                      {viewerModel.name}
+                    </span>
+                  </>
+                )}
               </div>
-            )}
+              <div className="flex-1 min-w-0 space-y-2" data-anim-other-list>
+                {missingModel && (
+                  <p className="text-[11px] text-slate-500">
+                    Reading the animations of {missingModel.name}… ({otherModels.length - otherModels.filter((m) => !catalog[m.url]).length}/
+                    {otherModels.length})
+                  </p>
+                )}
+                {otherModels.map((om) => {
+                  const list = catalog[om.url];
+                  if (!list) return null;
+                  return (
+                    <div key={om.id} className="space-y-1" data-anim-other-model={om.id}>
+                      <p className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                        {om.name} <span className="font-normal text-slate-500">({list.length})</span>
+                      </p>
+                      {list.length === 0 && <p className="text-[11px] text-slate-500">No usable animations inside.</p>}
+                      {list.map((e, i) => {
+                        const sid = sharedIdFor(om.id, e.label);
+                        const key = sid ? `x:${sid}` : '';
+                        const tag =
+                          key && cfg.walk === key
+                            ? 'walking'
+                            : key && cfg.run === key
+                              ? 'running'
+                              : key && cfg.sit === key
+                                ? 'sitting'
+                                : '';
+                        const b = (role: OtherRole) => busy === `o:${role}:${om.id}:${e.id}`;
+                        return (
+                          <div key={e.id} className="flex flex-wrap items-center gap-1.5 text-xs">
+                            <span className="w-5 text-right tabular-nums text-slate-400">{i + 1}</span>
+                            <span className="flex-1 min-w-[110px] truncate text-slate-800 dark:text-slate-100">
+                              {e.label}
+                              <span className="ml-1 text-[10px] text-slate-500">
+                                {e.duration.toFixed(1)}s{e.seated ? ' · sitting' : ''}
+                                {e.move > 0 ? ' · moves' : ''}
+                                {tag ? ` · ${tag} here` : ''}
+                              </span>
+                            </span>
+                            <button type="button" className={btnGhost} onClick={() => playOther(om, e)} title="Preview">
+                              <Play className={`w-3 h-3 ${playing === `o:${om.id}:${e.id}` ? 'text-[#00A884]' : ''}`} />
+                            </button>
+                            {!e.seated && (
+                              <>
+                                <button
+                                  type="button"
+                                  className={btnGhost}
+                                  disabled={busy !== ''}
+                                  onClick={() => void applyFromOther(om, e, 'walk')}
+                                  title="Use this animation when she walks"
+                                >
+                                  {b('walk') ? '…' : 'Use as walking'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className={btnGhost}
+                                  disabled={busy !== ''}
+                                  onClick={() => void applyFromOther(om, e, 'run')}
+                                  title="Use this animation when she hurries"
+                                >
+                                  {b('run') ? '…' : 'Use as running'}
+                                </button>
+                              </>
+                            )}
+                            {e.seated && (
+                              <button
+                                type="button"
+                                className={btnGhost}
+                                disabled={busy !== ''}
+                                onClick={() => void applyFromOther(om, e, 'sit')}
+                                title="Use this animation when she sits on the spots"
+                              >
+                                {b('sit') ? '…' : 'Use as sitting'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className={btnGhost}
+                              disabled={busy !== ''}
+                              onClick={() => void applyFromOther(om, e, 'add')}
+                              title="Put this animation in the circle of this model (and every model)"
+                            >
+                              {sid ? <Check className="w-3 h-3 text-[#00A884]" /> : <Share2 className="w-3 h-3" />}
+                              {b('add') ? '…' : sid ? 'In circle' : 'Add to circle'}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         )}
 

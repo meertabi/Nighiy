@@ -1,3 +1,4 @@
+import { isBuddyVoiceBlocked, setBuddyVoiceBlocked } from './buddyVoice.ts';
 // Lightweight zero-asset Web Audio cute micro-sounds for P2P Buddy – Chitanda
 
 let sharedAudioCtx: AudioContext | null = null;
@@ -48,6 +49,7 @@ export function closeBuddyAudio(): void {
 
 export function setBuddyAudioBlockedForCall(blocked: boolean): void {
   buddyBlockedForCall = blocked;
+  setBuddyVoiceBlocked('call', blocked);
   if (blocked) {
     closeBuddyAudio();
   }
@@ -56,7 +58,7 @@ export function setBuddyAudioBlockedForCall(blocked: boolean): void {
 export type BuddySfxKind = 'tap' | 'pet' | 'jump' | 'drag' | 'secret' | 'score';
 
 export function playBuddySfx(kind: BuddySfxKind, enabled: boolean): void {
-  if (!enabled || buddyBlockedForCall) return;
+  if (!enabled || buddyBlockedForCall || isBuddyVoiceBlocked()) return;
   const ctx = getAudioContext();
   if (!ctx) return;
 

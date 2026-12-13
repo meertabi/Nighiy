@@ -138,7 +138,16 @@ export interface BuddyCodeRow {
   updated_at: string;
 }
 
+/** One voice line of a model: `key` = the animation it plays with, or 'tap'. */
+export interface PublicBuddyVoice {
+  id: string;
+  key: string;
+  url: string;
+}
+
 export interface PublicBuddyModel {
+  /** Voice lines (per animation, and 'tap' lines). */
+  voices?: PublicBuddyVoice[];
   id: string;
   name: string;
   description: string;
@@ -231,6 +240,20 @@ db.exec(`
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+  );
+`);
+// Voice lines: audio files the admin attaches to a model — per animation (plays with it) or
+// 'tap' (a random line when the user taps the buddy).
+db.exec(`
+  CREATE TABLE IF NOT EXISTS buddy_voices (
+    id TEXT PRIMARY KEY,
+    model_id TEXT NOT NULL,
+    clip_key TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    mime TEXT NOT NULL,
+    data BLOB NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
   );
 `);
 
@@ -331,6 +354,12 @@ async function ensurePgTables(): Promise<void> {
     );`)
   );
   await pgDb.execute(
+    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_voices (
+      id text PRIMARY KEY, model_id text NOT NULL, clip_key text NOT NULL, name text NOT NULL DEFAULT '',
+      mime text NOT NULL, data_b64 text NOT NULL, size_bytes integer NOT NULL DEFAULT 0, created_at text NOT NULL
+    );`)
+  );
+  await pgDb.execute(
     sql.raw(`CREATE TABLE IF NOT EXISTS buddy_user_models (
       user_id text PRIMARY KEY, unlocked_json text NOT NULL DEFAULT '[]',
       selected_model_id text, updated_at text NOT NULL
@@ -346,7 +375,10 @@ async function pgSelect(query: string): Promise<PgRows> {
 }
 
 export function ensureBuddyHydrated(): Promise<void> {
-  if (!pgDb) return Promise.resolve();
+  if (!pgDb) {
+    kickDefaultVoiceSeed();
+    return Promise.resolve();
+  }
   if (!hydratePromise) {
     hydratePromise = (async () => {
       await ensurePgTables();
@@ -412,12 +444,16 @@ export function ensureBuddyHydrated(): Promise<void> {
           r.selected_model_id ? String(r.selected_model_id) : null, String(r.updated_at)
         );
       }
+      await syncVoicesFromPg();
     })().catch((err) => {
       hydratePromise = null; // retry on next request
       console.warn('[buddy-models] Cloud SQL hydrate failed:', err instanceof Error ? err.message : err);
     });
   }
-  return hydratePromise.then(() => refreshBuddyLive());
+  return hydratePromise.then(() => {
+    kickDefaultVoiceSeed();
+    return refreshBuddyLive();
+  });
 }
 
 /**
@@ -488,6 +524,7 @@ function refreshBuddyLive(): Promise<void> {
       }
     });
     if (changed) sharedPackCache = null;
+    await syncVoicesFromPg();
   })()
     .catch((err) => {
       console.warn('[buddy-models] live sync failed:', err instanceof Error ? err.message : err);
@@ -496,6 +533,39 @@ function refreshBuddyLive(): Promise<void> {
       liveSyncing = null;
     });
   return liveSyncing;
+}
+
+/**
+ * Voice lines from Cloud SQL: downloads the ones this server does not have yet and drops the ones
+ * deleted on another server instance (older than 2 minutes, so a brand-new upload is never lost).
+ */
+async function syncVoicesFromPg(): Promise<void> {
+  if (!pgDb) return;
+  const remote = await pgSelect('SELECT id FROM buddy_voices');
+  const remoteIds = new Set(remote.map((r) => String(r.id)));
+  const local = db.prepare('SELECT id, created_at FROM buddy_voices').all() as Array<{ id: string; created_at: string }>;
+  const localIds = new Set(local.map((r) => r.id));
+  const missing = [...remoteIds].filter((id) => !localIds.has(id));
+  if (missing.length) {
+    const list = missing.map((id) => `'${id.replace(/'/g, "''")}'`).join(',');
+    const rows = await pgSelect(`SELECT * FROM buddy_voices WHERE id IN (${list})`);
+    const ins = db.prepare(
+      `INSERT OR REPLACE INTO buddy_voices (id, model_id, clip_key, name, mime, data, size_bytes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const r of rows) {
+      const buf = Buffer.from(String(r.data_b64 || ''), 'base64');
+      if (!buf.length) continue;
+      ins.run(
+        String(r.id), String(r.model_id), String(r.clip_key), String(r.name || ''), String(r.mime),
+        buf, buf.length, String(r.created_at)
+      );
+    }
+  }
+  const oldEnough = new Date(Date.now() - 2 * 60_000).toISOString();
+  for (const r of local) {
+    if (!remoteIds.has(r.id) && r.created_at < oldEnough) db.prepare('DELETE FROM buddy_voices WHERE id = ?').run(r.id);
+  }
 }
 
 function pgUpsertModel(id: string): void {
@@ -630,6 +700,7 @@ export function getUserBuddyState(userId: string): {
       unlocked: true,
       hiddenClips: [],
       animConfig: getAnimConfig(BUILTIN_MODEL_ID),
+      voices: voicesFor(BUILTIN_MODEL_ID),
     },
   ];
   for (const r of listModelRows()) {
@@ -650,6 +721,7 @@ export function getUserBuddyState(userId: string): {
       scale: clampScale(r.scale),
       hiddenClips: parseNameList(r.hidden_clips),
       animConfig: getAnimConfig(r.id, r.hidden_clips),
+      voices: voicesFor(r.id),
     });
   }
   const selectedOk = models.find((m) => m.id === selected && m.unlocked);
@@ -794,6 +866,15 @@ export function adminListBuddy() {
     codes,
     sharedClips,
     sharedClipsUrl: sharedClipsVersion() ? `/buddy/shared-clips.json?v=${sharedClipsVersion()}` : '',
+    voices: listVoiceRows().map((r) => ({
+      id: r.id,
+      modelId: r.model_id,
+      key: r.clip_key,
+      name: r.name,
+      sizeBytes: Number(r.size_bytes || 0),
+      url: voiceUrl(r),
+      createdAt: r.created_at,
+    })),
   };
 }
 
@@ -918,7 +999,9 @@ export async function adminSaveBuddyModel(input: {
        updated_at = excluded.updated_at`
   ).run(id, name, description, source, sourceUrl, sizeBytes, version, status, isFree, sortOrder, scale, hiddenClips, existing?.created_at || now, now);
   pgUpsertModel(id);
-  return adminDone();
+  const done = await adminDone();
+  kickDefaultVoiceSeed(true); // e.g. Rem uploaded again → her voice lines come back by themselves
+  return done;
 }
 
 export async function adminDeleteBuddyModel(id: string) {
@@ -926,10 +1009,12 @@ export async function adminDeleteBuddyModel(id: string) {
   db.prepare('DELETE FROM buddy_models WHERE id = ?').run(id);
   db.prepare('DELETE FROM buddy_model_assets WHERE id = ?').run(id);
   db.prepare('DELETE FROM buddy_anim_configs WHERE model_id = ?').run(id);
+  db.prepare('DELETE FROM buddy_voices WHERE model_id = ?').run(id);
   cloudBg(async () => {
     await pgDb!.execute(sql`DELETE FROM buddy_models WHERE id = ${id}`);
     await pgDb!.execute(sql`DELETE FROM buddy_model_assets WHERE id = ${id}`);
     await pgDb!.execute(sql`DELETE FROM buddy_anim_configs WHERE model_id = ${id}`);
+    await pgDb!.execute(sql`DELETE FROM buddy_voices WHERE model_id = ${id}`);
   });
   return adminDone();
 }
@@ -1224,5 +1309,318 @@ export async function serveAdminBuddyModel(req: Request, res: Response): Promise
     console.warn(`[buddy-models] ${file}:`, err instanceof Error ? err.message : err);
     res.setHeader('Cache-Control', 'no-store');
     res.status(502).type('text/plain').send('Model temporarily unavailable');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Voice lines (admin: Buddy Models → Animations → 🎤 Voice)
+//  - key = an animation key of the model (e.g. "own:Confession", "x:<sharedId>", a base id):
+//    the voice plays when that animation is picked by the user;
+//  - key = "tap": one of these plays (randomly) when the user taps the buddy.
+// Stored in SQLite + Cloud SQL (base64), served from /buddy/voices/<id>.<ext>.
+// ---------------------------------------------------------------------------
+export const VOICE_TAP_KEY = 'tap';
+const MAX_VOICE_BYTES = 3 * 1024 * 1024;
+const MAX_VOICES_PER_MODEL = 60;
+
+interface BuddyVoiceRow {
+  id: string;
+  model_id: string;
+  clip_key: string;
+  name: string;
+  mime: string;
+  size_bytes: number;
+  created_at: string;
+}
+
+const VOICE_EXT: Record<string, string> = {
+  'audio/mpeg': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/ogg': 'ogg',
+  'audio/wav': 'wav',
+  'audio/webm': 'webm',
+  'audio/aac': 'aac',
+};
+
+/** Detects the audio format from the file bytes (the browser-sent type is not trusted). */
+function sniffAudioMime(buf: Buffer): string | null {
+  if (buf.length < 16) return null;
+  const a = buf.subarray(0, 4).toString('latin1');
+  if (a === 'ID3') return 'audio/mpeg';
+  if (buf.subarray(0, 3).toString('latin1') === 'ID3') return 'audio/mpeg';
+  if (a === 'OggS') return 'audio/ogg';
+  if (a === 'RIFF' && buf.subarray(8, 12).toString('latin1') === 'WAVE') return 'audio/wav';
+  if (buf.subarray(4, 8).toString('latin1') === 'ftyp') return 'audio/mp4';
+  if (buf.readUInt32BE(0) === 0x1a45dfa3) return 'audio/webm';
+  if (buf[0] === 0xff && (buf[1] & 0xf6) === 0xf0) return 'audio/aac'; // ADTS
+  if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return 'audio/mpeg'; // MPEG frame sync
+  return null;
+}
+
+function voiceUrl(r: Pick<BuddyVoiceRow, 'id' | 'mime'>): string {
+  return `/buddy/voices/${encodeURIComponent(r.id)}.${VOICE_EXT[r.mime] || 'mp3'}`;
+}
+
+function listVoiceRows(): BuddyVoiceRow[] {
+  return db
+    .prepare('SELECT id, model_id, clip_key, name, mime, size_bytes, created_at FROM buddy_voices ORDER BY created_at ASC')
+    .all() as unknown as BuddyVoiceRow[];
+}
+
+function voicesFor(modelId: string): PublicBuddyVoice[] {
+  return (
+    db
+      .prepare('SELECT id, clip_key, mime FROM buddy_voices WHERE model_id = ? ORDER BY created_at ASC')
+      .all(modelId) as Array<{ id: string; clip_key: string; mime: string }>
+  ).map((r) => ({ id: r.id, key: r.clip_key, url: voiceUrl(r) }));
+}
+
+function cleanVoiceKey(raw: unknown): string {
+  const key = String(raw ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, 120);
+  if (!key) throw new Error('Pick the animation this voice belongs to.');
+  return key;
+}
+
+export async function adminAddBuddyVoice(input: { modelId: string; key: unknown; name?: unknown; buffer?: Buffer }) {
+  await ensureBuddyHydrated();
+  const modelId = String(input.modelId || '');
+  if (modelId !== BUILTIN_MODEL_ID && !db.prepare('SELECT 1 AS x FROM buddy_models WHERE id = ?').get(modelId)) {
+    throw new Error('Model not found.');
+  }
+  const key = cleanVoiceKey(input.key);
+  const buf = input.buffer;
+  if (!buf || !buf.length) throw new Error('Choose an audio file (mp3, m4a, ogg, wav).');
+  if (buf.length > MAX_VOICE_BYTES) throw new Error('Voice file is too big (max 3 MB). Cut it shorter.');
+  const mime = sniffAudioMime(buf);
+  if (!mime) throw new Error('This file is not a supported audio file (use mp3, m4a, ogg or wav).');
+  const count = db.prepare('SELECT COUNT(*) AS n FROM buddy_voices WHERE model_id = ?').get(modelId) as { n: number };
+  if (Number(count.n) >= MAX_VOICES_PER_MODEL) throw new Error(`A model can have at most ${MAX_VOICES_PER_MODEL} voice lines.`);
+  const id = `v${crypto.randomBytes(6).toString('hex')}`;
+  const name = String(input.name ?? '').trim().slice(0, 60) || 'Voice';
+  const now = nowIso();
+  db.prepare(
+    `INSERT INTO buddy_voices (id, model_id, clip_key, name, mime, data, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, modelId, key, name, mime, buf, buf.length, now);
+  const b64 = buf.toString('base64');
+  cloudBg(() =>
+    pgDb!.execute(sql`INSERT INTO buddy_voices (id, model_id, clip_key, name, mime, data_b64, size_bytes, created_at)
+      VALUES (${id}, ${modelId}, ${key}, ${name}, ${mime}, ${b64}, ${buf.length}, ${now})
+      ON CONFLICT (id) DO NOTHING`)
+  );
+  return adminDone();
+}
+
+export async function adminDeleteBuddyVoice(id: string) {
+  await ensureBuddyHydrated();
+  db.prepare('DELETE FROM buddy_voices WHERE id = ?').run(id);
+  cloudBg(() => pgDb!.execute(sql`DELETE FROM buddy_voices WHERE id = ${id}`));
+  return adminDone();
+}
+
+/** GET /buddy/voices/:file  (e.g. /buddy/voices/v1a2b3c4d5e6.mp3) — ids never change, cached forever. */
+export async function serveBuddyVoice(req: Request, res: Response): Promise<void> {
+  const file = path.basename(String(req.params.file || ''));
+  const id = file.replace(/\.[a-z0-9]+$/i, '');
+  if (!/^v[a-f0-9]{12}$/.test(id)) {
+    res.status(404).type('text/plain').send('Not Found');
+    return;
+  }
+  await ensureBuddyHydrated();
+  try {
+    let row = db.prepare('SELECT mime, data FROM buddy_voices WHERE id = ?').get(id) as
+      | { mime: string; data: Uint8Array }
+      | undefined;
+    if (!row && pgDb) {
+      const rows = await pgSelect(`SELECT mime, data_b64 FROM buddy_voices WHERE id = '${id}'`);
+      if (rows[0]) row = { mime: String(rows[0].mime), data: Buffer.from(String(rows[0].data_b64 || ''), 'base64') };
+    }
+    if (!row || !row.data?.length) {
+      res.status(404).type('text/plain').send('Not Found');
+      return;
+    }
+    // Written to the disk cache so sendFile can answer Range requests (iOS Safari needs them for audio).
+    const dir = path.join(CACHE_DIR, 'voices');
+    const target = path.join(dir, `${id}.${VOICE_EXT[row.mime] || 'mp3'}`);
+    if (!fs.existsSync(target)) {
+      await fs.promises.mkdir(dir, { recursive: true });
+      const tmp = `${target}.${process.pid}.${Date.now()}.part`;
+      await fs.promises.writeFile(tmp, Buffer.from(row.data));
+      await fs.promises.rename(tmp, target);
+    }
+    res.setHeader('Content-Type', row.mime);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(target);
+  } catch (err) {
+    console.warn(`[buddy-voices] ${file}:`, err instanceof Error ? err.message : err);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(502).type('text/plain').send('Voice temporarily unavailable');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in voice packs: the server adds a character's voice lines to her model by itself
+// (once per model), so the admin does not have to upload them by hand.
+//  - Rem (chibi_rem.glb): her confession on the "Confession" animation + tap lines.
+//  - Honami Ichinose: tap lines.   - Nezuko (the built-in default buddy): tap lines.
+// The pack is one JSON file ({ lines: [{ key, name, b64 }] }), checked against its SHA-256.
+// Seeded lines are normal voice lines: the admin can preview / delete them; a deleted line is
+// never added again (a marker per model is kept in platform_settings).
+// ---------------------------------------------------------------------------
+interface VoicePack {
+  id: string;
+  url: string;
+  sha256: string;
+  /** Model name that means this character. */
+  nameRe: RegExp;
+  /** Mesh / material names inside the GLB that mean this character (when it has another name). */
+  glbRe?: RegExp;
+  /** Also give the pack to the built-in default model (Nezuko). */
+  builtin?: boolean;
+}
+
+const VOICE_PACKS: VoicePack[] = [
+  {
+    id: 'rem-v1',
+    url: 'https://www.dropbox.com/scl/fi/45u6lgk9koon0puf7kx72/rem-voices-v1.json?rlkey=xdvnkjxunvcng0ny344wsdr4z&dl=1',
+    sha256: '84a8abfe0530fd096cfc6523fcc6506d0ab837c6cfa1e940b08753569368660b',
+    nameRe: /(^|[^a-z])rem([^a-z]|$)/i,
+    glbRe: /^(m_)?rem([._\s-]|$)/i,
+  },
+  {
+    // Built-in default model is Nezuko, so she gets her voice without any upload.
+    id: 'nezuko-v1',
+    url: 'https://www.dropbox.com/scl/fi/sldaqp1rdr1qqkj0zj41l/nezuko-voices-v1.json?rlkey=o3bsbqu3wvuaxxeh2kaa3rtw4&dl=1',
+    sha256: '052736a97ca3581aaada231e29964f7f8fc48aff53c4c334721ed394208d825c',
+    nameRe: /nezuko|neziko/i,
+    glbRe: /^neziko_/i,
+    builtin: true,
+  },
+  {
+    // Honami's GLB uses generic VRoid part names, so only the model name can tell.
+    id: 'honami-v1',
+    url: 'https://www.dropbox.com/scl/fi/7c7xlbcrjhi2cmg7y8609/honami-voices-v1.json?rlkey=5dpo69cojxjxb66jq5spi0tzq&dl=1',
+    sha256: '0ca9a55bebadfd96fd29045824ddca4495bfe8167ab5df194597478a373337f5',
+    nameRe: /honami|ichinose/i,
+  },
+];
+
+let voiceSeedAt = 0;
+let voiceSeeding: Promise<void> | null = null;
+const packBytes = new Map<string, Buffer>();
+const glbNameCache = new Map<string, string[]>();
+
+function kickDefaultVoiceSeed(force = false): void {
+  if (voiceSeeding) return;
+  if (!force && Date.now() - voiceSeedAt < 5 * 60_000) return;
+  voiceSeedAt = Date.now();
+  voiceSeeding = seedDefaultVoices()
+    .catch((err) => console.warn('[buddy-voices] voice pack:', err instanceof Error ? err.message : err))
+    .finally(() => {
+      voiceSeeding = null;
+    });
+}
+
+/** Mesh + material names of a model's GLB (read from the JSON chunk only). */
+async function glbPartNames(r: BuddyModelRow): Promise<string[]> {
+  const ck = `${r.id}@${r.version}`;
+  const hit = glbNameCache.get(ck);
+  if (hit) return hit;
+  let names: string[] = [];
+  try {
+    const file = await resolveModelFile(r);
+    const fh = await fs.promises.open(file, 'r');
+    try {
+      const head = Buffer.alloc(20);
+      await fh.read(head, 0, 20, 0);
+      const len = head.readUInt32LE(12);
+      if (head.readUInt32LE(0) === 0x46546c67 && head.readUInt32LE(16) === 0x4e4f534a && len < 32 * 1024 * 1024) {
+        const json = Buffer.alloc(len);
+        await fh.read(json, 0, len, 20);
+        const j = JSON.parse(json.toString('utf8')) as { meshes?: Array<{ name?: string }>; materials?: Array<{ name?: string }> };
+        names = [...(j.meshes || []), ...(j.materials || [])].map((m) => String(m.name || '')).filter(Boolean);
+      }
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    names = [];
+  }
+  glbNameCache.set(ck, names);
+  return names;
+}
+
+async function loadVoicePack(pack: VoicePack): Promise<Array<{ key: string; name: string; buf: Buffer }>> {
+  let raw = packBytes.get(pack.id);
+  if (!raw) {
+    const res = await fetch(pack.url, { redirect: 'follow', signal: AbortSignal.timeout(30_000) });
+    if (!res.ok) throw new Error(`pack ${pack.id}: HTTP ${res.status}`);
+    raw = Buffer.from(await res.arrayBuffer());
+    const sum = crypto.createHash('sha256').update(raw).digest('hex');
+    if (sum !== pack.sha256) throw new Error(`pack ${pack.id}: checksum mismatch`);
+    packBytes.set(pack.id, raw);
+  }
+  const data = JSON.parse(raw.toString('utf8')) as { lines?: Array<{ key?: string; name?: string; b64?: string }> };
+  return (data.lines || [])
+    .map((l) => ({ key: String(l.key || ''), name: String(l.name || 'Voice').slice(0, 60), buf: Buffer.from(String(l.b64 || ''), 'base64') }))
+    .filter((l) => l.key && l.buf.length && l.buf.length <= MAX_VOICE_BYTES && sniffAudioMime(l.buf));
+}
+
+async function seedMarkerSet(key: string): Promise<boolean> {
+  if (pgDb) {
+    const rows = await pgSelect(`SELECT 1 AS x FROM platform_settings WHERE key = '${key.replace(/'/g, "''")}'`);
+    return rows.length > 0;
+  }
+  return !!db.prepare('SELECT 1 AS x FROM platform_settings WHERE key = ?').get(key);
+}
+
+async function writeSeedMarker(key: string): Promise<void> {
+  const now = nowIso();
+  db.prepare(
+    'INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+  ).run(key, 'done', now);
+  if (pgDb) {
+    await pgDb.execute(sql`INSERT INTO platform_settings (key, value, updated_at) VALUES (${key}, 'done', ${now})
+      ON CONFLICT (key) DO NOTHING`);
+  }
+}
+
+async function seedDefaultVoices(): Promise<void> {
+  const models = listModelRows();
+  for (const pack of VOICE_PACKS) {
+    const targets: Array<BuddyModelRow | null> = [...(pack.builtin ? [null] : []), ...models];
+    for (const r0 of targets) {
+      const r = r0 || ({ id: BUILTIN_MODEL_ID, name: BUILTIN_MODEL.name } as BuddyModelRow);
+      const marker = `buddy_voice_pack:${pack.id}:${r.id}`;
+      if (await seedMarkerSet(marker)) continue;
+      const hit =
+        !r0 ||
+        pack.nameRe.test(r.name) ||
+        (!!pack.glbRe && (await glbPartNames(r)).some((n) => pack.glbRe!.test(n)));
+      if (!hit) continue;
+      const lines = await loadVoicePack(pack);
+      const have = (db.prepare('SELECT COUNT(*) AS n FROM buddy_voices WHERE model_id = ?').get(r.id) as { n: number }).n;
+      let room = MAX_VOICES_PER_MODEL - Number(have);
+      const ins = db.prepare(
+        `INSERT OR IGNORE INTO buddy_voices (id, model_id, clip_key, name, mime, data, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (let i = 0; i < lines.length && room > 0; i++, room--) {
+        const l = lines[i];
+        // Same id on every server instance → a line is never added twice.
+        const id = `v${crypto.createHash('sha256').update(`${pack.id}:${r.id}:${i}`).digest('hex').slice(0, 12)}`;
+        const mime = sniffAudioMime(l.buf) || 'audio/mpeg';
+        const at = new Date(Date.now() + i).toISOString();
+        ins.run(id, r.id, l.key, l.name, mime, l.buf, l.buf.length, at);
+        if (pgDb) {
+          await pgDb.execute(sql`INSERT INTO buddy_voices (id, model_id, clip_key, name, mime, data_b64, size_bytes, created_at)
+            VALUES (${id}, ${r.id}, ${l.key}, ${l.name}, ${mime}, ${l.buf.toString('base64')}, ${l.buf.length}, ${at})
+            ON CONFLICT (id) DO NOTHING`);
+        }
+      }
+      await writeSeedMarker(marker);
+      console.log(`[buddy-voices] added ${lines.length} voice lines (${pack.id}) to model ${r.id}`);
+    }
   }
 }

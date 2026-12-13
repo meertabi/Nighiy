@@ -6,6 +6,8 @@ export interface BuddyPrefs {
   enabled: boolean;
   hidden: boolean;
   soundEnabled: boolean;
+  /** Character voice lines (separate from the little sound effects). */
+  voiceEnabled: boolean;
   animationFrequency: BuddyAnimationFrequency;
   petCount: number;
   xRatio: number;
@@ -18,6 +20,7 @@ const DEFAULT_PREFS: BuddyPrefs = {
   enabled: true,
   hidden: false,
   soundEnabled: true,
+  voiceEnabled: true,
   animationFrequency: 'normal',
   petCount: 0,
   xRatio: 0.85,
@@ -50,6 +53,7 @@ export function loadBuddyPrefs(): BuddyPrefs {
         typeof parsed.soundEnabled === 'boolean'
           ? parsed.soundEnabled
           : DEFAULT_PREFS.soundEnabled,
+      voiceEnabled: typeof parsed.voiceEnabled === 'boolean' ? parsed.voiceEnabled : DEFAULT_PREFS.voiceEnabled,
       animationFrequency: sanitizeFrequency(parsed.animationFrequency),
       petCount:
         typeof parsed.petCount === 'number' && Number.isFinite(parsed.petCount) && parsed.petCount >= 0
@@ -96,6 +100,13 @@ export function setBuddySoundEnabled(soundEnabled: boolean): void {
   persistAndNotify({
     ...cachedPrefs,
     soundEnabled,
+  });
+}
+
+export function setBuddyVoiceEnabled(voiceEnabled: boolean): void {
+  persistAndNotify({
+    ...cachedPrefs,
+    voiceEnabled,
   });
 }
 

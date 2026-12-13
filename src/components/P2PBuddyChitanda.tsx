@@ -1,10 +1,12 @@
 import React, { Component, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { apiRequest } from '../lib/api.ts';
 import { playBuddySfx } from '../lib/buddySfx.ts';
+import { playBuddyVoice, stopBuddyVoice, VOICE_TAP_KEY } from '../lib/buddyVoice.ts';
 import { shouldYieldToScroll } from '../lib/perf.ts';
 import {
   DEFAULT_BUDDY_MODEL_URL,
   useSelectedBuddyEmoteSettings,
+  useSelectedBuddyVoices,
   useSelectedBuddyModelScale,
   useSelectedBuddyModelUrl,
 } from '../lib/buddyModels.ts';
@@ -238,6 +240,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   // Admin-set display size of the selected model (1 = default sprite size).
   const selectedModelScale = useSelectedBuddyModelScale();
   const emoteSettings = useSelectedBuddyEmoteSettings();
+  // Character voice lines (admin: per animation + 'tap' lines).
+  const voices = useSelectedBuddyVoices();
   // Animations the current model can play (own → admin-shared → base), reported by the mate engine.
   const emotesRef = useRef<MateEmoteMeta[]>([]);
   const emotePlaylistRef = useRef<string[]>([]);
@@ -306,6 +310,17 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
 
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
+  const voicesRef = useRef(voices);
+  voicesRef.current = voices;
+  /** Plays a voice line for an animation key (or 'tap'), if the admin added one and voice is on. */
+  const speak = useCallback((key: string, interrupt = true): boolean => {
+    if (!prefsRef.current.voiceEnabled || !key) return false;
+    return playBuddyVoice(voicesRef.current, key, { interrupt });
+  }, []);
+  useEffect(() => {
+    if (!prefs.voiceEnabled || !prefs.enabled || prefs.hidden) stopBuddyVoice();
+  }, [prefs.voiceEnabled, prefs.enabled, prefs.hidden]);
+  useEffect(() => () => stopBuddyVoice(), []);
   const miniGameRef = useRef(miniGame);
   miniGameRef.current = miniGame;
 
@@ -1196,6 +1211,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
             if (pendingPerchClipRef.current) {
               s.perchClip = pendingPerchClipRef.current;
               pendingPerchClipRef.current = '';
+              const picked = emotesRef.current.find((m) => m.id === s.perchClip);
+              if (picked) speak(picked.key);
               s.stateUntil = now + 16000;
             } else if (!typingNow && !s.perchSleep && seated.length && Math.random() < 0.5) {
               s.perchClip = seated[Math.floor(Math.random() * seated.length)].id;
@@ -1688,9 +1705,9 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         showBubble('No place to sit here~ open a chat and try again!', 2600);
         return;
       }
-      playEmote(meta, true);
+      if (playEmote(meta, true)) speak(meta.key);
     },
-    [getPerchGeometry, playEmote, setBehaviorState, showBubble]
+    [getPerchGeometry, playEmote, setBehaviorState, showBubble, speak]
   );
 
   const triggerPetReaction = useCallback(() => {
@@ -1934,6 +1951,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       void triggerSmartCompanionReaction('doubleTap');
     } else if (d.headZone) {
       triggerPetReaction();
+      speak(VOICE_TAP_KEY, false);
     } else {
       const pick: BehaviorState =
         Math.random() < 0.4 ? 'wave' : Math.random() < 0.72 ? 'curious' : 'excited';
@@ -1942,6 +1960,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       setBehaviorState(pick, 2200);
       spawnParticle(pick === 'curious' ? '?' : '♥');
       playBuddySfx('tap', prefsRef.current.soundEnabled);
+      speak(VOICE_TAP_KEY, false);
       void triggerSmartCompanionReaction('tap');
     }
   };
@@ -2069,6 +2088,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
               simRef.current.winkUntil = Date.now() + 450;
               setBehaviorState('wave', 2000);
               playBuddySfx('tap', prefs.soundEnabled);
+              speak(VOICE_TAP_KEY, false);
               void triggerSmartCompanionReaction('tap');
             }
           }}

@@ -156,6 +156,8 @@ import {
   adminUpdateSharedClip,
   adminDeleteSharedClip,
   flushBuddyCloudWrites,
+  adminAddBuddyVoice,
+  adminDeleteBuddyVoice,
 } from './buddyModels.ts';
 import { isUserOnline, onlineUserIds, sendToUser } from './ws.ts';
 import {
@@ -7453,6 +7455,36 @@ export function createApiRouter(): express.Router {
       res.json(await adminDeleteSharedClip(String(req.params.id || '')));
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save this change.' });
+    }
+  });
+
+  // Voice lines: an audio file for one animation of a model (key) or a 'tap' line.
+  router.post(
+    '/khuljasimsim/buddy-voices',
+    requireAdmin,
+    uploadBuddyModelMemory.single('audio'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const body = (req.body || {}) as Record<string, unknown>;
+        res.status(201).json(
+          await adminAddBuddyVoice({
+            modelId: typeof body.modelId === 'string' ? body.modelId : '',
+            key: body.key,
+            name: body.name,
+            buffer: req.file?.buffer,
+          })
+        );
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to add this voice.' });
+      }
+    }
+  );
+
+  router.delete('/khuljasimsim/buddy-voices/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      res.json(await adminDeleteBuddyVoice(String(req.params.id || '')));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to delete this voice.' });
     }
   });
 

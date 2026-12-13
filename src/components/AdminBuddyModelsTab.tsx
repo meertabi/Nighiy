@@ -3,7 +3,12 @@ import { Ban, Check, Copy, Eye, EyeOff, Film, Gift, Link2, Plus, RefreshCw, Spar
 import { adminApiRequest } from '../lib/api.ts';
 import { checkMateModel, optimizeModelFile } from '../lib/mate/optimizeModel.ts';
 import { useToast } from '../context/ToastContext.tsx';
-import { AdminBuddyAnimationsPanel, AdminSharedClipsList, type AdminSharedClip } from './AdminBuddyAnimationsPanel.tsx';
+import {
+  AdminBuddyAnimationsPanel,
+  AdminSharedClipsList,
+  type AdminBuddyVoice,
+  type AdminSharedClip,
+} from './AdminBuddyAnimationsPanel.tsx';
 import type { BuddyAnimConfig } from '../lib/mate/mateClips.ts';
 
 // Live preview of the picked model (lazy: the 3D engine loads only when the admin picks a file).
@@ -50,6 +55,7 @@ interface AdminBuddyPayload {
   codes: AdminBuddyCode[];
   sharedClips?: AdminSharedClip[];
   sharedClipsUrl?: string;
+  voices?: AdminBuddyVoice[];
 }
 
 function fmtSize(bytes: number): string {
@@ -331,6 +337,7 @@ export function AdminBuddyModelsTab() {
                 sharedClips={data?.sharedClips || []}
                 sharedClipsUrl={data?.sharedClipsUrl || ''}
                 otherModels={otherModelsFor('neziko')}
+                voices={(data?.voices || []).filter((v) => v.modelId === 'neziko')}
                 onData={setData}
               />
             </div>
@@ -410,6 +417,7 @@ export function AdminBuddyModelsTab() {
                   sharedClips={data?.sharedClips || []}
                   sharedClipsUrl={data?.sharedClipsUrl || ''}
                   otherModels={otherModelsFor(m.id)}
+                  voices={(data?.voices || []).filter((v) => v.modelId === m.id)}
                   onData={setData}
                 />
               )}

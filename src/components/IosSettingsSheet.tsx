@@ -11,6 +11,8 @@ import {
   Gift,
   Info,
   LogOut,
+  Mic,
+  MicOff,
   Moon,
   Search,
   Settings,
@@ -24,6 +26,7 @@ import {
 } from 'lucide-react';
 import type { UserProfile } from '../types/index.ts';
 import type { BuddyAnimationFrequency, BuddyPrefs } from '../lib/p2pBuddyPrefs.ts';
+import { setBuddyVoiceEnabled } from '../lib/p2pBuddyPrefs.ts';
 import { Avatar } from './Avatar.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
@@ -409,6 +412,24 @@ export function IosSettingsSheet({
                         </span>
                         <span className="text-xs text-slate-500 dark:text-zinc-400">
                           {buddyPrefs.soundEnabled ? 'ON' : 'OFF'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setBuddyVoiceEnabled(!buddyPrefs.voiceEnabled)}
+                        className="w-full px-4 py-3 flex items-center justify-between gap-3 hover:bg-black/[0.02] dark:hover:bg-white/[0.04] text-left min-h-[46px]"
+                      >
+                        <span className="flex items-center gap-3 text-sm">
+                          {buddyPrefs.voiceEnabled ? (
+                            <Mic className="w-4 h-4 text-[#21C063]" />
+                          ) : (
+                            <MicOff className="w-4 h-4 text-slate-400" />
+                          )}
+                          Buddy Voice
+                        </span>
+                        <span className="text-xs text-slate-500 dark:text-zinc-400">
+                          {buddyPrefs.voiceEnabled ? 'ON' : 'OFF'}
                         </span>
                       </button>
 

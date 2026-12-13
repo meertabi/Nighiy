@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, Phone, PhoneOff, X } from 'lucide-react';
 import type { MikoCallStatus } from '../types/index.ts';
 import { getAuthToken } from '../lib/api.ts';
+import { setBuddyVoiceBlocked } from '../lib/buddyVoice.ts';
 import {
   startMikoVoiceCallSession,
   type MikoCallAgentState,
@@ -83,6 +84,12 @@ export function MikoVoiceCallModal({
       timerRef.current = null;
     }
   };
+
+  // The desktop buddy stays silent (no voice lines, no sounds) while Miko is on the line.
+  useEffect(() => {
+    setBuddyVoiceBlocked('miko', inCall);
+    return () => setBuddyVoiceBlocked('miko', false);
+  }, [inCall]);
 
   useEffect(() => {
     return () => {

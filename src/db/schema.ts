@@ -586,4 +586,16 @@ export const buddyUserModels = pgTable('buddy_user_models', {
   updatedAt: text('updated_at').notNull(),
 });
 
+// Voice lines of buddy models (per animation key, or 'tap'); audio stored as base64.
+export const buddyVoices = pgTable('buddy_voices', {
+  id: text('id').primaryKey(),
+  modelId: text('model_id').notNull(),
+  clipKey: text('clip_key').notNull(),
+  name: text('name').notNull().default(''),
+  mime: text('mime').notNull(),
+  dataB64: text('data_b64').notNull(),
+  sizeBytes: integer('size_bytes').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+});
+
 

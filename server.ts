@@ -13,7 +13,7 @@ import { attachMikoVoiceServer } from './server/mikoVoice.ts';
 
 import { applyAdminSecretOverrides } from './server/adminSecrets.ts';
 import { serveBuddyModel, serveMateClips } from './server/buddyModelMirror.ts';
-import { serveAdminBuddyModel, serveSharedBuddyClips } from './server/buddyModels.ts';
+import { serveAdminBuddyModel, serveBuddyVoice, serveSharedBuddyClips } from './server/buddyModels.ts';
 import {
   createLimiter,
   extractClientIp,
@@ -213,6 +213,10 @@ async function startServer() {
   // Extra buddy models added by the admin (unlocked with redeem codes).
   app.get('/buddy/models/:file', (req, res) => {
     void serveAdminBuddyModel(req, res);
+  });
+  // Voice lines of buddy models (per animation + tap lines), added by the admin.
+  app.get('/buddy/voices/:file', (req, res) => {
+    void serveBuddyVoice(req, res);
   });
 
   const httpServer = http.createServer(app);
