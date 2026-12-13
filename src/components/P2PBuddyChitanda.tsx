@@ -9,6 +9,7 @@ import {
   useSelectedBuddyModelUrl,
 } from '../lib/buddyModels.ts';
 import type { MateEmoteMeta } from '../lib/mate/mateClips.ts';
+import type { MateRoleInfo } from './MateBuddy3D.tsx';
 import BuddyEmoteWheel, { type EmoteWheelHandle } from './BuddyEmoteWheel.tsx';
 import { useCalls } from '../context/CallContext.tsx';
 import {
@@ -81,14 +82,47 @@ const TRIPLE_CLICK_GAP_MS = 450;
 type BuddyMood = 'curious' | 'happy' | 'bored' | 'sleepy' | 'affectionate';
 
 /**
- * The ONLY places the buddy sits (never in the middle of the screen):
- *  - composer: the top line of the chat message box
- *  - dock:     the top edge of the bottom tab bar (Translate / Calls / Chats / You)
- *  - title:    on top of the big "Chats" heading
- *  - search:   the top edge of the "Search chats or messages" box
+ * The ONLY places the buddy sits (never in the middle of the screen). A spot is used only while
+ * its page is open and it is really visible:
+ *  - composer:       the top line of the chat message box
+ *  - dock:           the top edge of the bottom tab bar (Translate / Calls / Chats / You)
+ *  - title:          on top of the big "Chats" heading
+ *  - search:         the top edge of the "Search chats or messages" box
+ *  - callsTitle:     on top of the big "Calls" heading (Calls tab)
+ *  - callsSearch:    the top edge of the "Search call history" box (Calls tab)
+ *  - translateTitle: on top of the big "Translate" heading (Translate tab)
+ *  - meEdit/meShare: on top of the "Edit" / "Share" buttons (You tab)
  */
-type PerchKind = 'composer' | 'dock' | 'title' | 'search';
-const PERCH_KINDS: PerchKind[] = ['composer', 'dock', 'title', 'search'];
+type PerchKind =
+  | 'composer'
+  | 'dock'
+  | 'title'
+  | 'search'
+  | 'callsTitle'
+  | 'callsSearch'
+  | 'translateTitle'
+  | 'meEdit'
+  | 'meShare';
+const PERCH_KINDS: PerchKind[] = [
+  'composer',
+  'dock',
+  'title',
+  'search',
+  'callsTitle',
+  'callsSearch',
+  'translateTitle',
+  'meEdit',
+  'meShare',
+];
+/** data-buddy-perch markers of the extra spots (set on those elements in the pages). */
+const PERCH_MARKERS: Partial<Record<PerchKind, string>> = {
+  callsTitle: 'calls-title',
+  callsSearch: 'calls-search',
+  translateTitle: 'translate-title',
+  meEdit: 'me-edit',
+  meShare: 'me-share',
+};
+const TITLE_PERCHES = new Set<PerchKind>(['title', 'callsTitle', 'translateTitle']);
 interface PerchGeometry {
   perchX: number;
   perchY: number;
@@ -191,9 +225,11 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   const wheelRef = useRef<EmoteWheelHandle | null>(null);
   // Seated animation picked from the wheel: played once the buddy sits on the perch it walks to.
   const pendingPerchClipRef = useRef('');
-  const handleEmotes = useCallback((list: MateEmoteMeta[]) => {
+  const handleEmotes = useCallback((list: MateEmoteMeta[], roles?: MateRoleInfo) => {
     emotesRef.current = list;
     emotePlaylistRef.current = [];
+    simRef.current.walkMove = roles?.walkMove || 0;
+    simRef.current.runMove = roles?.runMove || 0;
   }, []);
   const [failedModelUrl, setFailedModelUrl] = useState<string | null>(null);
   const activeModelUrl =
@@ -217,6 +253,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     // New model: forget the old model's animations until the engine reports the new list.
     emotesRef.current = [];
     emotePlaylistRef.current = [];
+    simRef.current.walkMove = 0;
+    simRef.current.runMove = 0;
     pendingPerchClipRef.current = '';
     setWheel(null);
   }, [activeModelUrl, legacyModelUrl]);
@@ -317,6 +355,9 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     lastMouseClickAt: 0,
     emoteId: '',
     emoteMove: 0,
+    // forward speed (sprite heights / s) of the walk / run clips the admin picked (0 = default)
+    walkMove: 0,
+    runMove: 0,
     perchClip: '',
     dragTiltDeg: 0,
     initialized: false,
@@ -618,20 +659,40 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         left = r.left;
         right = r.right;
         perchX = r.left + 6 + s.perchFrac * Math.max(0, r.width - 12 - s.spriteW);
-      } else {
-        const h1s = document.querySelectorAll('h1');
-        for (const h of Array.from(h1s)) {
-          if ((h.textContent || '').trim() !== 'Chats') continue;
+      } else if (TITLE_PERCHES.has(kind)) {
+        const marker = PERCH_MARKERS[kind];
+        const candidates = marker
+          ? Array.from(document.querySelectorAll(`[data-buddy-perch="${marker}"]`))
+          : Array.from(document.querySelectorAll('h1')).filter((h) => (h.textContent || '').trim() === 'Chats');
+        for (const h of candidates) {
           const range = document.createRange();
           range.selectNodeContents(h);
           const r = range.getBoundingClientRect();
           if (r.width < 20 || r.height < 16) continue;
           el = h;
-          // sits on top of the letters of the word "Chats" (lowercase letter tops)
+          // sits on top of the letters of the big title (lowercase letter tops)
           line = r.top + r.height * 0.38;
           left = r.left;
           right = r.right;
           perchX = r.left + r.width / 2 - s.spriteW / 2;
+          break;
+        }
+        if (!el) return null;
+      } else {
+        // Boxes / buttons marked with data-buddy-perch (call search, Edit, Share): sits on the top edge.
+        const marker = PERCH_MARKERS[kind];
+        if (!marker) return null;
+        for (const cand of Array.from(document.querySelectorAll(`[data-buddy-perch="${marker}"]`))) {
+          const r = cand.getBoundingClientRect();
+          if (r.width < 40 || r.height < 20) continue;
+          el = cand;
+          line = r.top;
+          left = r.left;
+          right = r.right;
+          perchX =
+            r.width > s.spriteW + 24
+              ? r.left + 6 + s.perchFrac * Math.max(0, r.width - 12 - s.spriteW)
+              : r.left + r.width / 2 - s.spriteW / 2;
           break;
         }
         if (!el) return null;
@@ -1192,14 +1253,19 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
               s.facing = desiredDir;
               s.turnPauseUntil = now + 85;
             }
+            const fast = s.behavior === 'run' || s.behavior === 'approachComposer';
             const speedCap =
               s.behavior === 'emote'
                 ? Math.max(30, Math.min(140, s.emoteMove * s.spriteH))
-                : s.behavior === 'run'
-                  ? 130
-                  : s.behavior === 'approachComposer'
-                    ? 128
-                    : 74;
+                : fast && s.runMove > 0
+                  ? Math.max(95, Math.min(150, s.runMove * s.spriteH))
+                  : fast
+                    ? s.behavior === 'run'
+                      ? 130
+                      : 128
+                    : s.walkMove > 0
+                      ? Math.max(38, Math.min(90, s.walkMove * s.spriteH))
+                      : 74;
             const slowFactor = s.behavior === 'emote' ? 1 : Math.min(1, dist / 28);
             const targetVx = now < s.turnPauseUntil ? 0 : (dx / dist) * speedCap * slowFactor;
             const targetVy = now < s.turnPauseUntil ? 0 : (dy / dist) * speedCap * slowFactor;
@@ -1755,11 +1821,19 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     if (d.movedDistance > 10) {
       const bounds = getViewportBounds(s.spriteW, s.spriteH);
       // Dropped on a perch (chat box, tab bar, "Chats" title, search box) → sit there.
+      // (spots can be close together, e.g. the "Calls" title and the search box under it → nearest one wins)
+      const dropCands: { kind: PerchKind; dist: number; width0: NonNullable<ReturnType<typeof getPerchGeometry>> }[] = [];
       for (const kind of PERCH_KINDS) {
         const width0 = getPerchGeometry(kind, true);
         if (!width0) continue;
         const reachableY = Math.max(bounds.minY, Math.min(bounds.maxY, width0.perchY));
+        // (near the top the sprite is clamped while dragging, so ties are broken by where the finger is)
+        const dist = Math.abs(s.y - reachableY) + Math.abs(e.clientY - (width0.perchY + s.spriteH * 0.55)) * 0.01;
         if (Math.abs(s.y - reachableY) >= 42 || s.x + s.spriteW * 0.5 < width0.left || s.x + s.spriteW * 0.5 > width0.right) continue;
+        dropCands.push({ kind, dist, width0 });
+      }
+      dropCands.sort((a, b) => a.dist - b.dist);
+      for (const { kind, width0 } of dropCands) {
         const span = Math.max(1, width0.right - width0.left - 16 - s.spriteW);
         s.perchFrac = Math.max(0, Math.min(1, (s.x - width0.left - 8) / span));
         const geo = getPerchGeometry(kind, true);
@@ -1938,7 +2012,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
                       setGlbStatus('ready');
                     }}
                     onFallbackRequired={handleMateFailure}
-                    hiddenClips={emoteSettings.hiddenClips}
+                    animConfig={emoteSettings.animConfig}
                     sharedClipsUrl={emoteSettings.sharedClipsUrl || undefined}
                     onEmotes={handleEmotes}
                   />

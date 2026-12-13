@@ -844,7 +844,10 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
       <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 pt-1 md:pt-6 pb-28 md:pb-8 space-y-5">
         {/* Mobile Large iOS Title Row (paired cleanly with ChatWorkspace top bar) */}
         <div className="md:hidden px-0.5 pt-0.5 flex items-center justify-between gap-3">
-          <h1 className="text-[32px] leading-tight font-display font-bold tracking-tight text-slate-900 dark:text-white">
+          <h1
+            data-buddy-perch="translate-title"
+            className="text-[32px] leading-tight font-display font-bold tracking-tight text-slate-900 dark:text-white"
+          >
             Translate
           </h1>
           {renderEngineButton()}

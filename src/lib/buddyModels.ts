@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { apiRequest } from './api.ts';
+import type { BuddyAnimConfig } from './mate/mateClips.ts';
 
 /**
  * Client side of the P2P Buddy model catalog.
@@ -22,8 +23,8 @@ export interface BuddyModelItem {
   unlocked: boolean;
   /** Display size set by the admin (1 = default). */
   scale?: number;
-  /** Names of the model's own animations the admin turned off. */
-  hiddenClips?: string[];
+  /** The admin's animation settings for this model (walk / run / sit clips, mode per animation). */
+  animConfig?: BuddyAnimConfig;
 }
 
 export interface BuddyModelsState {
@@ -43,12 +44,12 @@ interface SelectedModel {
   url: string;
   name: string;
   scale: number;
-  hiddenClips?: string[];
+  animConfig?: BuddyAnimConfig;
   sharedClipsUrl?: string;
 }
 
-function safeNames(v: unknown): string[] {
-  return Array.isArray(v) ? v.map(String).slice(0, 200) : [];
+function safeConfig(v: unknown): BuddyAnimConfig {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as BuddyAnimConfig) : {};
 }
 function safeSharedUrl(v: unknown): string {
   return typeof v === 'string' && v.startsWith('/buddy/shared-clips.json') ? v : '';
@@ -82,7 +83,7 @@ function loadSelected(): SelectedModel {
         url: parsed.url,
         name: typeof parsed.name === 'string' ? parsed.name : '',
         scale: safeScale(parsed.scale),
-        hiddenClips: safeNames(parsed.hiddenClips),
+        animConfig: safeConfig(parsed.animConfig),
         sharedClipsUrl: safeSharedUrl(parsed.sharedClipsUrl),
       };
     }
@@ -98,7 +99,7 @@ function setSelected(next: SelectedModel): void {
     next.url === current.url &&
     next.scale === current.scale &&
     next.name === current.name &&
-    (next.hiddenClips || []).join('\n') === (current.hiddenClips || []).join('\n') &&
+    JSON.stringify(next.animConfig || {}) === JSON.stringify(current.animConfig || {}) &&
     (next.sharedClipsUrl || '') === (current.sharedClipsUrl || '')
   ) {
     return;
@@ -123,7 +124,7 @@ export function applyBuddyModelsState(state: BuddyModelsState): void {
           url: sel.url,
           name: sel.name,
           scale: safeScale(sel.scale),
-          hiddenClips: safeNames(sel.hiddenClips),
+          animConfig: safeConfig(sel.animConfig),
           sharedClipsUrl,
         }
       : { ...DEFAULT_SELECTED, sharedClipsUrl }
@@ -209,9 +210,11 @@ export function useSelectedBuddyModelScale(): number {
   return scale;
 }
 
-/** Emote settings of the selected model: own animations the admin turned off + shared animations. */
-export function useSelectedBuddyEmoteSettings(): { hiddenClips: string[]; sharedClipsUrl: string } {
-  const pick = (m: SelectedModel) => ({ hiddenClips: m.hiddenClips || [], sharedClipsUrl: m.sharedClipsUrl || '' });
+const EMPTY_CONFIG: BuddyAnimConfig = {};
+
+/** Animation settings of the selected model (admin) + the animations shared with every model. */
+export function useSelectedBuddyEmoteSettings(): { animConfig: BuddyAnimConfig; sharedClipsUrl: string } {
+  const pick = (m: SelectedModel) => ({ animConfig: m.animConfig || EMPTY_CONFIG, sharedClipsUrl: m.sharedClipsUrl || '' });
   const [v, setV] = useState(() => pick(current));
   useEffect(() => {
     const fn = (m: SelectedModel) => setV(pick(m));

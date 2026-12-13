@@ -1,8 +1,8 @@
-import React, { Suspense, lazy, useCallback, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Eye, EyeOff, Play, Share2, Trash2 } from 'lucide-react';
 import { adminApiRequest } from '../lib/api.ts';
 import { useToast } from '../context/ToastContext.tsx';
-import type { MateEmoteMeta } from '../lib/mate/mateClips.ts';
+import type { BuddyAnimConfig, EmoteMode, MateEmoteMeta } from '../lib/mate/mateClips.ts';
 import { DEFAULT_BUDDY_POSE, type BuddyMateHandle } from '../types/buddy.ts';
 
 const LazyMateBuddy3D = lazy(() => import('./MateBuddy3D.tsx'));
@@ -18,26 +18,42 @@ export interface AdminSharedClip {
 
 const btnGhost =
   'px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50';
+const selectCls =
+  'h-7 px-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B141A] text-[11px] font-semibold text-slate-800 dark:text-slate-100 outline-none max-w-full';
+
+const MODE_LABEL: Record<EmoteMode, string> = {
+  random: 'Random + circle',
+  wheel: 'Circle only',
+  off: 'Off',
+};
+const SOURCE_LABEL: Record<MateEmoteMeta['source'], string> = {
+  own: 'Inside this model',
+  shared: 'Shared from other models',
+  base: 'Default library',
+};
 
 /**
- * Admin → Buddy Models → "Animations" of one model.
- * Lists the animations that came INSIDE the model file (catwalk, dances, sitting…). The admin can
- * preview each one, turn it off for this model, or share it with EVERY model (stored once on the
- * server as a compact humanoid clip and played on all models, including Nezuko).
+ * Admin → Buddy Models → "Animations" of one model (the built-in Nezuko too).
+ *  - Which clip she uses to WALK, to RUN (hurry to the message box) and to SIT on the spots.
+ *  - Per animation: Random + circle (plays now and then on its own AND in the animation wheel),
+ *    Circle only (only from the wheel), or Off.
+ *  - "Share with all" copies one of this model's own animations to every model.
+ * Every change is saved right away.
  */
 export function AdminBuddyAnimationsPanel<T>({
   modelId,
   modelUrl,
-  hiddenClips,
+  animConfig,
   sharedClips,
-  onSaveHidden,
+  sharedClipsUrl,
   onData,
 }: {
   modelId: string;
   modelUrl: string;
-  hiddenClips: string[];
+  animConfig: BuddyAnimConfig;
   sharedClips: AdminSharedClip[];
-  onSaveHidden: (names: string[]) => Promise<void>;
+  /** Versioned /buddy/shared-clips.json URL ('' = nothing shared yet). */
+  sharedClipsUrl: string;
   onData: (next: T) => void;
 }) {
   const { showToast } = useToast();
@@ -45,25 +61,36 @@ export function AdminBuddyAnimationsPanel<T>({
   const [emotes, setEmotes] = useState<MateEmoteMeta[] | null>(null);
   const [playing, setPlaying] = useState('');
   const [busy, setBusy] = useState('');
+  const [saved, setSaved] = useState(false);
+  const [cfg, setCfg] = useState<BuddyAnimConfig>(animConfig || {});
+  useEffect(() => setCfg(animConfig || {}), [animConfig]);
 
-  const own = (emotes || []).filter((e) => e.source === 'own');
-  const hidden = new Set(hiddenClips);
   const sharedNames = new Set(sharedClips.filter((c) => c.sourceModelId === modelId).map((c) => c.name.toLowerCase()));
+  const modeOf = (e: MateEmoteMeta): EmoteMode => cfg.modes?.[e.key] || e.mode;
+
+  const save = useCallback(
+    async (next: BuddyAnimConfig) => {
+      setCfg(next);
+      setSaved(false);
+      try {
+        onData(
+          await adminApiRequest<T>(`/khuljasimsim/buddy-anim-config/${encodeURIComponent(modelId)}`, {
+            method: 'PUT',
+            body: JSON.stringify({ config: next }),
+          })
+        );
+        setSaved(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to save animation settings.', 'error');
+      }
+    },
+    [modelId, onData, showToast]
+  );
 
   const play = useCallback((id: string) => {
     setPlaying(id);
     mateRef.current?.applyPose({ ...DEFAULT_BUDDY_POSE }, 'none', `emote:${id}`);
   }, []);
-
-  const toggleHidden = async (name: string) => {
-    const next = hidden.has(name) ? hiddenClips.filter((n) => n !== name) : [...hiddenClips, name];
-    setBusy(`h:${name}`);
-    try {
-      await onSaveHidden(next);
-    } finally {
-      setBusy('');
-    }
-  };
 
   const share = async (e: MateEmoteMeta) => {
     setBusy(`s:${e.id}`);
@@ -83,7 +110,7 @@ export function AdminBuddyAnimationsPanel<T>({
           body: fd,
         })
       );
-      showToast(`"${clip.name}" is now available on every buddy model.`, 'success');
+      showToast(`"${clip.name}" can now be used by every buddy model.`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to share this animation.', 'error');
     } finally {
@@ -91,65 +118,152 @@ export function AdminBuddyAnimationsPanel<T>({
     }
   };
 
+  const all = emotes || [];
+  const moving = all.filter((e) => !e.seated);
+  const seated = all.filter((e) => e.seated);
+  const roleSelect = (
+    role: 'walk' | 'run' | 'sit',
+    label: string,
+    hint: string,
+    defaults: Array<[string, string]>,
+    options: MateEmoteMeta[]
+  ) => (
+    <label className="flex flex-col gap-1 text-[11px] text-slate-600 dark:text-slate-300 min-w-0">
+      <span className="font-semibold">{label}</span>
+      <select
+        className={selectCls}
+        value={cfg[role] || ''}
+        onChange={(ev) => {
+          const v = ev.target.value;
+          const next = { ...cfg, [role]: v || undefined };
+          void save(next);
+          const meta = all.find((m) => m.key === v);
+          if (meta) play(meta.id);
+        }}
+      >
+        {defaults.map(([v, l]) => (
+          <option key={v} value={v}>
+            {l}
+          </option>
+        ))}
+        {options.map((m) => (
+          <option key={m.key} value={m.key}>
+            {m.label} ({m.source === 'own' ? 'own' : m.source === 'shared' ? 'shared' : 'default'})
+          </option>
+        ))}
+      </select>
+      <span className="text-[10px] text-slate-500">{hint}</span>
+    </label>
+  );
+
   return (
     <div className="mt-2 w-full rounded-xl border border-slate-200 dark:border-slate-700 p-3 flex flex-col sm:flex-row gap-3">
       <div className="relative w-full sm:w-[150px] h-[190px] shrink-0 rounded-lg bg-gradient-to-b from-[#cfe9e1] to-[#f6f6f6] dark:from-[#16302a] dark:to-[#0B141A] overflow-hidden">
         <div className="absolute bottom-2 left-1/2 -translate-x-1/2" style={{ width: 120, height: 156 }}>
           <Suspense fallback={null}>
-            <LazyMateBuddy3D ref={mateRef} modelUrl={modelUrl} onEmotes={(list) => setEmotes(list)} />
+            <LazyMateBuddy3D
+              ref={mateRef}
+              modelUrl={modelUrl}
+              sharedClipsUrl={sharedClipsUrl || undefined}
+              onEmotes={(list) => setEmotes(list)}
+            />
           </Suspense>
         </div>
       </div>
-      <div className="flex-1 min-w-0 space-y-1.5">
-        <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">Animations inside this model</p>
+      <div className="flex-1 min-w-0 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">Animation settings</p>
+          {saved && (
+            <span className="text-[10px] text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1">
+              <Check className="w-3 h-3" /> Saved
+            </span>
+          )}
+        </div>
         {emotes === null && <p className="text-[11px] text-slate-500">Reading the model's animations…</p>}
-        {emotes !== null && own.length === 0 && (
-          <p className="text-[11px] text-slate-500">
-            This model has no animations of its own — it uses the shared animation library.
-          </p>
+        {emotes !== null && (
+          <div className="grid gap-2 sm:grid-cols-3">
+            {roleSelect('walk', 'Walking', 'Used whenever she walks around.', [['', 'Default walk']], moving)}
+            {roleSelect(
+              'run',
+              'Running (hurry)',
+              'When she hurries, e.g. to the message box.',
+              [['', 'Default (brisk walk, no run)']],
+              moving
+            )}
+            {roleSelect(
+              'sit',
+              'Sitting on spots',
+              'Message box, tab bar, titles, search boxes, Edit / Share.',
+              [
+                ['', `Auto (${seated.find((m) => m.source === 'own') ? "this model's own sitting" : 'default sit'})`],
+                ['lib', 'Default sit'],
+              ],
+              [...seated, ...moving.filter((m) => m.source === 'own')]
+            )}
+          </div>
         )}
-        {own.map((e, i) => {
-          const off = hidden.has(e.label);
-          const isShared = sharedNames.has(e.label.toLowerCase());
+        {(['own', 'shared', 'base'] as const).map((src) => {
+          const rows = all.filter((e) => e.source === src);
+          if (!rows.length) return null;
           return (
-            <div key={e.id} className="flex flex-wrap items-center gap-1.5 text-xs">
-              <span className="w-5 text-right tabular-nums text-slate-400">{i + 1}</span>
-              <span className={`flex-1 min-w-[110px] truncate ${off ? 'line-through text-slate-400' : 'text-slate-800 dark:text-slate-100'}`}>
-                {e.label}
-                <span className="ml-1 text-[10px] text-slate-500">
-                  {e.duration.toFixed(1)}s{e.seated ? ' · sitting' : ''}
-                  {e.move > 0 ? ' · moves' : ''}
-                </span>
-              </span>
-              <button type="button" className={btnGhost} onClick={() => play(e.id)} title="Preview">
-                <Play className={`w-3 h-3 ${playing === e.id ? 'text-[#00A884]' : ''}`} />
-              </button>
-              <button
-                type="button"
-                className={btnGhost}
-                disabled={busy !== ''}
-                onClick={() => void toggleHidden(e.label)}
-                title={off ? 'Turn this animation back on for this model' : 'Turn this animation off for this model'}
-              >
-                {off ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                {off ? 'Off' : 'On'}
-              </button>
-              <button
-                type="button"
-                className={btnGhost}
-                disabled={busy !== ''}
-                onClick={() => void share(e)}
-                title="Let every buddy model use this animation"
-              >
-                {isShared ? <Check className="w-3 h-3 text-[#00A884]" /> : <Share2 className="w-3 h-3" />}
-                {isShared ? 'Shared' : busy === `s:${e.id}` ? 'Sharing…' : 'Share with all'}
-              </button>
+            <div key={src} className="space-y-1">
+              <p className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">{SOURCE_LABEL[src]}</p>
+              {rows.map((e, i) => {
+                const mode = modeOf(e);
+                const isShared = src === 'own' && sharedNames.has(e.label.toLowerCase());
+                return (
+                  <div key={e.id} className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="w-5 text-right tabular-nums text-slate-400">{i + 1}</span>
+                    <span
+                      className={`flex-1 min-w-[110px] truncate ${
+                        mode === 'off' ? 'line-through text-slate-400' : 'text-slate-800 dark:text-slate-100'
+                      }`}
+                    >
+                      {e.label}
+                      <span className="ml-1 text-[10px] text-slate-500">
+                        {e.duration.toFixed(1)}s{e.seated ? ' · sitting' : ''}
+                        {e.move > 0 ? ' · moves' : ''}
+                      </span>
+                    </span>
+                    <button type="button" className={btnGhost} onClick={() => play(e.id)} title="Preview">
+                      <Play className={`w-3 h-3 ${playing === e.id ? 'text-[#00A884]' : ''}`} />
+                    </button>
+                    <select
+                      className={selectCls}
+                      value={mode}
+                      aria-label={`${e.label} mode`}
+                      onChange={(ev) =>
+                        void save({ ...cfg, modes: { ...(cfg.modes || {}), [e.key]: ev.target.value as EmoteMode } })
+                      }
+                    >
+                      {(Object.keys(MODE_LABEL) as EmoteMode[]).map((m) => (
+                        <option key={m} value={m}>
+                          {MODE_LABEL[m]}
+                        </option>
+                      ))}
+                    </select>
+                    {src === 'own' && (
+                      <button
+                        type="button"
+                        className={btnGhost}
+                        disabled={busy !== ''}
+                        onClick={() => void share(e)}
+                        title="Let every buddy model use this animation"
+                      >
+                        {isShared ? <Check className="w-3 h-3 text-[#00A884]" /> : <Share2 className="w-3 h-3" />}
+                        {isShared ? 'Shared' : busy === `s:${e.id}` ? 'Sharing…' : 'Share with all'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           );
         })}
         <p className="text-[10px] text-slate-500 pt-1">
-          "On" animations play now and then on their own (random rotation) and appear in the user's animation wheel
-          (long-press the buddy, or triple-click on PC). "Share with all" makes one available on every model.
+          <b>Random + circle</b>: plays now and then on its own and is in the user's animation circle (long-press the
+          buddy, or triple-click on PC). <b>Circle only</b>: only when the user picks it in the circle. <b>Share with
+          all</b>: every model can use it (then pick it here for that model, e.g. as Running).
         </p>
       </div>
     </div>

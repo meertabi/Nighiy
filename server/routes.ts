@@ -152,6 +152,7 @@ import {
   redeemBuddyCode,
   selectUserBuddyModel,
   adminShareBuddyClip,
+  adminSaveAnimConfig,
   adminUpdateSharedClip,
   adminDeleteSharedClip,
 } from './buddyModels.ts';
@@ -7418,6 +7419,16 @@ export function createApiRouter(): express.Router {
       }
     }
   );
+
+  // Per-model animation settings (walk / run / sit clips + Random / Circle only / Off per animation).
+  router.put('/khuljasimsim/buddy-anim-config/:id', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      res.json(await adminSaveAnimConfig(String(req.params.id || ''), body.config));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save animation settings.' });
+    }
+  });
 
   router.patch('/khuljasimsim/buddy-shared-clips/:id', requireAdmin, async (req: AuthedRequest, res) => {
     try {

@@ -136,6 +136,7 @@ export function IosYouTab({
               <div className="flex items-center justify-center gap-2.5 pt-1">
                 <button
                   type="button"
+                  data-buddy-perch="me-edit"
                   onClick={() => onSetInProfileEditView(true)}
                   className="px-5 py-2 rounded-full ios-glass-btn text-sm font-semibold text-slate-900 dark:text-white inline-flex items-center gap-2 active:scale-95 transition-transform min-h-[40px]"
                 >
@@ -145,6 +146,7 @@ export function IosYouTab({
                 {inviteUrl && (
                   <button
                     type="button"
+                    data-buddy-perch="me-share"
                     onClick={onShareProfile}
                     className="px-5 py-2 rounded-full ios-glass-btn text-sm font-semibold text-slate-900 dark:text-white inline-flex items-center gap-2 active:scale-95 transition-transform min-h-[40px]"
                   >

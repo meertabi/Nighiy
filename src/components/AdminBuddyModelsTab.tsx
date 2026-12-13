@@ -4,6 +4,7 @@ import { adminApiRequest } from '../lib/api.ts';
 import { checkMateModel, optimizeModelFile } from '../lib/mate/optimizeModel.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import { AdminBuddyAnimationsPanel, AdminSharedClipsList, type AdminSharedClip } from './AdminBuddyAnimationsPanel.tsx';
+import type { BuddyAnimConfig } from '../lib/mate/mateClips.ts';
 
 // Live preview of the picked model (lazy: the 3D engine loads only when the admin picks a file).
 const LazyMateBuddy3D = lazy(() => import('./MateBuddy3D.tsx'));
@@ -24,6 +25,7 @@ interface AdminBuddyModel {
   sortOrder: number;
   scale?: number;
   hiddenClips?: string[];
+  animConfig?: BuddyAnimConfig;
   url: string;
   createdAt: string;
   updatedAt: string;
@@ -43,10 +45,11 @@ interface AdminBuddyCode {
 }
 
 interface AdminBuddyPayload {
-  builtin: { id: string; name: string; sizeBytes: number };
+  builtin: { id: string; name: string; sizeBytes: number; url?: string; animConfig?: BuddyAnimConfig };
   models: AdminBuddyModel[];
   codes: AdminBuddyCode[];
   sharedClips?: AdminSharedClip[];
+  sharedClipsUrl?: string;
 }
 
 function fmtSize(bytes: number): string {
@@ -163,6 +166,10 @@ export function AdminBuddyModelsTab() {
       if (file) fd.append('glb', file);
       else fd.append('sourceUrl', sourceUrl.trim());
       const next = await adminApiRequest<AdminBuddyPayload>('/khuljasimsim/buddy-models', { method: 'POST', body: fd });
+      // Open the new model's animation settings right away.
+      const before = new Set((data?.models || []).map((x) => x.id));
+      const added = next.models.find((x) => !before.has(x.id));
+      if (added) setAnimModelId(added.id);
       setData(next);
       setName('');
       setDescription('');
@@ -299,7 +306,28 @@ export function AdminBuddyModelsTab() {
             <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#00A884]/15 text-[#00A884]">
               Default · Free for all
             </span>
+            <button
+              type="button"
+              className={btnGhost}
+              onClick={() => setAnimModelId((cur) => (cur === 'neziko' ? null : 'neziko'))}
+              title="Animations of Nezuko: walking / running / sitting clips, random or circle only"
+            >
+              <Film className="w-3.5 h-3.5" /> Animations
+            </button>
           </div>
+          {animModelId === 'neziko' && (
+            <div className="px-4 pb-3">
+              <AdminBuddyAnimationsPanel<AdminBuddyPayload>
+                key={`neziko|${data?.sharedClipsUrl || ''}`}
+                modelId="neziko"
+                modelUrl={data?.builtin.url || '/buddy/neziko.glb'}
+                animConfig={data?.builtin.animConfig || {}}
+                sharedClips={data?.sharedClips || []}
+                sharedClipsUrl={data?.sharedClipsUrl || ''}
+                onData={setData}
+              />
+            </div>
+          )}
           {(data?.models || []).map((m) => (
             <div key={m.id} className="px-4 py-3 flex flex-wrap items-center gap-3 text-sm">
               <span className="flex-1 min-w-[180px]">
@@ -368,12 +396,12 @@ export function AdminBuddyModelsTab() {
               </button>
               {animModelId === m.id && (
                 <AdminBuddyAnimationsPanel<AdminBuddyPayload>
-                  key={m.url}
+                  key={`${m.url}|${data?.sharedClipsUrl || ''}`}
                   modelId={m.id}
                   modelUrl={m.url}
-                  hiddenClips={m.hiddenClips || []}
+                  animConfig={m.animConfig || {}}
                   sharedClips={data?.sharedClips || []}
-                  onSaveHidden={(names) => patchModel(m.id, { hiddenClips: JSON.stringify(names) })}
+                  sharedClipsUrl={data?.sharedClipsUrl || ''}
                   onData={setData}
                 />
               )}

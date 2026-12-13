@@ -17,6 +17,9 @@ import {
   bindMateClip,
   loadMateClips,
   loadSharedEmoteClips,
+  defaultEmoteMode,
+  emoteKey,
+  type BuddyAnimConfig,
   type MateClipData,
   type MateEmoteMeta,
 } from '../lib/mate/mateClips.ts';
@@ -29,14 +32,23 @@ export interface MateBuddy3DProps {
   onReady?: (report: GlbModelReport) => void;
   onFallbackRequired?: (reason: string) => void;
   className?: string;
-  /** Use the animations embedded in the model file (default true; off for the built-in Nezuko). */
+  /** Use the animations embedded in the model file (default true). */
   useOwnClips?: boolean;
-  /** Names of the model's own animations the admin turned off. */
-  hiddenClips?: string[];
+  /** The admin's animation settings for this model (walk / run / sit clips, mode per animation). */
+  animConfig?: BuddyAnimConfig;
   /** Animations the admin shared with every model (/buddy/shared-clips.json?v=…). */
   sharedClipsUrl?: string;
-  /** Full emote list (own → shared → base) once known; play one with behavior `emote:<id>`. */
-  onEmotes?: (emotes: MateEmoteMeta[]) => void;
+  /**
+   * Emote list (own → shared → base, 'off' ones left out) once known; play one with behavior
+   * `emote:<id>`. `roles` = forward speed (sprite heights / s) of the chosen walk / run clips.
+   */
+  onEmotes?: (emotes: MateEmoteMeta[], roles: MateRoleInfo) => void;
+}
+
+/** Forward speed of the walk / run clips the admin picked for this model (0 = default clip). */
+export interface MateRoleInfo {
+  walkMove: number;
+  runMove: number;
 }
 
 /** Base emotes from the shared library that every model can do (shown in the emote wheel). */
@@ -208,7 +220,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
     onFallbackRequired,
     className = '',
     useOwnClips = true,
-    hiddenClips,
+    animConfig,
     sharedClipsUrl = '',
     onEmotes,
   },
@@ -237,13 +249,13 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
   onFallbackRef.current = onFallbackRequired;
   const onEmotesRef = useRef(onEmotes);
   onEmotesRef.current = onEmotes;
-  const emoteOptsRef = useRef({ useOwnClips, hiddenClips: hiddenClips || [], sharedClipsUrl });
-  emoteOptsRef.current = { useOwnClips, hiddenClips: hiddenClips || [], sharedClipsUrl };
+  const emoteOptsRef = useRef({ useOwnClips, animConfig: animConfig || {}, sharedClipsUrl });
+  emoteOptsRef.current = { useOwnClips, animConfig: animConfig || {}, sharedClipsUrl };
   const refreshEmotesRef = useRef<(() => void) | null>(null);
-  const hiddenKey = (hiddenClips || []).join('\n');
+  const configKey = JSON.stringify(animConfig || {});
   useEffect(() => {
     refreshEmotesRef.current?.();
-  }, [sharedClipsUrl, hiddenKey, useOwnClips]);
+  }, [sharedClipsUrl, configKey, useOwnClips]);
   const lastBadgeRef = useRef<BadgeMode>('none');
 
   const syncBadges = (badgeMode: BadgeMode) => {
@@ -427,6 +439,8 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
     let idleSwitchAt = 0;
     let excitedClip = 'danceHipHop';
     let perched = false;
+    // Clips the admin chose for walking / hurrying / sitting on this model ('' = default library).
+    const roles = { walk: '', run: '', sit: '', walkMove: 0, runMove: 0 };
     const PERCH_KEEP = new Set(['wave', 'curious', 'emotion', 'pet', 'excited', 'secret', 'yawn']);
 
     const choose = (behavior: string, pose: BuddyPose, badge: BadgeMode, now: number, sitEmote = ''): ClipChoice => {
@@ -438,24 +452,27 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       if (sitEmote && (behavior === 'ledgeSit' || behavior === 'sit') && clipData?.has(sitEmote)) {
         return { id: sitEmote, loop: true, speed: 1, fade: 0.45 };
       }
+      const has = (id: string) => Boolean(id && clipData?.has(id));
       switch (behavior) {
         case 'walk':
         case 'edgePeek':
-          return { id: 'walk', loop: true, speed: 1, fade: 0.25 };
+          return { id: has(roles.walk) ? roles.walk : 'walk', loop: true, speed: 1, fade: 0.25 };
         case 'approachComposer':
-          return { id: 'walk', loop: true, speed: 1.45, fade: 0.2 };
         case 'run':
-          // No run clip on purpose (it looked wrong on many models) — a quick walk instead.
-          return { id: 'walk', loop: true, speed: 1.6, fade: 0.2 };
+          // The admin's run clip if set; else a brisk walk (the default library has no run on purpose).
+          if (has(roles.run)) return { id: roles.run, loop: true, speed: 1, fade: 0.2 };
+          if (has(roles.walk)) return { id: roles.walk, loop: true, speed: 1.3, fade: 0.2 };
+          return { id: 'walk', loop: true, speed: behavior === 'run' ? 1.6 : 1.45, fade: 0.2 };
         case 'climb':
         case 'jump':
         case 'hopDown':
           return { id: 'jump', loop: false, speed: behavior === 'climb' ? 1.35 : 1, fade: 0.12 };
         case 'sit':
         case 'ledgeSit':
+          if (has(roles.sit)) return { id: roles.sit, loop: true, speed: 1, fade: 0.4 };
           return { id: 'sitIdle', loop: true, speed: badge === 'music' ? 1.6 : 1, fade: 0.35 };
         case 'sleep':
-          return { id: 'sitIdle', loop: true, speed: 0.3, fade: 0.6 };
+          return { id: has(roles.sit) ? roles.sit : 'sitIdle', loop: true, speed: 0.3, fade: 0.6 };
         case 'yawn':
           return { id: 'stretch', loop: false, speed: 1, fade: 0.3 };
         case 'wave':
@@ -538,6 +555,16 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       } else if ((behavior === 'ledgeSit' || behavior === 'sit') && !sitEmote) {
         const c = choose(behavior, pose, badge, now);
         if (current) current.action.timeScale = c.speed;
+      }
+      // Walk / run clips picked by the admin: match the steps to the real on-screen speed (no sliding).
+      if (current && (current.choice.id === roles.walk || current.choice.id === roles.run) && renderer) {
+        const mv = current.choice.id === roles.run ? roles.runMove : roles.walkMove;
+        const px = Math.hypot(pose.velX || 0, pose.velY || 0);
+        const spriteH = renderer.domElement.clientHeight || 124;
+        if (mv > 0.02 && px > 8) {
+          const want = THREE.MathUtils.clamp(px / (mv * spriteH), 0.6, 1.8);
+          current.action.timeScale += (want - current.action.timeScale) * Math.min(1, dt * 4);
+        }
       }
 
       // Undo last frame's procedural layers, then let the mixer write the clip pose.
@@ -768,38 +795,52 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
             loadSharedEmoteClips(opts.sharedClipsUrl),
           ]).then(([own, shared]) => {
             if (disposed || job !== emoteJob || !clipData) return;
-            const list: MateEmoteMeta[] = [];
-            const hidden = new Set(emoteOptsRef.current.hiddenClips);
-            // No running on the buddy (walk only) — run / sprint clips are never offered.
-            const NO_RUN = /\b(run|running|sprint)\b/i;
+            const cfg = emoteOptsRef.current.animConfig;
+            const all: MateEmoteMeta[] = [];
+            const add = (m: Omit<MateEmoteMeta, 'key' | 'mode' | 'random'>) => {
+              const key = emoteKey(m.source, m.id, m.label);
+              const mode = cfg.modes?.[key] || defaultEmoteMode(m.source, m.label);
+              all.push({ ...m, key, mode: mode === 'off' ? 'off' : mode, random: mode === 'random' });
+            };
             own.forEach((c) => {
               clipData!.set(c.data.id, c.data);
-              if (hidden.has(c.name) || NO_RUN.test(c.name)) return;
-              list.push({
+              add({
                 id: c.data.id,
                 label: c.name,
                 duration: c.data.duration,
                 seated: c.seated,
                 move: moveFor(c.name, c.moveH),
                 source: 'own',
-                random: !/\bjog/i.test(c.name),
               });
             });
-            const ownNames = new Set(own.map((c) => c.name.toLowerCase()));
             shared.forEach(({ data, meta }) => {
-              // The model that shared it already has this animation as its own.
-              if (ownNames.has(meta.label.toLowerCase()) || NO_RUN.test(meta.label)) return;
+              // The model that shared it already has this exact animation as its own.
+              if (own.some((c) => c.name === meta.label && Math.abs(c.data.duration - meta.duration) < 0.06)) return;
               clipData!.set(data.id, data);
               const { moveH, ...rest } = meta;
-              list.push({ ...rest, move: moveFor(rest.label, moveH) });
+              add({ ...rest, move: moveFor(rest.label, moveH) });
             });
             BASE_EMOTES.forEach(([id, label]) => {
               const d = clipData!.get(id);
-              if (d) list.push({ id, label, duration: d.duration, seated: false, move: 0, source: 'base', random: false });
+              if (d) add({ id, label, duration: d.duration, seated: false, move: 0, source: 'base' });
             });
+            // Walk / run / sit clips (config stores keys; '' = default, sit '' = Auto).
+            const byKey = (key: string | undefined) => (key ? all.find((m) => m.key === key) : undefined);
+            const walk = byKey(cfg.walk);
+            const run = byKey(cfg.run);
+            const sitAuto = !cfg.sit ? all.find((m) => m.source === 'own' && m.seated && m.mode !== 'off') : undefined;
+            const sit = cfg.sit === 'lib' ? undefined : byKey(cfg.sit) || sitAuto;
+            roles.walk = walk?.id || '';
+            roles.run = run?.id || '';
+            roles.sit = sit?.id || '';
+            // Speed of a walk clip that walks on the spot: a calm default stroll.
+            roles.walkMove = walk ? walk.move || 0.3 : 0;
+            roles.runMove = run ? Math.max(run.move, 0.45) : 0;
+            lastBehavior = ''; // re-pick the current clip with the new settings
+            const list = all.filter((m) => m.mode !== 'off');
             emoteMeta.clear();
             list.forEach((m) => emoteMeta.set(m.id, m));
-            onEmotesRef.current?.(list);
+            onEmotesRef.current?.(list, { walkMove: roles.walkMove, runMove: roles.runMove });
           });
         };
         refreshEmotesRef.current = refreshEmotes;

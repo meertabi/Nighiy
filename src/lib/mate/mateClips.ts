@@ -23,9 +23,47 @@ export interface PackedClip {
   h: [string, string] | null; // hips translation [idx, Int16 mm]
 }
 
+/**
+ * How one animation is used on a model (admin → Buddy Models → Animations):
+ *  - random: plays now and then on its own (shuffled rotation) AND is in the animation wheel
+ *  - wheel:  only when the user picks it in the animation wheel
+ *  - off:    never used on this model
+ */
+export type EmoteMode = 'random' | 'wheel' | 'off';
+
+/**
+ * Per-model animation settings saved by the admin. Clip keys: `own:<name>` (the model's own
+ * animation), `x:<sharedId>` (shared with every model), or a base library id (e.g. `wave`).
+ */
+export interface BuddyAnimConfig {
+  /** Clip used for walking ('' = the default walk). */
+  walk?: string;
+  /** Clip used when she hurries, e.g. to the message box ('' = a brisk default walk, no run). */
+  run?: string;
+  /** Clip used when sitting on a spot ('' = Auto: the model's own sitting animation if it has one; 'lib' = default sit). */
+  sit?: string;
+  /** Mode per clip key; clips not listed use their default mode. */
+  modes?: Record<string, EmoteMode>;
+}
+
+/** Default mode of an animation that the admin has not configured yet. */
+export function defaultEmoteMode(source: 'own' | 'shared' | 'base', label: string): EmoteMode {
+  if (source !== 'own') return 'wheel';
+  return /\b(run|running|jog|sprint)\b/i.test(label) ? 'wheel' : 'random';
+}
+
+/** Stable key of an animation for BuddyAnimConfig (own clips by name, so re-reading the file keeps settings). */
+export function emoteKey(source: 'own' | 'shared' | 'base', id: string, label: string): string {
+  return source === 'own' ? `own:${label}` : id;
+}
+
 /** A model's own animation (or one the admin shared with every model), with its play hints. */
 export interface MateEmoteMeta {
   id: string;
+  /** Settings key (see emoteKey). */
+  key: string;
+  /** How this model uses it (never 'off' in lists given to the buddy). */
+  mode: EmoteMode;
   label: string;
   duration: number;
   /** The clip is a sitting animation (hips low) — used while sitting on a perch. */
@@ -154,12 +192,11 @@ export function packMateClip(data: MateClipData): PackedClip {
   return { d: data.duration, n, hy: data.restHipsY || 1, b, h };
 }
 
-const sharedPromises = new Map<string, Promise<Array<{ data: MateClipData; meta: Omit<MateEmoteMeta, 'move'> & { moveH: number } }>>>();
+type SharedEmoteMeta = Omit<MateEmoteMeta, 'move' | 'key' | 'mode' | 'random'> & { moveH: number };
+const sharedPromises = new Map<string, Promise<Array<{ data: MateClipData; meta: SharedEmoteMeta }>>>();
 
 /** Animations the admin shared with every model (/buddy/shared-clips.json?v=…). Never throws. */
-export function loadSharedEmoteClips(
-  url: string
-): Promise<Array<{ data: MateClipData; meta: Omit<MateEmoteMeta, 'move'> & { moveH: number } }>> {
+export function loadSharedEmoteClips(url: string): Promise<Array<{ data: MateClipData; meta: SharedEmoteMeta }>> {
   if (!url) return Promise.resolve([]);
   let p = sharedPromises.get(url);
   if (p) return p;
@@ -178,7 +215,6 @@ export function loadSharedEmoteClips(
             seated: Boolean(c.seated),
             moveH: Number(c.moveH) || 0,
             source: 'shared' as const,
-            random: !/\b(run|jog|sprint)/i.test(String(c.name || '')),
           },
         };
       });

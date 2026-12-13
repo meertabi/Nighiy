@@ -4128,7 +4128,10 @@ export function ChatWorkspace({
                 className="flex-1 overflow-y-auto p2p-scroll pb-24 md:pb-4"
               >
                 <div className="px-4 pt-1 pb-3 space-y-3">
-                  <h1 className="text-[32px] leading-tight font-display font-bold tracking-tight text-slate-900 dark:text-white">
+                  <h1
+                    data-buddy-perch="calls-title"
+                    className="text-[32px] leading-tight font-display font-bold tracking-tight text-slate-900 dark:text-white"
+                  >
                     Calls
                   </h1>
                   <div className="relative">
@@ -4138,6 +4141,7 @@ export function ChatWorkspace({
                       value={convSearch}
                       onChange={(e) => setConvSearch(e.target.value)}
                       placeholder="Search call history..."
+                      data-buddy-perch="calls-search"
                       className="w-full pl-10 pr-8 py-2 text-sm rounded-full bg-black/[0.06] dark:bg-zinc-900 text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#21C063]"
                     />
                     {convSearch && (

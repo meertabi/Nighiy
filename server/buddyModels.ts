@@ -75,6 +75,44 @@ export interface BuddySharedClipRow {
 
 const MAX_SHARED_CLIP_BYTES = 1_500_000;
 
+/**
+ * Per-model animation settings (admin → Buddy Models → Animations). Same shape as the client's
+ * BuddyAnimConfig: walk / run / sit clip keys + a mode per clip key ('random' | 'wheel' | 'off').
+ */
+export interface BuddyAnimConfig {
+  walk?: string;
+  run?: string;
+  sit?: string;
+  modes?: Record<string, 'random' | 'wheel' | 'off'>;
+}
+
+function cleanAnimConfig(raw: unknown): BuddyAnimConfig {
+  let v: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      v = JSON.parse(raw || '{}');
+    } catch {
+      v = {};
+    }
+  }
+  const out: BuddyAnimConfig = {};
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
+  const o = v as Record<string, unknown>;
+  for (const role of ['walk', 'run', 'sit'] as const) {
+    if (typeof o[role] === 'string' && o[role]) out[role] = String(o[role]).slice(0, 80);
+  }
+  if (o.modes && typeof o.modes === 'object' && !Array.isArray(o.modes)) {
+    const modes: Record<string, 'random' | 'wheel' | 'off'> = {};
+    Object.entries(o.modes as Record<string, unknown>)
+      .slice(0, 300)
+      .forEach(([k, m]) => {
+        if (k && k.length <= 80 && (m === 'random' || m === 'wheel' || m === 'off')) modes[k] = m;
+      });
+    out.modes = modes;
+  }
+  return out;
+}
+
 function parseNameList(raw: unknown): string[] {
   let list: unknown = raw;
   if (typeof raw === 'string') {
@@ -110,8 +148,10 @@ export interface PublicBuddyModel {
   isFree: boolean;
   unlocked: boolean;
   scale: number;
-  /** Names of the model's own animations the admin turned off. */
+  /** Names of the model's own animations the admin turned off (older setting, also merged into animConfig). */
   hiddenClips: string[];
+  /** The admin's animation settings for this model. */
+  animConfig: BuddyAnimConfig;
 }
 
 // ---------------------------------------------------------------------------
@@ -174,6 +214,13 @@ try {
   // column already exists
 }
 db.exec(`
+  CREATE TABLE IF NOT EXISTS buddy_anim_configs (
+    model_id TEXT PRIMARY KEY,
+    config TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+  );
+`);
+db.exec(`
   CREATE TABLE IF NOT EXISTS buddy_shared_clips (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -214,6 +261,11 @@ async function ensurePgTables(): Promise<void> {
   await pgDb.execute(sql.raw('ALTER TABLE buddy_models ADD COLUMN IF NOT EXISTS scale real NOT NULL DEFAULT 1'));
   await pgDb.execute(
     sql.raw("ALTER TABLE buddy_models ADD COLUMN IF NOT EXISTS hidden_clips text NOT NULL DEFAULT '[]'")
+  );
+  await pgDb.execute(
+    sql.raw(`CREATE TABLE IF NOT EXISTS buddy_anim_configs (
+      model_id text PRIMARY KEY, config text NOT NULL DEFAULT '{}', updated_at text NOT NULL
+    );`)
   );
   await pgDb.execute(
     sql.raw(`CREATE TABLE IF NOT EXISTS buddy_shared_clips (
@@ -260,13 +312,20 @@ export function ensureBuddyHydrated(): Promise<void> {
   if (!hydratePromise) {
     hydratePromise = (async () => {
       await ensurePgTables();
-      const [models, codes, redemptions, users, sharedClips] = await Promise.all([
+      const [models, codes, redemptions, users, sharedClips, animConfigs] = await Promise.all([
         pgSelect('SELECT * FROM buddy_models'),
         pgSelect('SELECT * FROM buddy_redeem_codes'),
         pgSelect('SELECT * FROM buddy_code_redemptions'),
         pgSelect('SELECT * FROM buddy_user_models'),
         pgSelect('SELECT * FROM buddy_shared_clips'),
+        pgSelect('SELECT * FROM buddy_anim_configs'),
       ]);
+      const insCfg = db.prepare(
+        'INSERT OR REPLACE INTO buddy_anim_configs (model_id, config, updated_at) VALUES (?, ?, ?)'
+      );
+      for (const r of animConfigs) {
+        insCfg.run(String(r.model_id), JSON.stringify(cleanAnimConfig(r.config)), String(r.updated_at));
+      }
       const insClip = db.prepare(
         `INSERT OR REPLACE INTO buddy_shared_clips (id, name, source_model_id, data, size_bytes, enabled, sort_order, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -454,6 +513,7 @@ export function getUserBuddyState(userId: string): {
       isFree: true,
       unlocked: true,
       hiddenClips: [],
+      animConfig: getAnimConfig(BUILTIN_MODEL_ID),
     },
   ];
   for (const r of listModelRows()) {
@@ -473,6 +533,7 @@ export function getUserBuddyState(userId: string): {
       unlocked: true,
       scale: clampScale(r.scale),
       hiddenClips: parseNameList(r.hidden_clips),
+      animConfig: getAnimConfig(r.id, r.hidden_clips),
     });
   }
   const selectedOk = models.find((m) => m.id === selected && m.unlocked);
@@ -575,6 +636,7 @@ export function adminListBuddy() {
     sortOrder: Number(r.sort_order || 0),
     scale: clampScale(r.scale),
     hiddenClips: parseNameList(r.hidden_clips),
+    animConfig: getAnimConfig(r.id, r.hidden_clips),
     url: modelFileUrl(r),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -611,10 +673,11 @@ export function adminListBuddy() {
     };
   });
   return {
-    builtin: { ...BUILTIN_MODEL, isDefault: true, isFree: true },
+    builtin: { ...BUILTIN_MODEL, isDefault: true, isFree: true, animConfig: getAnimConfig(BUILTIN_MODEL_ID) },
     models,
     codes,
     sharedClips,
+    sharedClipsUrl: sharedClipsVersion() ? `/buddy/shared-clips.json?v=${sharedClipsVersion()}` : '',
   };
 }
 
@@ -746,9 +809,11 @@ export async function adminDeleteBuddyModel(id: string) {
   await ensureBuddyHydrated();
   db.prepare('DELETE FROM buddy_models WHERE id = ?').run(id);
   db.prepare('DELETE FROM buddy_model_assets WHERE id = ?').run(id);
+  db.prepare('DELETE FROM buddy_anim_configs WHERE model_id = ?').run(id);
   cloudBg(async () => {
     await pgDb!.execute(sql`DELETE FROM buddy_models WHERE id = ${id}`);
     await pgDb!.execute(sql`DELETE FROM buddy_model_assets WHERE id = ${id}`);
+    await pgDb!.execute(sql`DELETE FROM buddy_anim_configs WHERE model_id = ${id}`);
   });
   return adminListBuddy();
 }
@@ -795,6 +860,49 @@ export async function adminDeleteBuddyCode(id: string) {
   await ensureBuddyHydrated();
   db.prepare('DELETE FROM buddy_redeem_codes WHERE id = ?').run(id);
   cloudBg(() => pgDb!.execute(sql`DELETE FROM buddy_redeem_codes WHERE id = ${id}`));
+  return adminListBuddy();
+}
+
+// ---------------------------------------------------------------------------
+// Per-model animation settings (works for the built-in Nezuko too).
+// ---------------------------------------------------------------------------
+function getAnimConfig(modelId: string, legacyHidden?: string): BuddyAnimConfig {
+  const row = db.prepare('SELECT config FROM buddy_anim_configs WHERE model_id = ?').get(modelId) as
+    | { config: string }
+    | undefined;
+  const cfg = cleanAnimConfig(row?.config || '{}');
+  // Animations turned off with the older On/Off switch.
+  const hidden = parseNameList(legacyHidden || '[]');
+  if (hidden.length) {
+    cfg.modes = { ...(cfg.modes || {}) };
+    hidden.forEach((name) => {
+      if (!cfg.modes![`own:${name}`]) cfg.modes![`own:${name}`] = 'off';
+    });
+  }
+  return cfg;
+}
+
+export async function adminSaveAnimConfig(modelId: string, raw: unknown) {
+  await ensureBuddyHydrated();
+  const id = String(modelId || '').slice(0, 60);
+  if (id !== BUILTIN_MODEL_ID && !db.prepare('SELECT 1 AS x FROM buddy_models WHERE id = ?').get(id)) {
+    throw new Error('Model not found.');
+  }
+  const config = JSON.stringify(cleanAnimConfig(raw));
+  const now = nowIso();
+  db.prepare(
+    `INSERT INTO buddy_anim_configs (model_id, config, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(model_id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at`
+  ).run(id, config, now);
+  // The full settings now include the old On/Off list.
+  if (id !== BUILTIN_MODEL_ID) {
+    db.prepare("UPDATE buddy_models SET hidden_clips = '[]' WHERE id = ?").run(id);
+    pgUpsertModel(id);
+  }
+  cloudBg(() =>
+    pgDb!.execute(sql`INSERT INTO buddy_anim_configs (model_id, config, updated_at) VALUES (${id}, ${config}, ${now})
+      ON CONFLICT (model_id) DO UPDATE SET config = EXCLUDED.config, updated_at = EXCLUDED.updated_at`)
+  );
   return adminListBuddy();
 }
 
