@@ -9,12 +9,50 @@ import {
   clearCustomEngineKeyCooldowns,
   getCustomEngine,
 } from './customEngines.ts';
+import { cleanProviderErrorText, looksLikeEdgeBlock } from './ownKeyRelay.ts';
 
 export class CustomEngineFatalError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'CustomEngineFatalError';
   }
+}
+
+// --------------------------------------------------------------------------
+// Transport hook: lets a virtual engine (a user's own API key) send its HTTPS requests through
+// the user's own device when the provider blocks cloud servers (see ownKeyRelay.ts).
+// --------------------------------------------------------------------------
+export type EngineFetch = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal }
+) => Promise<Response>;
+export interface EngineTransport {
+  /** true → requests go through the user's device (no streaming, longer timeout). */
+  relayed: boolean;
+  fetch: EngineFetch;
+  /** Direct request hit a firewall block page → switch this engine to the device transport. */
+  onDirectBlocked?: () => boolean;
+}
+const transportResolvers: Array<{ prefix: string; resolve: (engine: CustomEngine) => EngineTransport | null }> = [];
+export function registerEngineTransport(
+  prefix: string,
+  resolve: (engine: CustomEngine) => EngineTransport | null
+): void {
+  transportResolvers.push({ prefix, resolve });
+}
+const directTransport: EngineTransport = { relayed: false, fetch: (url, init) => fetch(url, init) };
+function transportFor(engine: CustomEngine): EngineTransport {
+  for (const r of transportResolvers) {
+    if (engine.id.startsWith(r.prefix)) {
+      const t = r.resolve(engine);
+      if (t) return t;
+    }
+  }
+  return directTransport;
+}
+function isEdgeBlockError(err: unknown): boolean {
+  const e = err as { status?: number; message?: unknown } | null;
+  return Boolean(e && typeof e.status === 'number' && looksLikeEdgeBlock(e.status, String(e.message || '')));
 }
 
 // In-memory unsupported param cache (e.g. models that reject temperature or response_format)
@@ -263,9 +301,21 @@ export async function callCustomEngineOnce(params: {
             modelUsed: modelToTry,
           };
         } catch (err: unknown) {
+          // Fatal errors (e.g. own key waiting for the user's device) stop the job cleanly.
+          if (err instanceof CustomEngineFatalError) throw err;
           lastError = err;
           const status = (err as { status?: number })?.status;
-          const msg = err instanceof Error ? err.message : String(err || '');
+          const rawMsg =
+            err instanceof Error
+              ? err.message
+              : typeof (err as { message?: unknown })?.message === 'string'
+                ? String((err as { message: string }).message)
+                : String(err || '');
+          // Never show a raw HTML block page to the user.
+          const msg = typeof status === 'number' ? cleanProviderErrorText(rawMsg, status) || `HTTP ${status}` : rawMsg;
+          if (typeof status === 'number') {
+            lastError = { status, message: msg };
+          }
           const scrubbed = scrubSecretsFromString(msg, [plainKey]);
 
           // 1. Auth errors
@@ -306,7 +356,7 @@ export async function callCustomEngineOnce(params: {
           const isTransient =
             isRateLimit ||
             (status && status >= 500) ||
-            /econnreset|etimedout|enotfound|fetch failed|stream terminated|timeout|busy|overloaded/i.test(msg);
+            /econnreset|etimedout|enotfound|fetch failed|failed to fetch|could not reach the provider|stream terminated|timeout|busy|overloaded/i.test(msg);
 
           if (isTransient) {
             if (isRateLimit) {
@@ -335,7 +385,12 @@ export async function callCustomEngineOnce(params: {
       }
     }
 
-    const finalMsg = lastError instanceof Error ? lastError.message : String(lastError || 'Unknown provider error');
+    const finalMsg =
+      lastError instanceof Error
+        ? lastError.message
+        : typeof (lastError as { message?: unknown })?.message === 'string'
+          ? `${(lastError as { status?: number }).status ? `HTTP ${(lastError as { status?: number }).status}: ` : ''}${(lastError as { message: string }).message}`
+          : String(lastError || 'Unknown provider error');
     throw new Error(`[${engine.publicName}] Request failed: ${finalMsg}`);
   } finally {
     releaseConcurrency();
@@ -355,19 +410,36 @@ async function executeSingleCustomRequest(params: {
 }> {
   const { engine, model, systemPrompt, userPrompt, apiKey, controller } = params;
 
-  if (engine.provider === 'openai_compatible') {
-    return callOpenAiCompatible({ engine, model, systemPrompt, userPrompt, apiKey, controller });
-  }
+  const run = (eng: CustomEngine, doFetch: EngineFetch) => {
+    if (eng.provider === 'openai_compatible') {
+      return callOpenAiCompatible({ engine: eng, model, systemPrompt, userPrompt, apiKey, controller, doFetch });
+    }
+    if (eng.provider === 'anthropic') {
+      return callAnthropic({ engine: eng, model, systemPrompt, userPrompt, apiKey, controller, doFetch });
+    }
+    if (eng.provider === 'gemini') {
+      return callGeminiCustom({ engine: eng, model, systemPrompt, userPrompt, apiKey, controller, doFetch });
+    }
+    throw new Error(`Unsupported provider: ${eng.provider}`);
+  };
+  // Through the user's device: one complete answer (no streaming) and the whole request time as timeout.
+  const relayedEngine = (): CustomEngine => ({
+    ...engine,
+    stream: false,
+    connectTimeoutMs: Math.max(engine.connectTimeoutMs || 30_000, engine.totalTimeoutMs || 300_000),
+  });
 
-  if (engine.provider === 'anthropic') {
-    return callAnthropic({ engine, model, systemPrompt, userPrompt, apiKey, controller });
+  const transport = transportFor(engine);
+  if (transport.relayed) return run(relayedEngine(), transport.fetch);
+  try {
+    return await run(engine, transport.fetch);
+  } catch (err) {
+    if (transport.onDirectBlocked && isEdgeBlockError(err) && transport.onDirectBlocked()) {
+      const next = transportFor(engine);
+      if (next.relayed) return run(relayedEngine(), next.fetch);
+    }
+    throw err;
   }
-
-  if (engine.provider === 'gemini') {
-    return callGeminiCustom({ engine, model, systemPrompt, userPrompt, apiKey, controller });
-  }
-
-  throw new Error(`Unsupported provider: ${engine.provider}`);
 }
 
 // --------------------------------------------------------------------------
@@ -381,6 +453,7 @@ async function callOpenAiCompatible(params: {
   userPrompt: string;
   apiKey: string;
   controller?: { paused: boolean; cancelled: boolean };
+  doFetch?: EngineFetch;
 }): Promise<{ content: string; usage?: { prompt_tokens: number; completion_tokens: number } }> {
   const { engine, model, systemPrompt, userPrompt, apiKey } = params;
 
@@ -440,7 +513,7 @@ async function callOpenAiCompatible(params: {
 
   let resp: Response;
   try {
-    resp = await fetch(url, {
+    resp = await (params.doFetch || directTransport.fetch)(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -566,6 +639,7 @@ async function callAnthropic(params: {
   userPrompt: string;
   apiKey: string;
   controller?: { paused: boolean; cancelled: boolean };
+  doFetch?: EngineFetch;
 }): Promise<{ content: string; usage?: { prompt_tokens: number; completion_tokens: number } }> {
   const { engine, model, systemPrompt, userPrompt, apiKey } = params;
 
@@ -600,7 +674,7 @@ async function callAnthropic(params: {
 
   let resp: Response;
   try {
-    resp = await fetch(url, {
+    resp = await (params.doFetch || directTransport.fetch)(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -683,6 +757,7 @@ async function callGeminiCustom(params: {
   userPrompt: string;
   apiKey: string;
   controller?: { paused: boolean; cancelled: boolean };
+  doFetch?: EngineFetch;
 }): Promise<{ content: string; usage?: { prompt_tokens: number; completion_tokens: number } }> {
   const { engine, model, systemPrompt, userPrompt, apiKey } = params;
 
@@ -716,7 +791,7 @@ async function callGeminiCustom(params: {
 
   let resp: Response;
   try {
-    resp = await fetch(url, {
+    resp = await (params.doFetch || directTransport.fetch)(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),

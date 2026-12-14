@@ -8,7 +8,7 @@
  *
  * While a book is open the app is fully offline (see lib/books/readingMode.ts).
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowLeft,
@@ -773,7 +773,31 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
         : '';
   const scrubValue = scrub ?? (loc?.fraction ?? 0) * 1000;
   const glass = 'pb-glass';
-  const flat = flatToc(toc);
+  const flat = useMemo(() => flatToc(toc), [toc]);
+  const tocActiveIdx = loc?.chapter ? flat.findIndex(({ item }) => item.label?.trim() === loc.chapter) : -1;
+  // "Contents" opens at once even for books with hundreds of chapters: the first frame shows only
+  // the rows around the current chapter, the full list follows right after the sheet slid in.
+  const [tocFull, setTocFull] = useState(false);
+  const tocListRef = useRef<HTMLDivElement | null>(null);
+  const tocOpen = panel === 'toc' && tocTab === 'contents';
+  useEffect(() => {
+    if (!tocOpen) {
+      setTocFull(false);
+      return;
+    }
+    const t = window.setTimeout(() => setTocFull(true), 240);
+    return () => window.clearTimeout(t);
+  }, [tocOpen]);
+  const TOC_WINDOW = 40;
+  const tocStart = tocFull || flat.length <= TOC_WINDOW ? 0 : Math.max(0, Math.min(tocActiveIdx - 12, flat.length - TOC_WINDOW));
+  const tocEnd = tocFull ? flat.length : Math.min(flat.length, tocStart + TOC_WINDOW);
+  // Current chapter in view (before paint, so the list never jumps).
+  useLayoutEffect(() => {
+    if (!tocOpen) return;
+    const list = tocListRef.current;
+    const row = list?.querySelector<HTMLElement>('[data-toc-on="1"]');
+    if (list && row) list.scrollTop = Math.max(0, row.offsetTop - list.clientHeight / 2 + row.offsetHeight / 2);
+  }, [tocOpen, tocFull]);
 
   return (
     <div
@@ -989,7 +1013,9 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
             style={{ bottom: 'calc(env(safe-area-inset-bottom) + 70px)', transformOrigin: 'bottom right' }}
             initial={{ opacity: 0, scale: 0.6, y: 10 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.7, y: 8 }}
+            // Leaves at once when a sheet opens: two blurred glass layers animating together made
+            // "Contents" / "Themes & Settings" appear late on phones.
+            exit={{ opacity: 0, transition: { duration: 0.08 } }}
             transition={{ type: 'spring', stiffness: 520, damping: 34 }}
           >
             {[
@@ -1025,16 +1051,19 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
+              transition={{ duration: 0.14 }}
               onClick={closePanel}
             />
+            {/* Fast sheet: visible on the very first frame, short slide only (no scale / fade on the
+                glass — every animated frame of a blurred sheet is re-blurred by the GPU). */}
             <motion.div
               key={`sheet-${panel}`}
               className={`${glass} pb-glass-strong pb-sheet absolute left-1/2 w-[calc(100%-16px)] max-w-[560px]`}
               style={{ bottom: 'calc(env(safe-area-inset-bottom) + 8px)', x: '-50%' }}
-              initial={{ y: 60, opacity: 0, scale: 0.97 }}
-              animate={{ y: 0, opacity: 1, scale: 1 }}
-              exit={{ y: 50, opacity: 0, scale: 0.98 }}
-              transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+              initial={{ y: 28 }}
+              animate={{ y: 0 }}
+              exit={{ y: 40, opacity: 0, transition: { duration: 0.14, ease: 'easeIn' } }}
+              transition={{ type: 'tween', duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
             >
               <div className="flex items-center justify-between px-4 pt-4 pb-2">
                 <p className="text-[17px] font-bold">
@@ -1056,15 +1085,17 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
                       ))}
                     </div>
                   </div>
-                  <div className="pb-scroll flex-1 pb-3" key={notesVersion}>
+                  <div className="pb-scroll flex-1 pb-3 relative" key={notesVersion} ref={tocListRef}>
                     {tocTab === 'contents' &&
                       (flat.length ? (
-                        flat.map(({ item, depth }, i) => {
-                          const on = Boolean(loc?.chapter && item.label?.trim() === loc.chapter);
+                        flat.slice(tocStart, tocEnd).map(({ item, depth }, j) => {
+                          const i = tocStart + j;
+                          const on = i === tocActiveIdx;
                           return (
                             <button
                               key={`${item.href}-${i}`}
                               type="button"
+                              data-toc-on={on ? '1' : undefined}
                               className="pb-row pb-press"
                               style={{ paddingLeft: 16 + depth * 16, color: on ? 'var(--pb-accent)' : undefined, fontWeight: on ? 700 : depth ? 400 : 600 }}
                               onClick={() => {

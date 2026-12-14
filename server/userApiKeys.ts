@@ -21,10 +21,16 @@ import {
   decryptApiKey,
   discoverModelsForProvider,
   encryptApiKey,
+  ModelDiscoveryError,
   registerVirtualEngineResolver,
   validateAndNormalizeEngineUrl,
 } from './customEngines.ts';
-import { CustomEngineFatalError } from './customEngineClient.ts';
+import { CustomEngineFatalError, registerEngineTransport } from './customEngineClient.ts';
+import {
+  OWN_KEY_DEVICE_WAIT_MESSAGE,
+  OwnKeyDeviceOfflineError,
+  relayFetchThroughUserDevice,
+} from './ownKeyRelay.ts';
 
 export const USER_KEY_ENGINE_PREFIX = 'custom_byok_';
 const SETTING_PREFIX = 'translate_user_api_key:';
@@ -52,6 +58,11 @@ export interface UserApiKeyRecord {
   lastUsedAt: string | null;
   requests: number;
   jobsCompleted: number;
+  /**
+   * 'device' → the provider blocks cloud servers (Cloudflare), so requests with this key are made by
+   * the user's own open P2P app (see ownKeyRelay.ts). Optional field (older records have none).
+   */
+  relay?: 'device' | null;
 }
 
 export function isUserKeyEngineId(id: string | null | undefined): boolean {
@@ -184,6 +195,7 @@ export function publicUserKey(rec: UserApiKeyRecord | null) {
     lastError: rec.lastError,
     createdAt: rec.createdAt,
     activatedAt: rec.activatedAt,
+    throughDevice: rec.relay === 'device',
   };
 }
 
@@ -283,7 +295,33 @@ export async function submitUserApiKey(params: {
   await saveRecord(rec);
 
   try {
-    const models = await discoverModelsForProvider({ provider, baseUrl, apiKey });
+    let models: string[];
+    try {
+      models = await discoverModelsForProvider({ provider, baseUrl, apiKey });
+      rec.relay = null; // our server can reach this provider directly
+    } catch (err) {
+      if (!(err instanceof ModelDiscoveryError) || !err.edgeBlocked) throw err;
+      // The provider's firewall blocks cloud servers (not the key): ask the user's own open app.
+      const userId = params.userId;
+      try {
+        models = await discoverModelsForProvider({
+          provider,
+          baseUrl,
+          apiKey,
+          timeoutMs: 30_000,
+          fetchImpl: (url, init) =>
+            relayFetchThroughUserDevice(userId, url, init, { totalMs: 25_000, waitForDeviceMs: 6_000 }),
+        });
+      } catch (relayErr) {
+        if (relayErr instanceof OwnKeyDeviceOfflineError) {
+          throw new Error(
+            "This provider blocks cloud servers, so your key must work through your device, but your P2P app is not connected right now. Check your internet and press OK again."
+          );
+        }
+        throw relayErr;
+      }
+      rec.relay = 'device';
+    }
     rec.models = models.slice(0, 400);
     rec.lastError = models.length ? null : 'This key returned no usable models.';
     if (rec.status !== 'active') rec.status = models.length ? 'pending' : 'error';
@@ -381,6 +419,42 @@ function buildEngine(rec: UserApiKeyRecord): CustomEngine {
 registerVirtualEngineResolver(USER_KEY_ENGINE_PREFIX, (engineId) => {
   const rec = readRecord(recordIdFromEngineId(engineId));
   return rec ? buildEngine(rec) : null;
+});
+
+// Providers that block cloud servers: the user's own key runs through the user's own open app.
+registerEngineTransport(USER_KEY_ENGINE_PREFIX, (engine) => {
+  const rec = readRecord(recordIdFromEngineId(engine.id));
+  if (!rec) return null;
+  if (rec.relay === 'device') {
+    const userId = rec.userId;
+    return {
+      relayed: true,
+      fetch: async (url, init) => {
+        try {
+          return await relayFetchThroughUserDevice(userId, url, init, {
+            totalMs: Math.max(60_000, engine.totalTimeoutMs || 300_000),
+            waitForDeviceMs: 45_000,
+          });
+        } catch (err) {
+          // No device online → the job pauses and continues by itself when the user opens P2P.
+          if (err instanceof OwnKeyDeviceOfflineError) throw new CustomEngineFatalError(OWN_KEY_DEVICE_WAIT_MESSAGE);
+          throw err;
+        }
+      },
+    };
+  }
+  return {
+    relayed: false,
+    fetch: (url, init) => fetch(url, init),
+    onDirectBlocked: () => {
+      const fresh = readRecord(rec.id);
+      if (!fresh) return false;
+      fresh.relay = 'device';
+      void saveRecord(fresh);
+      // saveRecord writes locally first (synchronously) — make sure the next lookup sees it.
+      return readRecord(rec.id)?.relay === 'device';
+    },
+  };
 });
 
 const touchTimers = new Map<string, number>();

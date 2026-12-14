@@ -3,6 +3,7 @@ import dns from 'node:dns';
 import { db } from './db.ts';
 import { persistPlatformSettingKeyToCloudBg } from './cloudSync.ts';
 import { getDefaultTranslationPrompt, getDefaultGlossaryPrompt } from './translateEngineConfig.ts';
+import { EDGE_BLOCK_HINT, cleanProviderErrorText, looksLikeEdgeBlock } from './ownKeyRelay.ts';
 
 export type CustomProviderType = 'openai_compatible' | 'anthropic' | 'gemini';
 
@@ -383,11 +384,29 @@ export function deriveModelsEndpointUrl(normalizedOrRawUrl: string, provider: Cu
   return parsed.toString();
 }
 
+/** Model list request failed. `edgeBlocked` = a firewall (Cloudflare) blocked our server, not the key. */
+export class ModelDiscoveryError extends Error {
+  edgeBlocked: boolean;
+  status: number | null;
+  constructor(message: string, opts: { edgeBlocked?: boolean; status?: number | null } = {}) {
+    super(message);
+    this.name = 'ModelDiscoveryError';
+    this.edgeBlocked = Boolean(opts.edgeBlocked);
+    this.status = opts.status ?? null;
+  }
+}
+
 export async function discoverModelsForProvider(params: {
   provider: CustomProviderType;
   baseUrl: string;
   apiKey: string;
   extraHeaders?: Record<string, string>;
+  /** Optional transport (a user's own key can be sent through the user's device). */
+  fetchImpl?: (
+    url: string,
+    init: { method: string; headers: Record<string, string>; signal?: AbortSignal }
+  ) => Promise<Response>;
+  timeoutMs?: number;
 }): Promise<string[]> {
   const { provider, apiKey } = params;
   const trimmedKey = (apiKey || '').trim();
@@ -415,15 +434,16 @@ export async function discoverModelsForProvider(params: {
   }
 
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), 15_000);
+  const timer = setTimeout(() => abort.abort(), params.timeoutMs || 15_000);
   let resp: Response;
   try {
-    resp = await fetch(modelsUrl, {
+    resp = await (params.fetchImpl || ((u, i) => fetch(u, i)))(modelsUrl, {
       method: 'GET',
       headers,
       signal: abort.signal,
     });
   } catch (err) {
+    if (err instanceof Error && err.name === 'OwnKeyDeviceOfflineError') throw err;
     const rawMsg = err instanceof Error ? err.message : String(err);
     throw new Error(`Unable to connect to ${modelsUrl}: ${scrubSecretsFromString(rawMsg, [trimmedKey])}`);
   } finally {
@@ -432,8 +452,17 @@ export async function discoverModelsForProvider(params: {
 
   if (!resp.ok) {
     const errText = await resp.text().catch(() => '');
-    const scrubbed = scrubSecretsFromString(errText.slice(0, 260), [trimmedKey]);
-    throw new Error(`Provider returned HTTP ${resp.status}${scrubbed ? `: ${scrubbed}` : ''}`);
+    const contentType = resp.headers.get('content-type') || '';
+    if (looksLikeEdgeBlock(resp.status, errText, contentType)) {
+      throw new ModelDiscoveryError(`${EDGE_BLOCK_HINT} (HTTP ${resp.status}).`, {
+        edgeBlocked: true,
+        status: resp.status,
+      });
+    }
+    const cleaned = scrubSecretsFromString(cleanProviderErrorText(errText, resp.status), [trimmedKey]);
+    throw new ModelDiscoveryError(`Provider returned HTTP ${resp.status}${cleaned ? `: ${cleaned}` : ''}`, {
+      status: resp.status,
+    });
   }
 
   const raw = (await resp.json()) as

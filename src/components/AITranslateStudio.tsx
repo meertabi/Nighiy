@@ -76,9 +76,20 @@ interface OwnApiKeyState {
   lastError: string | null;
   createdAt: string;
   activatedAt: string | null;
+  /** The provider blocks cloud servers → requests are made by the user's open P2P app. */
+  throughDevice?: boolean;
 }
 
 const OWN_KEY_PREFIX = 'custom_byok_';
+
+function OwnKeyThroughDeviceNote() {
+  return (
+    <p className="text-[11px] leading-relaxed text-sky-800 dark:text-sky-300 bg-sky-500/10 border border-sky-500/20 rounded-xl px-3 py-2">
+      This provider blocks cloud servers, so your key works through your device. Keep P2P open while a translation runs — if you
+      close it, the translation pauses and continues by itself when you open P2P again.
+    </p>
+  );
+}
 
 /** Shown after the key is activated and again after a translation with it completes. */
 function OwnKeyWarningModal({ reason, onClose }: { reason: 'activated' | 'completed'; onClose: () => void }) {
@@ -1284,6 +1295,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                         <span className="font-mono text-slate-700 dark:text-zinc-200 break-all">{ownKey.apiUrl}</span>
                         <span className="font-mono text-slate-500 dark:text-zinc-400">{ownKey.maskedKey}</span>
                       </div>
+                      {ownKey.throughDevice && <OwnKeyThroughDeviceNote />}
                       <div className="flex flex-col sm:flex-row gap-2">
                         <select
                           value={ownModelPick}
@@ -1392,6 +1404,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                           </button>
                         </div>
                       )}
+                      {ownKey && !ownEditing && ownKey.status === 'pending' && ownKey.throughDevice && <OwnKeyThroughDeviceNote />}
                       {ownKey && !ownEditing && ownKey.status === 'error' && ownKey.lastError && (
                         <p className="text-xs text-red-600 dark:text-red-400 break-words">{ownKey.lastError}</p>
                       )}

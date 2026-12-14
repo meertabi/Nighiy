@@ -91,6 +91,7 @@ import {
   type CustomEngine,
 } from './customEngines.ts';
 import { callCustomEngineOnce, CustomEngineFatalError } from './customEngineClient.ts';
+import { OWN_KEY_DEVICE_WAIT_MESSAGE, onOwnKeyDeviceOnline } from './ownKeyRelay.ts';
 import { createEnginesRouter, createCustomEnginesRouter } from './translateAdminRoutes.ts';
 import {
   freeCodePrefix,
@@ -3722,7 +3723,9 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       const isCustomFatal = err instanceof CustomEngineFatalError;
       const isKeyErr = msg.includes('API credentials') || msg.includes('not configured');
       const errDisplay = isCustomFatal
-        ? 'Engine temporarily unavailable — your progress is saved.'
+        ? msg === OWN_KEY_DEVICE_WAIT_MESSAGE
+          ? OWN_KEY_DEVICE_WAIT_MESSAGE
+          : 'Engine temporarily unavailable — your progress is saved.'
         : isKeyErr
           ? msg
           : `Auto-paused after retries (${msg}). Your chapter progress is saved—press Resume anytime.`;
@@ -3779,6 +3782,39 @@ async function cleanupExpiredBackblazeFiles(): Promise<void> {
     console.warn('[translate-b2] Expiry sweep warning:', err instanceof Error ? err.message : err);
   }
 }
+
+// Own API key through the user's device: jobs paused while no device was online continue as soon
+// as one of the user's P2P apps connects again.
+const ownKeyResumeAt = new Map<string, number>();
+onOwnKeyDeviceOnline((userId) => {
+  const last = ownKeyResumeAt.get(userId) || 0;
+  if (Date.now() - last < 10_000) return;
+  ownKeyResumeAt.set(userId, Date.now());
+  try {
+    const rows = db
+      .prepare(
+        "SELECT id, owner_device_hash, owner_user_id, engine_tier FROM translate_jobs WHERE owner_user_id = ? AND status = 'paused' AND error_message = ?"
+      )
+      .all(userId, OWN_KEY_DEVICE_WAIT_MESSAGE) as Array<{
+      id: string;
+      owner_device_hash: string;
+      owner_user_id: string | null;
+      engine_tier: string | null;
+    }>;
+    for (const r of rows) {
+      if (activeJobControllers.get(r.id)?.running) continue;
+      const acc = getDeviceActiveAccess(r.owner_device_hash, r.owner_user_id);
+      if (!acc.unlocked || !acc.tier || acc.tier !== r.engine_tier) continue; // key removed / changed
+      db.prepare(
+        "UPDATE translate_jobs SET status = 'running', phase = 'translating', error_message = NULL, updated_at = ? WHERE id = ?"
+      ).run(new Date().toISOString(), r.id);
+      void persistTranslateJobToCloud(r.id).catch(() => {});
+      void runWithAutoResume(r.id);
+    }
+  } catch (err) {
+    console.warn('[translate] Own-key resume warning:', err instanceof Error ? err.message : err);
+  }
+});
 
 // Auto-resume interrupted 'running' jobs after Cloud SQL hydration completes, otherwise pause cleanly
 export async function resumeInterruptedTranslateJobsOnBoot(): Promise<void> {

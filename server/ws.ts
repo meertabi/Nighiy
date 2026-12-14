@@ -6,6 +6,11 @@ import { isBlockedBetween, verifySessionToken, type SessionPayload } from './aut
 import { persistCallLogToCloud, persistMessageToCloud } from './cloudSync.ts';
 import { clearUserReading } from './books.ts';
 import {
+  handleOwnKeyRelayResponse,
+  notifyOwnKeyDeviceOnline,
+  setOwnKeyRelaySocketSource,
+} from './ownKeyRelay.ts';
+import {
   MAX_OPEN_WS_CONNECTIONS,
   decrementOpenWsCount,
   extractWsClientIp,
@@ -24,7 +29,7 @@ interface AuthedSocket extends WebSocket {
   isAlive?: boolean;
 }
 
-const VALID_CLIENT_WS_EVENTS = new Set(['typing:start', 'typing:stop', 'call:signal']);
+const VALID_CLIENT_WS_EVENTS = new Set(['typing:start', 'typing:stop', 'call:signal', 'byok:relay:res']);
 const preVerifiedUpgradeMeta = new WeakMap<IncomingMessage, { payload: SessionPayload; ip: string }>();
 
 function rejectWsUpgrade(
@@ -46,6 +51,8 @@ function rejectWsUpgrade(
 
 const userSockets = new Map<string, Set<AuthedSocket>>();
 export const onlineUserIds = new Set<string>();
+// Own API key "through your device": the relay picks one of the user's open sockets.
+setOwnKeyRelaySocketSource((uid) => Array.from(userSockets.get(uid) || []));
 
 export function sendToUser(userId: string, event: string, data: unknown): void {
   const sockets = userSockets.get(userId);
@@ -284,6 +291,8 @@ export function attachWebSocketServer(server: HttpServer): void {
     clearUserReading(userId);
     broadcastPresence(userId, true);
     ws.send(JSON.stringify({ event: 'ws:ready', data: { userId, connectedAt: now } }));
+    // Own-key translations that were waiting for this user's device continue now.
+    setTimeout(() => notifyOwnKeyDeviceOnline(userId), 1500);
 
     ws.on('pong', () => {
       ws.isAlive = true;
@@ -345,6 +354,11 @@ export function attachWebSocketServer(server: HttpServer): void {
               // ignore
             }
           }
+          return;
+        }
+
+        if (msg.event === 'byok:relay:res') {
+          handleOwnKeyRelayResponse(userId, msg.data);
           return;
         }
 

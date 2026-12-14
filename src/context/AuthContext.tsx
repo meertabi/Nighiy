@@ -35,6 +35,7 @@ import { clearAllOfflineDataForUser } from '../lib/offlineStore.ts';
 import { nativeRegisterPush, nativeUnregisterPush } from '../lib/nativeAndroid.ts';
 import { clearShellCache, readShellCache, writeShellCache } from '../lib/shellCache.ts';
 import { isThemeExplicit, pushThemeToServer, useTheme } from './ThemeContext.tsx';
+import { handleOwnKeyRelayRequest } from '../lib/ownKeyRelay.ts';
 
 export type WsEventHandler = (event: string, data: Record<string, unknown>) => void;
 
@@ -626,6 +627,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       ws.onmessage = (evt) => {
         try {
           const parsed = JSON.parse(evt.data) as { event: string; data: Record<string, unknown> };
+          if (parsed.event === 'byok:relay') {
+            // Own API key whose provider blocks cloud servers: this app makes the request.
+            handleOwnKeyRelayRequest(parsed.data || {}, (event, data) => {
+              if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ event, data }));
+            });
+            return;
+          }
           if (parsed.event === 'platform:settings_updated') {
             void refreshPlatformStatus();
             void refreshSession().catch(() => {});
