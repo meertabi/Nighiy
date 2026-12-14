@@ -48,7 +48,7 @@ import {
 } from '../../lib/books/bookSync.ts';
 import { useBackHandler } from '../../hooks/useBackHandler.ts';
 import { navigateTo } from '../../lib/navigation.ts';
-import { isRunningAsInstalledApp, rememberBooksUser } from '../../lib/books/booksStandalone.ts';
+import { isBooksAppLaunch, isRunningAsInstalledApp, rememberBooksUser } from '../../lib/books/booksStandalone.ts';
 import { fontPlanFor } from '../../lib/books/bookLang.ts';
 import { prefetchFonts } from '../../lib/books/bookFonts.ts';
 import BookReader from './BookReader.tsx';
@@ -125,6 +125,9 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
   const [addHome, setAddHome] = useState(startWithAddToHome);
   // Inside the installed P2P Books app there is nothing to add.
   const showAddHome = !(standalone && isRunningAsInstalledApp());
+  // Opened from the P2P Books home-screen icon: it is its own app, so no X (it would open the chats
+  // inside the Books app) and Back at the library leaves the app instead of going to the chats.
+  const booksApp = standalone && isBooksAppLaunch();
   const fileRef = useRef<HTMLInputElement | null>(null);
   const attachForRef = useRef<LocalBook | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -231,7 +234,7 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId]);
 
-  useBackHandler('books-library', true, onClose);
+  useBackHandler('books-library', !booksApp, onClose);
   useBackHandler('books-action', Boolean(actionFor || infoFor || menuOpen), () => {
     setActionFor(null);
     setInfoFor(null);
@@ -432,9 +435,13 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
 
       {/* ---------- top bar ---------- */}
       <div className="absolute left-0 right-0 z-10 flex items-center justify-between px-4" style={{ top: 'calc(env(safe-area-inset-top) + 10px)' }}>
-        <button type="button" onClick={onClose} aria-label="Close P2P Books" className="pb-glass pb-icon-btn pb-press">
-          <X className="w-5 h-5" strokeWidth={2.2} />
-        </button>
+        {booksApp ? (
+          <span aria-hidden />
+        ) : (
+          <button type="button" onClick={onClose} aria-label="Close P2P Books" className="pb-glass pb-icon-btn pb-press">
+            <X className="w-5 h-5" strokeWidth={2.2} />
+          </button>
+        )}
         <div className="flex items-center gap-2">
           {showAddHome && !syncing && !importing && (
             <button

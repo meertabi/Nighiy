@@ -8,6 +8,7 @@ import { useAuth } from '../context/AuthContext.tsx';
 import {
   applyBooksAppIdentity,
   booksUserId,
+  isBooksAppLaunch,
 } from '../lib/books/booksStandalone.ts';
 
 const P2PBooks = lazy(() => import('../components/books/P2PBooks.tsx'));
@@ -55,7 +56,8 @@ export function BooksPage({ onNavigate, addToHome = false }: Props) {
 
   return (
     <Suspense fallback={<div className="min-h-[100dvh] bg-[#F2F2F7] dark:bg-black" />}>
-      <P2PBooks userId={uid} onClose={close} standalone startWithAddToHome={addToHome} />
+      {/* An iPhone home-screen icon may have been saved on /books?add=1: never reopen the sheet there. */}
+      <P2PBooks userId={uid} onClose={close} standalone startWithAddToHome={addToHome && !isBooksAppLaunch()} />
     </Suspense>
   );
 }

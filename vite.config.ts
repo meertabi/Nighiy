@@ -80,7 +80,7 @@ export default defineConfig(() => {
               name: 'P2P Books',
               short_name: 'Books',
               description: 'Open your library',
-              url: '/books',
+              url: '/books?source=p2p',
               icons: [{ src: '/books-192.png', sizes: '192x192', type: 'image/png' }],
             },
           ],

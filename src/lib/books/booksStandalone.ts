@@ -42,6 +42,60 @@ export function isBooksPath(path = window.location.pathname): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// Opened from the P2P Books home-screen icon, or from inside p2p chats?
+//
+// From the home-screen icon, P2P Books is its own app: no close (X) button and Back leaves the app.
+// Otherwise the X would open p2p chats inside the Books app window, so two copies of the app would be
+// open at once. Opened from p2p chats (the Books button, "Add to Home Screen", the long-press shortcut
+// on the p2p icon), the X stays and goes back to the chats.
+//
+// The decision is made once per window, at the first page load (main.tsx), and kept in
+// sessionStorage, so a reload keeps it. Every home-screen app window has its own sessionStorage.
+// ---------------------------------------------------------------------------
+const LAUNCH_KEY = 'p2p_books_launch_v1';
+let booksAppLaunch: boolean | null = null;
+
+function decideBooksAppLaunch(): boolean {
+  if (!isBooksPath()) return false; // this window started on the chats
+  const w = window as unknown as { P2PNative?: unknown; __P2P_DESKTOP__?: unknown };
+  if (w.P2PNative || w.__P2P_DESKTOP__) return false; // Android / Windows p2p app: always has the X
+  if (!isRunningAsInstalledApp()) return false; // normal browser tab
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('source') === 'p2p') return false; // long-press shortcut on the p2p chats icon
+  // P2P Books icon: start_url /books?source=books-app, /books on older icons, or on iPhone the address
+  // that was open when the icon was added (/books or /books?add=1). Opening Books from the chats never
+  // gets here: that window started on the chats, so it was already decided "from chats" at its first load.
+  return true;
+}
+
+/** Call once, as early as possible (main.tsx), before the app changes the URL. */
+export function captureBooksLaunchMode(): boolean {
+  if (booksAppLaunch !== null) return booksAppLaunch;
+  let stored: string | null = null;
+  try {
+    stored = sessionStorage.getItem(LAUNCH_KEY);
+  } catch {
+    // ignore
+  }
+  if (stored === '1' || stored === '0') {
+    booksAppLaunch = stored === '1';
+  } else {
+    booksAppLaunch = decideBooksAppLaunch();
+    try {
+      sessionStorage.setItem(LAUNCH_KEY, booksAppLaunch ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }
+  return booksAppLaunch;
+}
+
+/** True when this window is the P2P Books home-screen app (no X, Back leaves the app). */
+export function isBooksAppLaunch(): boolean {
+  return booksAppLaunch ?? captureBooksLaunchMode();
+}
+
+// ---------------------------------------------------------------------------
 // Own manifest / icon while /books is open
 // ---------------------------------------------------------------------------
 interface Saved {
