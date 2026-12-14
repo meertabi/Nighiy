@@ -7,6 +7,7 @@
  *  - readBookInfo(): title, author and a small cover thumbnail for the library.
  */
 import type { BookFormat } from './bookStore.ts';
+import { detectBookLanguage } from './bookLang.ts';
 
 export const SUPPORTED_EXT = ['epub', 'mobi', 'azw3', 'azw', 'prc', 'fb2', 'fbz', 'cbz', 'pdf', 'txt'];
 export const MAX_BOOK_BYTES = 300 * 1024 * 1024;
@@ -310,7 +311,7 @@ export async function readBookInfo(
   file: Blob,
   format: BookFormat,
   fileName: string
-): Promise<{ title: string; author: string; cover: Blob | null }> {
+): Promise<{ title: string; author: string; cover: Blob | null; lang?: string }> {
   const fallback = stripExt(fileName);
   try {
     const book = await openBookObject(file, format, fileName);
@@ -322,12 +323,24 @@ export async function readBookInfo(
     } catch {
       cover = null;
     }
+    // language → automatic reading font (so the font can be saved for offline use right away)
+    let lang = '';
+    if (book?.rendition?.layout !== 'pre-paginated') {
+      try {
+        lang = await Promise.race([
+          detectBookLanguage(book),
+          new Promise<string>((r) => setTimeout(() => r(''), 3000)),
+        ]);
+      } catch {
+        lang = '';
+      }
+    }
     try {
       book?.destroy?.();
     } catch {
       // ignore
     }
-    return { title: title.slice(0, 200), author: author.slice(0, 160), cover };
+    return { title: title.slice(0, 200), author: author.slice(0, 160), cover, lang };
   } catch {
     return { title: fallback, author: '', cover: null };
   }

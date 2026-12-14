@@ -62,6 +62,9 @@ const AboutPage = lazy(() =>
 const SaleCalculatorPage = lazy(() =>
   import('./pages/SaleCalculatorPage.tsx').then((m) => ({ default: m.SaleCalculatorPage }))
 );
+const BooksPage = lazy(() =>
+  import('./pages/BooksPage.tsx').then((m) => ({ default: m.BooksPage }))
+);
 const InvitePage = lazy(() =>
   import('./pages/InvitePage.tsx').then((m) => ({ default: m.InvitePage }))
 );
@@ -242,6 +245,11 @@ function AppRouter() {
     }
     if (pathname === '/calculator') {
       return <SaleCalculatorPage onNavigate={navigate} onPopToRoot={handlePopToRoot} />;
+    }
+    // P2P Books on its own (home-screen icon). Before the sign-in checks on purpose: it must open
+    // instantly and offline, even when the server cannot be reached.
+    if (pathname === '/books' || pathname.startsWith('/books/')) {
+      return <BooksPage onNavigate={navigate} addToHome={searchParams.get('add') === '1'} />;
     }
     if (pathname.startsWith('/invite/')) {
       const token = pathname.slice('/invite/'.length).split('/')[0];
@@ -469,6 +477,30 @@ function AppRouter() {
   );
 }
 
+/** Saves P2P Books changes made offline / while the site was down, once it can be reached. */
+function BooksAutoSync() {
+  const { user } = useAuth();
+  const uid = user?.id || null;
+  useEffect(() => {
+    if (!uid) return;
+    let stop: (() => void) | null = null;
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      void import('./lib/books/bookAutoSync.ts')
+        .then((m) => {
+          if (!cancelled) stop = m.startBooksAutoSync(uid);
+        })
+        .catch(() => undefined);
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+      stop?.();
+    };
+  }, [uid]);
+  return null;
+}
+
 function CallOverlayMount() {
   const { activeCall } = useCalls();
   if (!activeCall) return null;
@@ -528,6 +560,7 @@ export default function App() {
           <CallProvider>
             <AppRouter />
             <CallOverlayMount />
+            <BooksAutoSync />
           </CallProvider>
         </AuthProvider>
       </ToastProvider>

@@ -74,7 +74,7 @@ export function bookCss(prefs: ReaderPrefs, theme: ReturnType<typeof resolveThem
   const px = (16 * prefs.fontSize) / 100;
   return `
 @namespace epub "http://www.idpf.org/2007/ops";
-html { color-scheme: ${theme.dark ? 'dark' : 'light'}; font-size: ${px.toFixed(2)}px !important; -webkit-text-size-adjust: none; text-size-adjust: none; }
+html { color-scheme: ${theme.dark ? 'dark' : 'light'}; font-size: ${px.toFixed(2)}px !important; -webkit-text-size-adjust: none; text-size-adjust: none; --p2p-lh: ${prefs.lineHeight};${font ? ` --p2p-latin-font: ${font};` : ''} }
 html, body { background: transparent !important; color: ${theme.fg} !important; }
 body { font-size: 1rem !important; ${font ? `font-family: ${font} !important;` : ''} }
 ${font ? 'body *:not(pre):not(code):not(kbd):not(samp):not(tt) { font-family: inherit !important; }' : ''}

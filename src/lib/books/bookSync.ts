@@ -48,6 +48,11 @@ interface SyncResponse {
 
 export const LIBRARY_CHANGED = 'p2p:books-library-changed';
 const notifyChanged = () => window.dispatchEvent(new Event(LIBRARY_CHANGED));
+/** A sync could not reach the server (offline / site down). bookAutoSync.ts retries later. */
+export const SYNC_FAILED = 'p2p:books-sync-failed';
+/** Everything this device changed is saved on the server. */
+export const SYNC_DONE = 'p2p:books-sync-done';
+const notifyFailed = () => window.dispatchEvent(new Event(SYNC_FAILED));
 
 function mergeById<T extends { id: string; u: number; d?: 1 }>(a: T[], b: T[]): T[] {
   const map = new Map<string, T>();
@@ -130,11 +135,19 @@ function mergeIntoLocal(uid: string, local: LocalBook | undefined, s: ServerBook
   };
 }
 
-let syncing: Promise<void> | null = null;
+let syncing: Promise<boolean> | null = null;
 
-/** Pull from the server, merge, then push whatever this device changed. Never runs while reading. */
-export function syncLibrary(uid: string): Promise<void> {
-  if (isReadingPaused() || !navigator.onLine) return Promise.resolve();
+/**
+ * Pull from the server, merge, then push whatever this device changed. Never runs while reading.
+ * Resolves true when the server was reached and everything was saved, false otherwise (changes
+ * stay on the device, marked as not yet saved, and are sent on a later try).
+ */
+export function syncLibrary(uid: string): Promise<boolean> {
+  if (isReadingPaused()) return Promise.resolve(false);
+  if (!navigator.onLine) {
+    notifyFailed();
+    return Promise.resolve(false);
+  }
   if (syncing) return syncing;
   syncing = (async () => {
     try {
@@ -155,8 +168,11 @@ export function syncLibrary(uid: string): Promise<void> {
       }
       notifyChanged();
       await pushDirty(uid, Array.from(byHash.values()));
+      return true;
     } catch {
-      // offline / server busy — try again next time
+      // offline / site down / server busy — bookAutoSync.ts tries again later
+      notifyFailed();
+      return false;
     } finally {
       syncing = null;
     }
@@ -164,13 +180,40 @@ export function syncLibrary(uid: string): Promise<void> {
   return syncing;
 }
 
+/** Unsaved changes on this device (positions, highlights, notes, bookmarks, settings)? */
+export async function hasUnsyncedChanges(uid: string): Promise<boolean> {
+  if (prefsDirty()) return true;
+  try {
+    return (await listAllBookRecords(uid)).some((b) => b.dirty);
+  } catch {
+    return false;
+  }
+}
+
 export async function pushDirty(uid: string, records?: LocalBook[]): Promise<void> {
-  if (isReadingPaused() || !navigator.onLine) return;
+  if (isReadingPaused()) return;
   const all = records ?? (await listAllBookRecords(uid));
   const dirty = all.filter((b) => b.dirty);
-  const prefs = loadPrefs();
   const sendPrefs = prefsDirty();
-  if (!dirty.length && !sendPrefs) return;
+  if (!dirty.length && !sendPrefs) {
+    window.dispatchEvent(new Event(SYNC_DONE));
+    return;
+  }
+  if (!navigator.onLine) {
+    notifyFailed();
+    return;
+  }
+  try {
+    await pushBatches(uid, dirty, sendPrefs);
+  } catch (err) {
+    notifyFailed();
+    throw err;
+  }
+  window.dispatchEvent(new Event(SYNC_DONE));
+}
+
+async function pushBatches(uid: string, dirty: LocalBook[], sendPrefs: boolean): Promise<void> {
+  const prefs = loadPrefs();
   for (let i = 0; i < Math.max(1, dirty.length); i += 100) {
     const batch = dirty.slice(i, i + 100);
     const { updatedAt, ...settings } = prefs;
@@ -229,6 +272,7 @@ export async function importBookFile(
         fileName: file.name,
         sizeBytes: file.size,
         hasFile: true,
+        lang: info?.lang || existing.lang,
         deletedAt: null,
         dirty: existing.deletedAt ? true : existing.dirty,
         updatedAt: existing.deletedAt ? now : existing.updatedAt,
@@ -257,6 +301,7 @@ export async function importBookFile(
         deletedAt: null,
         dirty: true,
         source,
+        lang: info?.lang || '',
       };
   await putBook(rec);
   notifyChanged();

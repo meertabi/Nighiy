@@ -4,9 +4,13 @@ import App from './App.tsx';
 import './index.css';
 import { initLiquidGlass } from './lib/liquidGlass.ts';
 import { initPerf } from './lib/perf.ts';
+import { applyBooksAppIdentity, isBooksPath, listenForBooksInstall } from './lib/books/booksStandalone.ts';
 
 initPerf();
 initLiquidGlass();
+// P2P Books home-screen app: own manifest/icon on /books, install prompt captured early.
+listenForBooksInstall();
+if (typeof window !== 'undefined' && isBooksPath()) applyBooksAppIdentity();
 
 if (typeof window !== 'undefined') {
   window.addEventListener(

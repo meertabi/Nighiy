@@ -50,6 +50,8 @@ export interface LocalBook {
   deletedAt: number | null;
   dirty: boolean; // has local changes the server has not seen yet
   source?: 'translate' | 'import';
+  /** detected language of the book (device only; picks the automatic reading font) */
+  lang?: string;
 }
 
 const DB_NAME = 'p2p-books';

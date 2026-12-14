@@ -38,6 +38,9 @@ import {
   updateBook,
 } from '../../lib/books/bookStore.ts';
 import { openBookObject } from '../../lib/books/bookFormats.ts';
+import { openWithRenderer } from '../../lib/books/continuousScroller.ts';
+import { detectBookLanguage, detectDocLanguage, fontPlanFor } from '../../lib/books/bookLang.ts';
+import { applyFontPlan, preloadFontPlan } from '../../lib/books/bookFonts.ts';
 import { enterReadingMode, exitReadingMode } from '../../lib/books/readingMode.ts';
 import { useBackHandler } from '../../hooks/useBackHandler.ts';
 import {
@@ -123,6 +126,11 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   const closingRef = useRef(false);
   const searchTokenRef = useRef(0);
   const statusRef = useRef(book.status);
+  /** language of the book (auto-detected) → reading font, see lib/books/bookLang.ts */
+  const bookLangRef = useRef('');
+  /** true while the continuous (whole-book) scrolling renderer is used */
+  const continuousRef = useRef(false);
+  const remountRef = useRef<((continuous: boolean) => Promise<void>) | null>(null);
 
   const [prefs, setPrefs] = useState<ReaderPrefs>(() => loadPrefs());
   const prefsRef = useRef(prefs);
@@ -393,6 +401,11 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
       const view = viewRef.current;
       if (!view) return;
+      if (continuousRef.current && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        void (e.key === 'ArrowDown' ? view.next(90) : view.prev(90));
+        e.preventDefault();
+        return;
+      }
       if (e.key === 'ArrowLeft') void view.goLeft();
       else if (e.key === 'ArrowRight') void view.goRight();
       else if (e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) void view.next();
@@ -455,19 +468,30 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           return;
         }
         bookObjRef.current = obj;
-        const view = document.createElement('foliate-view') as Any;
-        host!.append(view);
-        viewRef.current = view;
         // Fixed-layout books (PDF, comics, fixed EPUB): one page per screen on phones / portrait,
         // a two-page spread only on wide landscape screens when "Two pages" is on.
         if (obj?.rendition?.layout === 'pre-paginated') {
           const wide = window.innerWidth >= 900 && window.innerWidth > window.innerHeight;
           if (!(prefsRef.current.twoPages && wide)) obj.rendition = { ...(obj.rendition || {}), spread: 'none' };
         }
-        await view.open(obj);
-        fixedRef.current = Boolean(view.isFixedLayout);
-        setFixed(Boolean(view.isFixedLayout));
+        const isFxl = obj?.rendition?.layout === 'pre-paginated';
+        if (!isFxl) {
+          // Automatic reading font for the book's language (Urdu → Nastaliq, Hindi → Devanagari, ...).
+          // The font files come from the device cache when offline.
+          const within = <T,>(p: Promise<T>, ms: number, fallback: T) =>
+            Promise.race([p.catch(() => fallback), new Promise<T>((r) => window.setTimeout(() => r(fallback), ms))]);
+          bookLangRef.current = await within(detectBookLanguage(obj), 2500, book.lang || '');
+          if (bookLangRef.current && bookLangRef.current !== book.lang) {
+            void updateBook(uid, book.hash, { lang: bookLangRef.current }, { sync: false }).catch(() => undefined);
+          }
+          await within(preloadFontPlan(fontPlanFor(bookLangRef.current)), 3000, false);
+          if (cancelled) {
+            obj?.destroy?.();
+            return;
+          }
+        }
 
+        const wire = (view: Any) => {
         view.addEventListener('relocate', (e: CustomEvent) => {
           const d = e.detail || {};
           rangeRef.current = d.range || null;
@@ -499,6 +523,10 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
         view.addEventListener('load', (e: CustomEvent) => {
           const { doc, index } = e.detail as { doc: Document; index: number };
           docIndexRef.current.set(doc, index);
+          if (!view.isFixedLayout) {
+            // per chapter, so a mixed book (e.g. Urdu with English chapters) gets the right font
+            void applyFontPlan(doc, fontPlanFor(detectDocLanguage(doc, bookLangRef.current)));
+          }
           doc.addEventListener('click', (ev: MouseEvent) => {
             if (ev.defaultPrevented) return; // links
             const s = doc.getSelection();
@@ -566,10 +594,45 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           }
           setSel({ mode: 'edit', x, y, bottom, text: h.text, cfi: h.cfi, id: h.id });
         });
+        };
 
-        applyPrefs();
-        await view.init({ lastLocation: book.location || undefined, showTextStart: !book.location });
+        // Scrolling View on a reflowable book = the whole book in one continuous scroll.
+        const mount = async (continuous: boolean, lastLocation?: string) => {
+          const view = document.createElement('foliate-view') as Any;
+          host!.append(view);
+          viewRef.current = view;
+          await openWithRenderer(view, obj, continuous);
+          continuousRef.current = continuous && !view.isFixedLayout;
+          fixedRef.current = Boolean(view.isFixedLayout);
+          setFixed(Boolean(view.isFixedLayout));
+          wire(view);
+          applyPrefs();
+          await view.init({ lastLocation, showTextStart: !lastLocation });
+        };
+        await mount(!isFxl && prefsRef.current.scroll, book.location || undefined);
         if (cancelled) return;
+        remountRef.current = async (continuous: boolean) => {
+          const old = viewRef.current;
+          if (!old || cancelled || fixedRef.current || continuousRef.current === continuous) return;
+          const at = locRef.current?.cfi || book.location || undefined;
+          // let the old renderer finish the layout it started for the new settings, then swap
+          (old as HTMLElement).style.visibility = 'hidden';
+          await new Promise((r) => window.setTimeout(r, 60));
+          const oldDoc = old.renderer?.getContents?.()?.[0]?.doc as Document | undefined;
+          await Promise.race([oldDoc?.fonts?.ready, new Promise((r) => window.setTimeout(r, 500))]).catch(() => undefined);
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          if (cancelled || viewRef.current !== old) return;
+          try {
+            old.close?.();
+            old.remove?.();
+          } catch {
+            // ignore
+          }
+          docIndexRef.current = new WeakMap();
+          selRangeRef.current = null;
+          setSel(null);
+          await mount(continuous, at);
+        };
         setToc((obj.toc as TocItem[]) || []);
         setPhase('ready');
         readStartRef.current = Date.now();
@@ -622,6 +685,11 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Switching Scrolling View on/off changes the renderer (continuous scroll ⇄ pages), same spot.
+  useEffect(() => {
+    void remountRef.current?.(prefs.scroll).catch(() => undefined);
+  }, [prefs.scroll]);
 
   // Device / browser Back button
   useBackHandler('books-reader', true, () => {

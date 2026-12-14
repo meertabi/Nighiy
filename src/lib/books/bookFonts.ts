@@ -1,0 +1,176 @@
+/**
+ * P2P Books — loads the automatic per-language reading fonts into the book pages.
+ *
+ * Font files are fetched once and kept in Cache Storage ("p2p-books-fonts"), then handed to each
+ * book page as FontFace objects built from the bytes. Nothing is fetched by the book pages
+ * themselves, so the fonts keep working with no network at all (reading mode, offline, or when
+ * the website is down) once they have been used one time.
+ */
+import { BOOK_FONTS, type BookFontFile, type BookFontId } from './bookFontFiles.ts';
+import { type FontPlan } from './bookLang.ts';
+
+const CACHE = 'p2p-books-fonts';
+const bytes = new Map<string, Promise<ArrayBuffer | null>>();
+
+function absolute(url: string): string {
+  try {
+    return new URL(url, window.location.href).href;
+  } catch {
+    return url;
+  }
+}
+
+async function fetchBytes(url: string): Promise<ArrayBuffer | null> {
+  const abs = absolute(url);
+  let cache: Cache | null = null;
+  try {
+    cache = 'caches' in window ? await caches.open(CACHE) : null;
+    const hit = await cache?.match(abs);
+    if (hit) return await hit.arrayBuffer();
+  } catch {
+    cache = null;
+  }
+  try {
+    const res = await fetch(abs, { credentials: 'same-origin' });
+    if (!res.ok) return null;
+    const type = res.headers.get('content-type') || '';
+    if (type.includes('text/html')) return null; // SPA fallback page, not a font
+    if (cache) await cache.put(abs, res.clone()).catch(() => undefined);
+    return await res.arrayBuffer();
+  } catch {
+    return null;
+  }
+}
+
+function fileBytes(url: string): Promise<ArrayBuffer | null> {
+  let p = bytes.get(url);
+  if (!p) {
+    p = fetchBytes(url).then((b) => {
+      if (!b) bytes.delete(url); // allow a retry later (e.g. when back online)
+      return b;
+    });
+    bytes.set(url, p);
+  }
+  return p;
+}
+
+export function filesFor(plan: FontPlan): BookFontFile[] {
+  if (!plan.font) return [];
+  const def = BOOK_FONTS[plan.font];
+  return def.files.filter((f) => !plan.subsets.length || plan.subsets.includes(f.subset));
+}
+
+/** Download (or read from the device cache) every file the plan needs. */
+export async function preloadFontPlan(plan: FontPlan): Promise<boolean> {
+  const files = filesFor(plan);
+  if (!files.length) return true;
+  const got = await Promise.all(files.map((f) => fileBytes(f.url)));
+  return got.every(Boolean);
+}
+
+/** Keep the fonts of these books on the device (called in the background while online). */
+export async function prefetchFonts(plans: FontPlan[]): Promise<void> {
+  const seen = new Set<string>();
+  for (const p of plans) {
+    for (const f of filesFor(p)) {
+      if (seen.has(f.url)) continue;
+      seen.add(f.url);
+      await fileBytes(f.url);
+    }
+  }
+}
+
+const docFonts = new WeakMap<Document, Set<string>>();
+
+async function addFontFaces(doc: Document, plan: FontPlan): Promise<void> {
+  if (!plan.font) return;
+  const family = BOOK_FONTS[plan.font as BookFontId].family;
+  const win = doc.defaultView as (Window & { FontFace?: typeof FontFace }) | null;
+  const FF = win?.FontFace;
+  if (!FF || !doc.fonts) return;
+  let added = docFonts.get(doc);
+  if (!added) {
+    added = new Set();
+    docFonts.set(doc, added);
+  }
+  await Promise.all(
+    filesFor(plan).map(async (f) => {
+      if (added!.has(f.url)) return;
+      added!.add(f.url);
+      const data = await fileBytes(f.url);
+      if (!data) {
+        added!.delete(f.url);
+        return;
+      }
+      try {
+        const face = new FF(family, data.slice(0), {
+          weight: String(f.weight),
+          style: 'normal',
+          unicodeRange: f.range,
+          display: 'swap',
+        });
+        doc.fonts.add(face);
+        await face.load();
+      } catch {
+        added!.delete(f.url);
+      }
+    })
+  );
+}
+
+const STYLE_ID = 'p2p-books-lang';
+const TEXT_SEL = 'body, body *:not(pre):not(code):not(kbd):not(samp):not(tt):not(svg):not(svg *):not(math):not(math *)';
+
+/** CSS for a plan. Uses variables set by the reader settings (see readerThemes.ts bookCss). */
+export function planCss(plan: FontPlan): string {
+  const rules: string[] = [];
+  const family = plan.font ? `"${BOOK_FONTS[plan.font].family}"` : '';
+  if (plan.kind === 'script') {
+    const primary = family || plan.stack || '';
+    if (primary) {
+      // script font first (its unicode-range limits it to that script), then the Settings font
+      // (or a book serif) for any Latin words, digits and punctuation in between.
+      rules.push(`${TEXT_SEL} { font-family: ${primary}, var(--p2p-latin-font, ui-serif, Georgia, serif) !important; }`);
+    }
+  } else if (plan.kind === 'latin' && family) {
+    // only while the Settings font is "Original": a chosen Settings font wins
+    rules.push(`${TEXT_SEL} { font-family: var(--p2p-latin-font, ${family}, ui-serif, Georgia, serif) !important; }`);
+  }
+  if (plan.scale && plan.scale !== 1) rules.push(`body { font-size: ${plan.scale}rem !important; }`);
+  if (plan.minLineHeight) {
+    rules.push(
+      `p, li, blockquote, dd, td, div, dt, figcaption { line-height: max(var(--p2p-lh, 1.5), ${plan.minLineHeight}) !important; }`
+    );
+  }
+  return rules.join('\n');
+}
+
+/**
+ * Apply a plan to one book page: language/direction attributes, FontFace objects and CSS.
+ * Safe to call again (replaces the previous plan of that page).
+ */
+export function applyFontPlan(doc: Document, plan: FontPlan): Promise<void> {
+  try {
+    const root = doc.documentElement;
+    // The book's metadata is often wrong (e.g. "en" on an Urdu book): the detected language wins.
+    const declared = (root.getAttribute('lang') || '').toLowerCase().split('-')[0];
+    if (plan.lang && declared !== plan.lang.split('-')[0]) root.setAttribute('lang', plan.lang);
+    if (plan.rtl && root.getAttribute('dir') !== 'rtl' && !doc.body?.getAttribute('dir')) root.setAttribute('dir', 'rtl');
+    let style = doc.getElementById(STYLE_ID) as HTMLStyleElement | null;
+    const css = planCss(plan);
+    if (!css) {
+      style?.remove();
+    } else {
+      if (!style) {
+        style = doc.createElement('style');
+        style.id = STYLE_ID;
+      }
+      style.textContent = css;
+      // always last in <head>, after the reader settings styles
+      (doc.head || root).append(style);
+    }
+  } catch {
+    // never block a page because of fonts
+  }
+  return addFontFaces(doc, plan).catch(() => undefined);
+}

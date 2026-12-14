@@ -25,6 +25,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  SquarePlus,
   Trash2,
   X,
 } from 'lucide-react';
@@ -46,12 +47,21 @@ import {
   takePendingImport,
 } from '../../lib/books/bookSync.ts';
 import { useBackHandler } from '../../hooks/useBackHandler.ts';
+import { navigateTo } from '../../lib/navigation.ts';
+import { isRunningAsInstalledApp, rememberBooksUser } from '../../lib/books/booksStandalone.ts';
+import { fontPlanFor } from '../../lib/books/bookLang.ts';
+import { prefetchFonts } from '../../lib/books/bookFonts.ts';
 import BookReader from './BookReader.tsx';
+import AddToHomeSheet from './AddToHomeSheet.tsx';
 import './books.css';
 
 interface Props {
   userId: string;
   onClose: () => void;
+  /** opened as its own page (/books, e.g. from the home-screen icon) instead of over the chats */
+  standalone?: boolean;
+  /** open the "Add to Home Screen" sheet right away */
+  startWithAddToHome?: boolean;
 }
 
 type Tab = 'home' | 'library';
@@ -90,7 +100,7 @@ function Cover({ book, url, className = '' }: { book: LocalBook; url: string | n
   );
 }
 
-export default function P2PBooks({ userId, onClose }: Props) {
+export default function P2PBooks({ userId, onClose, standalone = false, startWithAddToHome = false }: Props) {
   const [books, setBooks] = useState<LocalBook[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [tab, setTab] = useState<Tab>('home');
@@ -112,6 +122,9 @@ export default function P2PBooks({ userId, onClose }: Props) {
   const [toast, setToast] = useState<ToastT>(null);
   const [dragOver, setDragOver] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [addHome, setAddHome] = useState(startWithAddToHome);
+  // Inside the installed P2P Books app there is nothing to add.
+  const showAddHome = !(standalone && isRunningAsInstalledApp());
   const fileRef = useRef<HTMLInputElement | null>(null);
   const attachForRef = useRef<LocalBook | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -196,6 +209,7 @@ export default function P2PBooks({ userId, onClose }: Props) {
 
   // First load + sync + "Open in P2P Books" requests
   useEffect(() => {
+    rememberBooksUser(userId);
     void reload();
     setSyncing(true);
     void syncLibrary(userId).finally(() => {
@@ -223,6 +237,13 @@ export default function P2PBooks({ userId, onClose }: Props) {
     setInfoFor(null);
     setMenuOpen(false);
   });
+  useBackHandler('books-add-home', addHome, () => setAddHome(false));
+
+  const openAddHome = () => {
+    // The home-screen icon must point at /books, so open the library as its own page first.
+    if (!standalone) navigateTo('/books?add=1');
+    else setAddHome(true);
+  };
 
   const closeReader = useCallback(() => {
     setReading(null);
@@ -247,6 +268,14 @@ export default function P2PBooks({ userId, onClose }: Props) {
     return books.filter((b) => b.status === 'finished' && new Date(b.updatedAt).getFullYear() === y).length;
   }, [books]);
   const hasCloudOnly = books.some((b) => !b.hasFile);
+
+  // Keep the reading fonts of the books on this device saved for offline use (each font once).
+  const langKey = Array.from(new Set(books.filter((b) => b.hasFile && b.lang).map((b) => b.lang as string))).sort().join(',');
+  useEffect(() => {
+    if (!langKey || !navigator.onLine) return;
+    const t = window.setTimeout(() => void prefetchFonts(langKey.split(',').map((l) => fontPlanFor(l))).catch(() => undefined), 2500);
+    return () => window.clearTimeout(t);
+  }, [langKey]);
 
   const libraryList = useMemo(() => {
     const term = q.trim().toLowerCase();
@@ -407,6 +436,17 @@ export default function P2PBooks({ userId, onClose }: Props) {
           <X className="w-5 h-5" strokeWidth={2.2} />
         </button>
         <div className="flex items-center gap-2">
+          {showAddHome && !syncing && !importing && (
+            <button
+              type="button"
+              onClick={openAddHome}
+              aria-label="Add P2P Books to Home Screen"
+              title="Add to Home Screen"
+              className="pb-glass pb-icon-btn pb-press"
+            >
+              <SquarePlus className="w-[18px] h-[18px]" />
+            </button>
+          )}
           {(syncing || importing) && (
             <span className="pb-glass pb-pill h-9 px-3 flex items-center gap-1.5 text-[12px] font-semibold max-w-[46vw]">
               <Loader2 className="w-3.5 h-3.5 pb-spin shrink-0" />
@@ -650,6 +690,9 @@ export default function P2PBooks({ userId, onClose }: Props) {
           </>
         )}
       </AnimatePresence>
+
+      {/* ---------- add to home screen ---------- */}
+      <AnimatePresence>{addHome && <AddToHomeSheet onClose={() => setAddHome(false)} showToast={showToast} />}</AnimatePresence>
 
       {/* ---------- book action sheet ---------- */}
       <AnimatePresence>

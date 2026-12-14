@@ -5,12 +5,32 @@ import path from 'path';
 import zlib from 'zlib';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
+import { BOOKS_ICONS } from './src/lib/books/booksIconsData.ts';
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      // P2P Books home-screen icons (stored as text in src/lib/books/booksIconsData.ts).
+      // Emitted before the PWA plugin builds its precache list, so they work offline too.
+      {
+        name: 'p2p-books-icons',
+        configureServer(server) {
+          server.middlewares.use((req, res, next) => {
+            const name = (req.url || '').split('?')[0].replace(/^\//, '');
+            const data = BOOKS_ICONS[name];
+            if (!data) return next();
+            res.setHeader('Content-Type', 'image/png');
+            res.end(Buffer.from(data, 'base64'));
+          });
+        },
+        generateBundle() {
+          for (const [fileName, data] of Object.entries(BOOKS_ICONS)) {
+            this.emitFile({ type: 'asset', fileName, source: Buffer.from(data, 'base64') });
+          }
+        },
+      },
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: [
@@ -20,6 +40,7 @@ export default defineConfig(() => {
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
           'push-sw.js',
+          'books.webmanifest',
         ],
         manifest: {
           id: '/',
@@ -33,6 +54,16 @@ export default defineConfig(() => {
           theme_color: '#00A884',
           background_color: '#000000',
           categories: ['communication', 'social'],
+          // Long-press the app icon → "P2P Books" opens the library directly (works offline).
+          shortcuts: [
+            {
+              name: 'P2P Books',
+              short_name: 'Books',
+              description: 'Open your library',
+              url: '/books',
+              icons: [{ src: '/books-192.png', sizes: '192x192', type: 'image/png' }],
+            },
+          ],
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -57,6 +88,11 @@ export default defineConfig(() => {
         workbox: {
           importScripts: ['/push-sw.js'],
           globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,webp,woff2}'],
+          // P2P Books language fonts (Nastaliq, Devanagari, ...) are NOT precached: each reader
+          // downloads only the fonts of the books they open, and keeps them for offline use.
+          globIgnores: [
+            '**/assets/{noto-*,frank-ruhl-libre-*,pt-serif-*,literata-*,eb-garamond-*,crimson-pro-*}.woff2',
+          ],
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
@@ -70,6 +106,17 @@ export default defineConfig(() => {
               options: {
                 cacheName: 'p2p-books-engine',
                 expiration: { maxEntries: 4, maxAgeSeconds: 60 * 60 * 24 * 365 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
+            {
+              // P2P Books: language fonts, cached on first use (see src/lib/books/bookFonts.ts).
+              urlPattern: ({ url }) =>
+                url.pathname.startsWith('/assets/') &&
+                /^\/assets\/(noto-|frank-ruhl-libre-|pt-serif-|literata-|eb-garamond-|crimson-pro-).*\.woff2$/.test(url.pathname),
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'p2p-books-fonts',
                 cacheableResponse: { statuses: [0, 200] },
               },
             },
