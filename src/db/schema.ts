@@ -1,5 +1,6 @@
 import {
   bigint,
+  index,
   integer,
   pgTable,
   primaryKey,
@@ -628,4 +629,28 @@ export const p2pBooks = pgTable(
     deletedAt: bigint('deleted_at', { mode: 'number' }),
   },
   (table) => [primaryKey({ name: 'p2p_books_pkey', columns: [table.userId, table.bookHash] })]
+);
+
+// ----------------------------------------------------------------------------
+// Native Android APK push tokens (Firebase Cloud Messaging), one row per phone.
+// Without this table the tokens lived only in the ephemeral SQLite file, so after Cloud Run started
+// a fresh instance no call could ring on a phone until the user opened the app again.
+// MUST stay listed here so publishing never drops it. Column types match server/fcm.ts (PG_FCM_DDL).
+// ----------------------------------------------------------------------------
+export const fcmDeviceTokens = pgTable(
+  'fcm_device_tokens',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    fcmToken: text('fcm_token').notNull().unique(),
+    deviceId: text('device_id'),
+    packageName: text('package_name').notNull().default('com.p2pchats.app'),
+    platform: text('platform').notNull().default('android'),
+    appVersion: text('app_version'),
+    deviceLabel: text('device_label'),
+    lastSeenAt: text('last_seen_at').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [index('fcm_device_tokens_user_idx').on(table.userId)]
 );
