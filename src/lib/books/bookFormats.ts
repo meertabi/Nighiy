@@ -293,14 +293,42 @@ const langText = (x: unknown): string => {
 export async function shrinkCover(blob: Blob | null | undefined): Promise<Blob | null> {
   if (!blob || !blob.size) return null;
   try {
-    const bmp = await createImageBitmap(blob);
-    const w = Math.min(360, bmp.width);
-    const h = Math.round((bmp.height / bmp.width) * w);
+    // createImageBitmap is missing or picky on older iPhones → fall back to an <img>.
+    let src: ImageBitmap | HTMLImageElement;
+    let sw: number;
+    let sh: number;
+    let bmp: ImageBitmap | null = null;
+    try {
+      if (typeof createImageBitmap !== 'function') throw new Error('no createImageBitmap');
+      bmp = await createImageBitmap(blob);
+      src = bmp;
+      sw = bmp.width;
+      sh = bmp.height;
+    } catch {
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = new Image();
+        img.decoding = 'async';
+        await new Promise<void>((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = () => reject(new Error('cover image failed'));
+          img.src = url;
+        });
+        src = img;
+        sw = img.naturalWidth;
+        sh = img.naturalHeight;
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    }
+    if (!sw || !sh) return null;
+    const w = Math.min(360, sw);
+    const h = Math.round((sh / sw) * w);
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
-    canvas.getContext('2d')!.drawImage(bmp, 0, 0, w, h);
-    bmp.close?.();
+    canvas.getContext('2d')!.drawImage(src, 0, 0, w, h);
+    bmp?.close?.();
     return await new Promise<Blob | null>((r) => canvas.toBlob((b) => r(b), 'image/jpeg', 0.82));
   } catch {
     return null;

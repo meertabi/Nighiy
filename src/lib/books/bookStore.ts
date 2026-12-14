@@ -3,7 +3,13 @@
  *
  * Stores
  *  - books : one record per user + book hash (metadata, cover, position, highlights, bookmarks)
- *  - files : the book file itself (Blob), same key
+ *  - files : the book file itself, same key
+ *
+ * Safari / iOS note: WebKit often refuses Blobs inside IndexedDB records ("Error preparing
+ * Blob/File data to be stored in object store"), and it cannot re-write a record that holds a
+ * Blob read back from IndexedDB. So covers are always stored as bytes (ArrayBuffer + type) and
+ * book files are stored as bytes on Apple devices (or whenever a Blob write fails). Records saved
+ * in the old Blob shape are still read. The rest of the app keeps seeing `cover: Blob | null`.
  */
 export type BookFormat = 'epub' | 'mobi' | 'azw3' | 'fb2' | 'cbz' | 'pdf' | 'txt';
 export type BookStatus = 'new' | 'reading' | 'finished';
@@ -99,21 +105,93 @@ function tx<T>(store: 'books' | 'files', mode: IDBTransactionMode, fn: (s: IDBOb
 
 export const bookKey = (uid: string, hash: string): string => `${uid}:${hash}`;
 
+/** Bytes form used inside IndexedDB instead of a Blob (see the Safari note at the top). */
+interface StoredBytes {
+  __bytes: ArrayBuffer;
+  type: string;
+}
+type StoredBook = Omit<LocalBook, 'cover'> & { cover: Blob | StoredBytes | null };
+
+const isStoredBytes = (v: unknown): v is StoredBytes =>
+  !!v && typeof v === 'object' && (v as StoredBytes).__bytes instanceof ArrayBuffer;
+
+/** iPhone / iPad / Mac Safari (and every iOS browser, they all use WebKit). */
+export function isAppleWebKit(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPad|iPhone|iPod/.test(ua)) return true;
+  if (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1) return true; // iPadOS
+  return /Safari\//.test(ua) && !/Chrome|Chromium|CriOS|FxiOS|Edg|OPR|Android/.test(ua);
+}
+
+async function blobToBytes(blob: Blob): Promise<StoredBytes> {
+  let buf: ArrayBuffer;
+  if (typeof blob.arrayBuffer === 'function') buf = await blob.arrayBuffer();
+  else {
+    buf = await new Promise<ArrayBuffer>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result as ArrayBuffer);
+      r.onerror = () => reject(r.error);
+      r.readAsArrayBuffer(blob);
+    });
+  }
+  return { __bytes: buf, type: blob.type || '' };
+}
+
+// Same stored cover → same Blob object, so cover object-URLs stay cached in the UI.
+const coverBlobCache = new Map<string, { len: number; type: string; blob: Blob; bytes: StoredBytes }>();
+
+function fromStored(rec: StoredBook | undefined): LocalBook | undefined {
+  if (!rec) return rec;
+  const c = rec.cover;
+  if (!isStoredBytes(c)) return rec as LocalBook;
+  const hit = coverBlobCache.get(rec.key);
+  if (hit && hit.len === c.__bytes.byteLength && hit.type === c.type) return { ...rec, cover: hit.blob };
+  const blob = new Blob([c.__bytes], { type: c.type || 'image/jpeg' });
+  coverBlobCache.set(rec.key, { len: c.__bytes.byteLength, type: c.type, blob, bytes: c });
+  return { ...rec, cover: blob };
+}
+
+async function toStored(book: LocalBook): Promise<StoredBook> {
+  const c = book.cover as Blob | StoredBytes | null;
+  if (!c || isStoredBytes(c)) return book as StoredBook;
+  if (typeof Blob !== 'undefined' && c instanceof Blob) {
+    const hit = coverBlobCache.get(book.key);
+    if (hit && hit.blob === c) return { ...book, cover: hit.bytes }; // unchanged cover: no re-read
+    try {
+      const bytes = await blobToBytes(c);
+      coverBlobCache.set(book.key, { len: bytes.__bytes.byteLength, type: bytes.type, blob: c, bytes });
+      return { ...book, cover: bytes };
+    } catch {
+      return { ...book, cover: null };
+    }
+  }
+  return { ...book, cover: null };
+}
+
 export async function listBooks(uid: string): Promise<LocalBook[]> {
-  const all = await tx<LocalBook[]>('books', 'readonly', (s) => s.index('uid').getAll(uid) as IDBRequest<LocalBook[]>);
-  return (all || []).filter((b) => !b.deletedAt);
+  return (await listAllBookRecords(uid)).filter((b) => !b.deletedAt);
 }
 
 export async function listAllBookRecords(uid: string): Promise<LocalBook[]> {
-  return (await tx<LocalBook[]>('books', 'readonly', (s) => s.index('uid').getAll(uid) as IDBRequest<LocalBook[]>)) || [];
+  const all = await tx<StoredBook[]>('books', 'readonly', (s) => s.index('uid').getAll(uid) as IDBRequest<StoredBook[]>);
+  return (all || []).map((r) => fromStored(r) as LocalBook);
 }
 
-export function getBook(uid: string, hash: string): Promise<LocalBook | undefined> {
-  return tx<LocalBook | undefined>('books', 'readonly', (s) => s.get(bookKey(uid, hash)) as IDBRequest<LocalBook | undefined>);
+export async function getBook(uid: string, hash: string): Promise<LocalBook | undefined> {
+  const rec = await tx<StoredBook | undefined>('books', 'readonly', (s) => s.get(bookKey(uid, hash)) as IDBRequest<StoredBook | undefined>);
+  return fromStored(rec);
 }
 
 export async function putBook(book: LocalBook): Promise<void> {
-  await tx('books', 'readwrite', (s) => s.put(book));
+  const rec = await toStored(book);
+  try {
+    await tx('books', 'readwrite', (s) => s.put(rec));
+  } catch (err) {
+    // Last resort (storage refuses even the cover bytes): keep the reading data without the cover.
+    if (!rec.cover) throw err;
+    await tx('books', 'readwrite', (s) => s.put({ ...rec, cover: null }));
+  }
 }
 
 /** Read-modify-write; marks the record dirty and bumps updatedAt unless `sync` is false. */
@@ -133,16 +211,33 @@ export async function updateBook(
 }
 
 export async function putFile(uid: string, hash: string, blob: Blob, name: string): Promise<void> {
-  await tx('files', 'readwrite', (s) => s.put({ key: bookKey(uid, hash), blob, name }));
+  const key = bookKey(uid, hash);
+  const putBytes = async () => {
+    const bytes = await blobToBytes(blob);
+    await tx('files', 'readwrite', (s) => s.put({ key, bytes: bytes.__bytes, type: bytes.type, name }));
+  };
+  // Apple devices: bytes straight away (Blob writes fail there). Very large files try the Blob
+  // first so a 300 MB book does not have to be copied into memory.
+  if (isAppleWebKit() && blob.size <= 200 * 1024 * 1024) {
+    await putBytes();
+    return;
+  }
+  try {
+    await tx('files', 'readwrite', (s) => s.put({ key, blob, name }));
+  } catch {
+    await putBytes();
+  }
 }
 
 export async function getFile(uid: string, hash: string): Promise<File | null> {
-  const rec = await tx<{ blob: Blob; name: string } | undefined>(
+  const rec = await tx<{ blob?: Blob; bytes?: ArrayBuffer; type?: string; name: string } | undefined>(
     'files',
     'readonly',
-    (s) => s.get(bookKey(uid, hash)) as IDBRequest<{ blob: Blob; name: string } | undefined>
+    (s) => s.get(bookKey(uid, hash)) as IDBRequest<{ blob?: Blob; bytes?: ArrayBuffer; type?: string; name: string } | undefined>
   );
-  if (!rec?.blob) return null;
+  if (!rec) return null;
+  if (rec.bytes instanceof ArrayBuffer) return new File([rec.bytes], rec.name || 'book', { type: rec.type || '' });
+  if (!rec.blob) return null;
   return new File([rec.blob], rec.name || 'book', { type: rec.blob.type || '' });
 }
 

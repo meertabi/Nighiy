@@ -3,8 +3,11 @@
  * Adapted from foliate-js/pdf.js (MIT, John Factotum). Pages are rendered on demand at the
  * current zoom (canvas + selectable text layer), straight from the file on the device.
  */
-import * as pdfjsLib from 'pdfjs-dist';
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+// The pdf.js "legacy" build is used on purpose: the modern build needs very new browsers
+// (Promise.try, Math.sumPrecise, Map.getOrInsert …) and fails on older iPhones / iPads.
+// The worker is bundled by Vite (`?worker&url`), so it is transpiled for older Safari too.
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import workerUrl from 'pdfjs-dist/legacy/build/pdf.worker.mjs?worker&url';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -29,6 +32,7 @@ const TEXT_LAYER_CSS = `
 type PdfPage = any;
 
 async function render(page: PdfPage, doc: Document, zoom: number) {
+  if (!doc?.documentElement) return; // book was closed while this page was rendering
   const dpr = window.devicePixelRatio || 1;
   const scale = zoom * dpr;
   doc.documentElement.style.transform = `scale(${1 / dpr})`;

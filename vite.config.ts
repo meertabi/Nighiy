@@ -12,6 +12,26 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      // P2P Books on older iPhones (iOS 15 – 16.3): foliate-js uses a regex lookbehind, which
+      // older Safari cannot even parse (the whole reader chunk fails to load). Rewrite it to an
+      // equivalent capture group. Build targets below lower the rest of the syntax.
+      // Also: skip a late re-layout after the book was closed (Safari threw an error there).
+      {
+        name: 'p2p-books-safari-compat',
+        enforce: 'pre',
+        transform(code, id) {
+          if (!id.includes('foliate-js') || !id.includes('paginator')) return null;
+          return {
+            code: code
+              .split(".replace(/(?<=[{\\s;])-epub-/gi, '')")
+              .join(".replace(/([{\\s;])-epub-/gi, '$1')")
+              // closing a book while a page is still laying out: the frame is already gone
+              .split('    expand() {\n        const { documentElement } = this.document\n')
+              .join('    expand() {\n        if (!this.document) return\n        const { documentElement } = this.document\n'),
+            map: null,
+          };
+        },
+      },
       // P2P Books home-screen icons (stored as text in src/lib/books/booksIconsData.ts).
       // Emitted before the PWA plugin builds its precache list, so they work offline too.
       {
@@ -92,6 +112,7 @@ export default defineConfig(() => {
           // downloads only the fonts of the books they open, and keeps them for offline use.
           globIgnores: [
             '**/assets/{noto-*,frank-ruhl-libre-*,pt-serif-*,literata-*,eb-garamond-*,crimson-pro-*}.woff2',
+            '**/assets/pdf.worker*',
           ],
           cleanupOutdatedCaches: true,
           clientsClaim: true,
@@ -255,6 +276,9 @@ export default defineConfig(() => {
       ],
     },
     build: {
+      // Older iPhones / iPads (iOS 15+) must be able to parse every chunk: class static blocks
+      // and other newer syntax are lowered for Safari 15.
+      target: ['safari15', 'ios15', 'chrome100', 'edge100', 'firefox100'],
       rollupOptions: {
         output: {
           manualChunks(id) {

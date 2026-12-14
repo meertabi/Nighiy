@@ -2212,7 +2212,8 @@ export function createApiRouter(): express.Router {
     });
   });
 
-  router.put('/settings', requireAuth, (req: AuthedRequest, res) => {
+  router.put('/settings', requireAuth, async (req: AuthedRequest, res) => {
+    try {
     const {
       theme,
       photoVisibility,
@@ -2257,13 +2258,25 @@ export function createApiRouter(): express.Router {
       void persistProfileToCloud(req.userId!).catch(() => {});
     }
 
-    void persistUserSettingsToCloud(req.userId!).catch(() => {});
+    // Wait (max 6 s) until the change reached the cloud database, so it survives restarts and
+    // new server instances. The client keeps retrying when this reports cloudSaved: false.
+    const cloudSaved = await Promise.race([
+      persistUserSettingsToCloud(req.userId!).then(
+        () => true,
+        (err) => {
+          console.warn('[settings] cloud save failed:', err instanceof Error ? err.message : err);
+          return false;
+        }
+      ),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 6000)),
+    ]);
 
     const updated = db
       .prepare('SELECT * FROM user_settings WHERE user_id = ?')
       .get(req.userId!) as unknown as SettingsRow & { theme: string; encrypted_key_backup: string | null };
 
     res.json({
+      cloudSaved,
       settings: {
         theme: updated.theme,
         photoVisibility: updated.photo_visibility,
@@ -2274,6 +2287,10 @@ export function createApiRouter(): express.Router {
         hasKeyBackup: Boolean(updated.encrypted_key_backup),
       },
     });
+    } catch (err) {
+      console.error('Settings update error:', err);
+      if (!res.headersSent) res.status(500).json({ error: 'Could not save settings.' });
+    }
   });
 
   router.get('/devices', requireAuth, (req: AuthedRequest, res) => {

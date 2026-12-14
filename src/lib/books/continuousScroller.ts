@@ -245,7 +245,7 @@ export class ContinuousScroller extends HTMLElement {
       const h = innerHeight;
       detail.data = Promise.resolve(detail.data).then((data: string) =>
         data
-          .replace(/(?<=[{\s;])-epub-/gi, '')
+          .replace(/([{\s;])-epub-/gi, '$1')
           .replace(/(\d*\.?\d+)vw/gi, (_: string, d: string) => (parseFloat(d) * w) / 100 + 'px')
           .replace(/(\d*\.?\d+)vh/gi, (_: string, d: string) => (parseFloat(d) * h) / 100 + 'px')
       );

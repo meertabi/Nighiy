@@ -33,7 +33,7 @@ import {
 import { clearAllOfflineDataForUser } from '../lib/offlineStore.ts';
 import { nativeRegisterPush, nativeUnregisterPush } from '../lib/nativeAndroid.ts';
 import { clearShellCache, readShellCache, writeShellCache } from '../lib/shellCache.ts';
-import { useTheme } from './ThemeContext.tsx';
+import { isThemeExplicit, pushThemeToServer, useTheme } from './ThemeContext.tsx';
 
 export type WsEventHandler = (event: string, data: Record<string, unknown>) => void;
 
@@ -442,13 +442,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const syncThemeWithServer = useCallback((serverTheme?: ThemeMode | null) => {
     const dirty = isThemeDirty();
     const localTheme = readLocalThemePreference();
-    if (dirty && localTheme) {
-      apiRequest('/settings', {
-        method: 'PUT',
-        body: JSON.stringify({ theme: localTheme }),
-      })
-        .then(() => clearThemeDirty())
-        .catch(() => {});
+    // The theme picked on this device always wins; the server copy only seeds new devices.
+    // If the server holds an old value (or never received the change), repair it.
+    if (localTheme && (dirty || isThemeExplicit())) {
+      if (dirty || serverTheme !== localTheme) pushThemeToServer(localTheme);
       return;
     }
     if (serverTheme) {

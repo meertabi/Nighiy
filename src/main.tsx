@@ -1,3 +1,5 @@
+// Must stay the first import: polyfills for older iPhones (P2P Books' e-book engine needs them).
+import './lib/polyfills.ts';
 import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';

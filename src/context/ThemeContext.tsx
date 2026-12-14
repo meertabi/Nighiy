@@ -60,10 +60,69 @@ function runThemeSwap(next: ThemeMode, commit: () => void) {
     .then(() => root.classList.remove('vt-theme'));
 }
 
+/**
+ * Light/Dark is a per-device choice (like WhatsApp / Telegram). Once the user picks a theme on a
+ * device (`p2p_theme_explicit` = '1'), the server value never overrides it again — the server copy
+ * only seeds new devices. This stops "I turned on Dark mode but after a while it is Light again",
+ * which happened when the server answered with an old/missing value (cold start, a cloud write
+ * that did not land, a fresh instance).
+ */
+export const THEME_EXPLICIT_KEY = 'p2p_theme_explicit';
+
+export function isThemeExplicit(): boolean {
+  try {
+    return localStorage.getItem(THEME_EXPLICIT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markThemeExplicit(): void {
+  try {
+    localStorage.setItem(THEME_EXPLICIT_KEY, '1');
+  } catch {
+    // Ignore
+  }
+}
+
+/** One-time upgrade for devices that chose a theme before this flag existed. */
+function migrateThemeExplicit(saved: string | null, prefersDark: boolean): void {
+  try {
+    if (localStorage.getItem(THEME_EXPLICIT_KEY) !== null) return;
+    if (saved !== 'dark' && saved !== 'light') return;
+    // A saved theme that differs from the phone's own setting was picked by the user.
+    localStorage.setItem(THEME_EXPLICIT_KEY, (saved === 'dark') !== prefersDark ? '1' : '0');
+  } catch {
+    // Ignore
+  }
+}
+
+/**
+ * Saves the theme to the account. `p2p_theme_dirty` is only cleared once the server confirms the
+ * value really reached the cloud database (`cloudSaved`), otherwise it is retried next session.
+ */
+export function pushThemeToServer(next: ThemeMode): void {
+  if (!getAuthToken()) return;
+  apiRequest<{ cloudSaved?: boolean }>('/settings', {
+    method: 'PUT',
+    body: JSON.stringify({ theme: next }),
+  })
+    .then((res) => {
+      if (res && res.cloudSaved === false) return;
+      try {
+        if (localStorage.getItem('p2p_theme') === next) localStorage.removeItem('p2p_theme_dirty');
+      } catch {
+        // Ignore
+      }
+    })
+    .catch(() => {});
+}
+
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<ThemeMode>(() => {
     try {
       const saved = localStorage.getItem('p2p_theme');
+      migrateThemeExplicit(saved, Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches));
       if (saved === 'dark' || saved === 'light') return saved;
       if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
         return 'dark';
@@ -112,21 +171,8 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     } catch {
       if (options?.syncServer === false) return;
     }
-
-    if (getAuthToken()) {
-      apiRequest('/settings', {
-        method: 'PUT',
-        body: JSON.stringify({ theme: next }),
-      })
-        .then(() => {
-          try {
-            localStorage.removeItem('p2p_theme_dirty');
-          } catch {
-            // Ignore
-          }
-        })
-        .catch(() => {});
-    }
+    markThemeExplicit();
+    pushThemeToServer(next);
   }, []);
 
   const toggleTheme = useCallback(() => {
@@ -139,20 +185,8 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       } catch {
         // Ignore
       }
-      if (getAuthToken()) {
-        apiRequest('/settings', {
-          method: 'PUT',
-          body: JSON.stringify({ theme: next }),
-        })
-          .then(() => {
-            try {
-              localStorage.removeItem('p2p_theme_dirty');
-            } catch {
-              // Ignore
-            }
-          })
-          .catch(() => {});
-      }
+      markThemeExplicit();
+      pushThemeToServer(next);
       return next;
     }));
   }, []);
