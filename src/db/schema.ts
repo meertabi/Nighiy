@@ -599,3 +599,33 @@ export const buddyVoices = pgTable('buddy_voices', {
 });
 
 
+
+// ----------------------------------------------------------------------------
+// P2P Books: tiny per-user metadata only (book files stay on the user's device).
+// One row per user + book content hash (title, position, highlights, bookmarks) and one
+// '__prefs__' row with the reader settings. MUST stay listed here so publishing never drops it.
+// Column types match server/books.ts (PG_DDL).
+// ----------------------------------------------------------------------------
+export const p2pBooks = pgTable(
+  'p2p_books',
+  {
+    userId: text('user_id').notNull(),
+    bookHash: text('book_hash').notNull(),
+    title: text('title').notNull().default(''),
+    author: text('author').notNull().default(''),
+    format: text('format').notNull().default(''),
+    sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull().default(0),
+    progress: real('progress').notNull().default(0),
+    location: text('location'),
+    chapter: text('chapter').notNull().default(''),
+    status: text('status').notNull().default('new'),
+    highlightsJson: text('highlights_json').notNull().default('[]'),
+    bookmarksJson: text('bookmarks_json').notNull().default('[]'),
+    settingsJson: text('settings_json'),
+    addedAt: bigint('added_at', { mode: 'number' }).notNull().default(0),
+    openedAt: bigint('opened_at', { mode: 'number' }).notNull().default(0),
+    updatedAt: bigint('updated_at', { mode: 'number' }).notNull().default(0),
+    deletedAt: bigint('deleted_at', { mode: 'number' }),
+  },
+  (table) => [primaryKey({ name: 'p2p_books_pkey', columns: [table.userId, table.bookHash] })]
+);

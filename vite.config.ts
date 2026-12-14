@@ -64,6 +64,16 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/admin/, /^\/khuljasimsim/],
           runtimeCaching: [
             {
+              // P2P Books: the PDF engine worker (1.2 MB) is cached on first use instead of precached.
+              urlPattern: ({ url }) => url.pathname.startsWith('/assets/pdf.worker'),
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'p2p-books-engine',
+                expiration: { maxEntries: 4, maxAgeSeconds: 60 * 60 * 24 * 365 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
+            {
               urlPattern: ({ url }) => url.pathname.startsWith('/api/exclusives/asset/'),
               handler: 'CacheFirst',
               options: {
@@ -213,6 +223,10 @@ export default defineConfig(() => {
             }
             if (id.includes('node_modules/firebase/') || id.includes('node_modules/@firebase/')) {
               return 'firebase';
+            }
+            // P2P Books reader engines: loaded only when a book is opened.
+            if (id.includes('node_modules/pdfjs-dist/')) {
+              return 'books-pdf';
             }
             return undefined;
           },

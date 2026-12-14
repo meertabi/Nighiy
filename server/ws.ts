@@ -4,6 +4,7 @@ import { db } from './db.ts';
 import { getPlatformConfig } from './config.ts';
 import { isBlockedBetween, verifySessionToken, type SessionPayload } from './auth.ts';
 import { persistCallLogToCloud, persistMessageToCloud } from './cloudSync.ts';
+import { clearUserReading } from './books.ts';
 import {
   MAX_OPEN_WS_CONNECTIONS,
   decrementOpenWsCount,
@@ -279,6 +280,8 @@ export function attachWebSocketServer(server: HttpServer): void {
       }
     }
 
+    // P2P Books: a live socket means the user is no longer in reading mode (pushes resume).
+    clearUserReading(userId);
     broadcastPresence(userId, true);
     ws.send(JSON.stringify({ event: 'ws:ready', data: { userId, connectedAt: now } }));
 

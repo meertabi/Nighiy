@@ -9,6 +9,7 @@ import {
   removePushSubscriptionsForDeviceFromCloud,
 } from './cloudSync.ts';
 import { getFcmDeviceIdsForUser, hasActiveFcmTokensForUser, sendFcmPushToUser } from './fcm.ts';
+import { isUserReading } from './books.ts';
 
 export interface VapidKeyConfig {
   publicKey: string;
@@ -209,6 +210,9 @@ export async function sendPushNotificationToUser(
     fcmOnly?: boolean;
   }
 ): Promise<{ sent: number; removed: number }> {
+  // P2P Books reading mode: the user is reading offline — nothing is pushed (no messages, no calls).
+  // Everything is still stored and syncs as soon as the book is closed.
+  if (isUserReading(userId)) return { sent: 0, removed: 0 };
   const skipWebPush = Boolean(opts?.fcmOnly || payload.silent || payload.type === 'message_update');
   const rows = skipWebPush
     ? []

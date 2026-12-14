@@ -119,6 +119,7 @@ import {
   notifyUserNewMessagePush,
   upsertPushSubscription,
 } from './push.ts';
+import { createBooksRouter } from './books.ts';
 import {
   deleteFcmDeviceToken,
   deleteFcmTokensForDevice,
@@ -7338,6 +7339,11 @@ export function createApiRouter(): express.Router {
   // ============================================================================
   // IMMERSION TRANSLATE (AI TRANSLATE EPUB STUDIO & TIMED ACCESS CODES)
   // ============================================================================
+  // ============================================================================
+  // P2P BOOKS (metadata only: name, position, highlights, reader settings)
+  // ============================================================================
+  router.use('/books', createBooksRouter());
+
   router.use('/translate', createTranslateRouter());
   router.use('/khuljasimsim/translate', createKhuljasimsimTranslateRouter());
 

@@ -163,6 +163,9 @@ import { P2PBuddyChitanda } from './P2PBuddyChitanda.tsx';
 import { RichEmojiText } from './RichEmojiText.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { SaleCalculator } from './SaleCalculator.tsx';
+import { OPEN_BOOKS_EVENT } from '../lib/books/bookSync.ts';
+
+const P2PBooks = React.lazy(() => import('./books/P2PBooks.tsx'));
 import { SwipeableChatRow, type ChatRowSwipeSide } from './SwipeableChatRow.tsx';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
 import {
@@ -292,6 +295,7 @@ export function ChatWorkspace({
   const [contactMenuOpen, setContactMenuOpen] = useState(false);
   const [mediaModalOpen, setMediaModalOpen] = useState(false);
   const [saleCalculatorOpen, setSaleCalculatorOpen] = useState(false);
+  const [booksOpen, setBooksOpen] = useState(false);
   const [mikoCallConfirmOpen, setMikoCallConfirmOpen] = useState(false);
   const [mikoCallStatus, setMikoCallStatus] = useState<MikoCallStatus | null>(null);
   const [loadingMikoCallStatus, setLoadingMikoCallStatus] = useState(false);
@@ -423,6 +427,24 @@ export function ChatWorkspace({
     setConfirmState((s) => ({ ...s, open: false }))
   );
   useBackHandler('cw-sale-calculator', saleCalculatorOpen, () => setSaleCalculatorOpen(false));
+  // P2P Books: "Open in P2P Books" (AI Translate Studio) asks the library to open.
+  // Reading is fully offline (no socket, no calls), so a book can't be opened during a call.
+  const activeCallRef = useRef(false);
+  activeCallRef.current = Boolean(activeCall);
+  useEffect(() => {
+    if (activeCall) setBooksOpen(false);
+  }, [activeCall]);
+  const openBooks = useCallback(() => {
+    if (activeCallRef.current) {
+      showToast('Finish the call to open P2P Books.', 'info');
+      return;
+    }
+    setBooksOpen(true);
+  }, [showToast]);
+  useEffect(() => {
+    window.addEventListener(OPEN_BOOKS_EVENT, openBooks);
+    return () => window.removeEventListener(OPEN_BOOKS_EVENT, openBooks);
+  }, [openBooks]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
@@ -4160,6 +4182,15 @@ export function ChatWorkspace({
                 </button>
                 <button
                   type="button"
+                  onClick={openBooks}
+                  title="P2P Books"
+                  aria-label="Open P2P Books"
+                  className="w-9 h-9 rounded-full ios-glass-btn flex items-center justify-center text-slate-800 dark:text-white active:scale-95 transition-transform"
+                >
+                  <BookOpen className="w-[18px] h-[18px]" />
+                </button>
+                <button
+                  type="button"
                   onClick={() => setNewChatOpen(true)}
                   title="New chat"
                   aria-label="New chat"
@@ -6553,6 +6584,12 @@ export function ChatWorkspace({
         }}
       />
 
+      {booksOpen && user?.id && (
+        <React.Suspense fallback={null}>
+          <P2PBooks userId={user.id} onClose={() => setBooksOpen(false)} />
+        </React.Suspense>
+      )}
+
       {saleCalculatorOpen && (
         <SaleCalculator onClose={() => setSaleCalculatorOpen(false)} />
       )}
@@ -6576,7 +6613,8 @@ export function ChatWorkspace({
               mediaModalOpen ||
               safetyModalOpen ||
               clearScopeTarget ||
-              lockModalState.open
+              lockModalState.open ||
+              booksOpen
           )}
         />
       )}

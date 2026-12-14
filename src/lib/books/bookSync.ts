@@ -1,0 +1,282 @@
+/**
+ * P2P Books — library actions + tiny metadata sync with the server.
+ * Only book name/author/format/size, last position, status, highlights, bookmarks and the reader
+ * settings are sent (about 1–2 KB per book). Never the book file.
+ */
+import { apiRequest } from '../api.ts';
+import { isReadingPaused } from './readingMode.ts';
+import {
+  type BookBookmark,
+  type BookFormat,
+  type BookHighlight,
+  type LocalBook,
+  type ReaderPrefs,
+  bookKey,
+  clearPrefsDirty,
+  getBook,
+  listAllBookRecords,
+  loadPrefs,
+  prefsDirty,
+  putBook,
+  putFile,
+  requestPersistentStorage,
+  savePrefs,
+} from './bookStore.ts';
+import { MAX_BOOK_BYTES, detectFormat, hashFile, readBookInfo } from './bookFormats.ts';
+
+interface ServerBook {
+  hash: string;
+  title: string;
+  author: string;
+  format: string;
+  sizeBytes: number;
+  progress: number;
+  location: string | null;
+  chapter: string;
+  status: 'new' | 'reading' | 'finished';
+  highlights: BookHighlight[];
+  bookmarks: BookBookmark[];
+  addedAt: number;
+  openedAt: number;
+  updatedAt: number;
+  deletedAt: number | null;
+}
+interface SyncResponse {
+  books: ServerBook[];
+  prefs: { settings: Partial<ReaderPrefs>; updatedAt: number } | null;
+}
+
+export const LIBRARY_CHANGED = 'p2p:books-library-changed';
+const notifyChanged = () => window.dispatchEvent(new Event(LIBRARY_CHANGED));
+
+function mergeById<T extends { id: string; u: number; d?: 1 }>(a: T[], b: T[]): T[] {
+  const map = new Map<string, T>();
+  for (const x of [...a, ...b]) {
+    const prev = map.get(x.id);
+    if (!prev || x.u > prev.u || (x.u === prev.u && x.d && !prev.d)) map.set(x.id, x);
+  }
+  return Array.from(map.values()).sort((p, q) => p.u - q.u);
+}
+
+function toServer(b: LocalBook): ServerBook {
+  return {
+    hash: b.hash,
+    title: b.title,
+    author: b.author,
+    format: b.format,
+    sizeBytes: b.sizeBytes,
+    progress: b.progress,
+    location: b.location,
+    chapter: b.chapter,
+    status: b.status,
+    highlights: b.highlights,
+    bookmarks: b.bookmarks,
+    addedAt: b.addedAt,
+    openedAt: b.openedAt,
+    updatedAt: b.updatedAt,
+    deletedAt: b.deletedAt,
+  };
+}
+
+/** Merge a server row into the device record (newest position wins; notes are unioned). */
+function mergeIntoLocal(uid: string, local: LocalBook | undefined, s: ServerBook): LocalBook {
+  const base: LocalBook = local ?? {
+    key: bookKey(uid, s.hash),
+    uid,
+    hash: s.hash,
+    title: s.title,
+    author: s.author,
+    format: (s.format as BookFormat) || '',
+    fileName: '',
+    sizeBytes: s.sizeBytes,
+    cover: null,
+    hasFile: false,
+    progress: 0,
+    location: null,
+    chapter: '',
+    status: 'new',
+    highlights: [],
+    bookmarks: [],
+    addedAt: s.addedAt || Date.now(),
+    openedAt: 0,
+    updatedAt: 0,
+    deletedAt: null,
+    dirty: false,
+  };
+  const serverNewer = s.updatedAt > base.updatedAt;
+  const highlights = mergeById(base.highlights, s.highlights || []);
+  const bookmarks = mergeById(base.bookmarks, s.bookmarks || []);
+  // The server lacks something this device has → push it back.
+  const serverMissing =
+    highlights.length > (s.highlights || []).length || bookmarks.length > (s.bookmarks || []).length;
+  return {
+    ...base,
+    ...(serverNewer
+      ? {
+          title: base.hasFile && base.title ? base.title : s.title || base.title,
+          author: base.author || s.author,
+          progress: s.progress,
+          location: s.location,
+          chapter: s.chapter,
+          status: s.status,
+          openedAt: Math.max(base.openedAt, s.openedAt),
+          updatedAt: s.updatedAt,
+          deletedAt: s.deletedAt,
+        }
+      : {}),
+    highlights,
+    bookmarks,
+    dirty: base.dirty || base.updatedAt > s.updatedAt || serverMissing,
+  };
+}
+
+let syncing: Promise<void> | null = null;
+
+/** Pull from the server, merge, then push whatever this device changed. Never runs while reading. */
+export function syncLibrary(uid: string): Promise<void> {
+  if (isReadingPaused() || !navigator.onLine) return Promise.resolve();
+  if (syncing) return syncing;
+  syncing = (async () => {
+    try {
+      const res = await apiRequest<SyncResponse>('/books/sync');
+      const localAll = await listAllBookRecords(uid);
+      const byHash = new Map(localAll.map((b) => [b.hash, b]));
+      for (const s of res.books || []) {
+        const merged = mergeIntoLocal(uid, byHash.get(s.hash), s);
+        byHash.set(s.hash, merged);
+        await putBook(merged);
+      }
+      // Reader settings
+      const localPrefs = loadPrefs();
+      if (res.prefs && res.prefs.updatedAt > localPrefs.updatedAt) {
+        savePrefs({ ...localPrefs, ...res.prefs.settings, updatedAt: res.prefs.updatedAt } as ReaderPrefs, { dirty: false });
+        clearPrefsDirty();
+        window.dispatchEvent(new Event('p2p:books-prefs-changed'));
+      }
+      notifyChanged();
+      await pushDirty(uid, Array.from(byHash.values()));
+    } catch {
+      // offline / server busy — try again next time
+    } finally {
+      syncing = null;
+    }
+  })();
+  return syncing;
+}
+
+export async function pushDirty(uid: string, records?: LocalBook[]): Promise<void> {
+  if (isReadingPaused() || !navigator.onLine) return;
+  const all = records ?? (await listAllBookRecords(uid));
+  const dirty = all.filter((b) => b.dirty);
+  const prefs = loadPrefs();
+  const sendPrefs = prefsDirty();
+  if (!dirty.length && !sendPrefs) return;
+  for (let i = 0; i < Math.max(1, dirty.length); i += 100) {
+    const batch = dirty.slice(i, i + 100);
+    const { updatedAt, ...settings } = prefs;
+    const res = await apiRequest<SyncResponse>('/books/sync', {
+      method: 'PUT',
+      body: JSON.stringify({
+        books: batch.map(toServer),
+        ...(sendPrefs && i === 0 ? { prefs: { settings, updatedAt: updatedAt || Date.now() } } : {}),
+      }),
+    });
+    for (const s of res.books || []) {
+      const cur = await getBook(uid, s.hash);
+      if (!cur) continue;
+      // Keep local edits made while the request was in flight.
+      const stillDirty = cur.updatedAt > s.updatedAt;
+      await putBook({
+        ...cur,
+        highlights: mergeById(cur.highlights, s.highlights || []),
+        bookmarks: mergeById(cur.bookmarks, s.bookmarks || []),
+        dirty: stillDirty,
+      });
+    }
+    if (sendPrefs && i === 0) clearPrefsDirty();
+  }
+}
+
+export class BookImportError extends Error {}
+
+/**
+ * Add a file from the user's device to the library (or re-attach the file of a book that was
+ * read on another device: same content → same id → resumes at the saved position).
+ */
+export async function importBookFile(
+  uid: string,
+  file: File,
+  source: 'translate' | 'import' = 'import'
+): Promise<LocalBook> {
+  if (file.size > MAX_BOOK_BYTES) throw new BookImportError('This file is larger than 300 MB.');
+  if (!file.size) throw new BookImportError('This file is empty.');
+  const format = await detectFormat(file);
+  if (!format) throw new BookImportError('Unsupported file. Use EPUB, PDF, MOBI, AZW3, FB2, CBZ or TXT.');
+  const hash = await hashFile(file);
+  const existing = await getBook(uid, hash);
+  requestPersistentStorage();
+  await putFile(uid, hash, file, file.name || `book.${format}`);
+  const needInfo = !existing || !existing.cover || !existing.hasFile;
+  const info = needInfo ? await readBookInfo(file, format, file.name || 'book') : null;
+  const now = Date.now();
+  const rec: LocalBook = existing
+    ? {
+        ...existing,
+        title: info?.title || existing.title,
+        author: info?.author || existing.author,
+        cover: existing.cover || info?.cover || null,
+        format,
+        fileName: file.name,
+        sizeBytes: file.size,
+        hasFile: true,
+        deletedAt: null,
+        dirty: existing.deletedAt ? true : existing.dirty,
+        updatedAt: existing.deletedAt ? now : existing.updatedAt,
+        source: existing.source || source,
+      }
+    : {
+        key: bookKey(uid, hash),
+        uid,
+        hash,
+        title: info?.title || file.name,
+        author: info?.author || '',
+        format,
+        fileName: file.name,
+        sizeBytes: file.size,
+        cover: info?.cover || null,
+        hasFile: true,
+        progress: 0,
+        location: null,
+        chapter: '',
+        status: 'new',
+        highlights: [],
+        bookmarks: [],
+        addedAt: now,
+        openedAt: 0,
+        updatedAt: now,
+        deletedAt: null,
+        dirty: true,
+        source,
+      };
+  await putBook(rec);
+  notifyChanged();
+  void pushDirty(uid).catch(() => undefined);
+  return rec;
+}
+
+// ---------------------------------------------------------------------------
+// "Open in P2P Books" (e.g. from AI Translate Studio)
+// ---------------------------------------------------------------------------
+export const OPEN_BOOKS_EVENT = 'p2p:books-open';
+let pendingImport: { file: File; source: 'translate' | 'import' } | null = null;
+
+export function requestOpenInBooks(file?: File, source: 'translate' | 'import' = 'translate'): void {
+  if (file) pendingImport = { file, source };
+  window.dispatchEvent(new Event(OPEN_BOOKS_EVENT));
+}
+
+export function takePendingImport(): { file: File; source: 'translate' | 'import' } | null {
+  const p = pendingImport;
+  pendingImport = null;
+  return p;
+}

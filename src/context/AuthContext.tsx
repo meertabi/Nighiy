@@ -7,6 +7,7 @@ import type {
   UserProfile,
 } from '../types/index.ts';
 import { apiRequest, getAuthToken, setAuthToken } from '../lib/api.ts';
+import { isReadingPaused, onReadingModeChange } from '../lib/books/readingMode.ts';
 import {
   clearCryptoSessionCaches,
   clearDeviceKeyHistory,
@@ -492,6 +493,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const syncMeteredRealtime = useCallback(async () => {
+    // P2P Books reading mode: stay fully offline until the book is closed.
+    if (isReadingPaused()) {
+      disconnectMeteredRealtime(null);
+      return;
+    }
     const activeUser = userRef.current;
     const token = getAuthToken();
     if (!activeUser || !token) {
@@ -578,6 +584,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const connectWs = useCallback(
     (token: string) => {
+      // P2P Books reading mode: no socket while a book is open (reconnects on close).
+      if (isReadingPaused()) return;
       if (
         wsRef.current &&
         (wsRef.current.readyState === WebSocket.OPEN ||
@@ -799,6 +807,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     void refreshPlatformStatus();
     const handleResume = () => {
+      if (isReadingPaused()) return;
       void refreshPlatformStatus();
       const current = getAuthToken();
       if (current) {
@@ -868,6 +877,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       disconnectWs();
     };
   }, [disconnectMeteredRealtime, disconnectWs, refreshPlatformStatus]);
+
+  // P2P Books: opening a book closes every realtime connection; closing it fires `online`,
+  // which runs handleResume above (instant reconnect + chat sync).
+  useEffect(
+    () =>
+      onReadingModeChange((paused) => {
+        if (!paused) return;
+        disconnectWs();
+        disconnectMeteredRealtime(null);
+      }),
+    [disconnectMeteredRealtime, disconnectWs]
+  );
 
   // Background session validation without blocking initial render when cached shell exists
   useEffect(() => {

@@ -31,6 +31,7 @@ import {
 import { getAuthToken, notifyRateLimited, parseRetryAfterHeader } from '../lib/api.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
+import { requestOpenInBooks } from '../lib/books/bookSync.ts';
 
 export type SupportedLanguage =
   | 'English'
@@ -895,6 +896,28 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     }
   };
 
+  const [openingInBooksId, setOpeningInBooksId] = useState<string | null>(null);
+  const handleOpenInBooks = async (job: TranslateJob) => {
+    if (openingInBooksId) return;
+    setOpeningInBooksId(job.id);
+    try {
+      const href = job.cloudBackup?.downloadUrl || `/api/translate/jobs/${job.id}/download`;
+      const headers = new Headers({ 'X-Requested-With': 'XMLHttpRequest' });
+      const token = getAuthToken();
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+      const res = await fetch(href, { headers, credentials: 'include' });
+      if (!res.ok) throw new Error(`Request failed (${res.status})`);
+      const blob = await res.blob();
+      const safeTitle = (job.title || 'Translated book').replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 120) || 'Translated book';
+      const file = new File([blob], `${safeTitle}.epub`, { type: 'application/epub+zip' });
+      requestOpenInBooks(file, 'translate');
+    } catch (err) {
+      showToast(err instanceof Error ? `Could not open in P2P Books: ${err.message}` : 'Could not open in P2P Books.', 'error');
+    } finally {
+      setOpeningInBooksId(null);
+    }
+  };
+
   const handleCopyDownloadLink = async (job: TranslateJob) => {
     const dlPath = job.cloudBackup?.downloadUrl;
     if (!dlPath || job.cloudBackup?.expired) {
@@ -1349,9 +1372,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                     </form>
                   )}
                   <p className="text-[11px] leading-relaxed text-amber-800 dark:text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2">
-                    Your API key is stored on our backend and is visible to the administrator together with its API URL.
-                    After use, revoke it (permanently delete it at your provider) and create a new one. Removing it from P2P
-                    does not remove it from the admin dashboard.
+                    Your API key is stored on our backend and is visible to the administrator. After use, revoke it.
                   </p>
                 </>
               )}
@@ -1769,6 +1790,19 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                           <Download className="w-4 h-4" />
                           Download .epub
                         </a>
+                        <button
+                          type="button"
+                          disabled={openingInBooksId === activeJob.id}
+                          onClick={() => void handleOpenInBooks(activeJob)}
+                          className="px-4 py-2.5 rounded-full ios-glass-btn text-xs sm:text-sm font-semibold text-slate-800 dark:text-white inline-flex items-center gap-1.5 whitespace-nowrap min-h-[42px] disabled:opacity-60 active:scale-97 transition-all"
+                        >
+                          {openingInBooksId === activeJob.id ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <BookOpen className="w-4 h-4 text-[#0A84FF]" />
+                          )}
+                          Open in P2P Books
+                        </button>
                         {activeJob.cloudBackup?.downloadUrl && (
                           <button
                             type="button"
@@ -1982,6 +2016,18 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                               ) : (
                                 <Link2 className="w-4 h-4" />
                               )}
+                            </button>
+                          )}
+                          {canDownload && (
+                            <button
+                              type="button"
+                              disabled={openingInBooksId === job.id}
+                              onClick={() => void handleOpenInBooks(job)}
+                              className="w-8 h-8 rounded-full hover:bg-[#0A84FF]/12 flex items-center justify-center text-[#0A84FF] disabled:opacity-60"
+                              title="Open in P2P Books"
+                              aria-label={`Open ${job.title} in P2P Books`}
+                            >
+                              {openingInBooksId === job.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <BookOpen className="w-4 h-4" />}
                             </button>
                           )}
                           {canDownload && (
