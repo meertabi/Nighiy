@@ -39,7 +39,7 @@ import {
 } from '../../lib/books/bookStore.ts';
 import { openBookObject } from '../../lib/books/bookFormats.ts';
 import { openWithRenderer } from '../../lib/books/continuousScroller.ts';
-import { detectBookLanguage, detectDocLanguage, fontPlanFor } from '../../lib/books/bookLang.ts';
+import { bookOtherLanguages, detectBookLanguage, detectDocLanguage, fontPlanFor } from '../../lib/books/bookLang.ts';
 import { applyFontPlan, preloadFontPlan } from '../../lib/books/bookFonts.ts';
 import { enterReadingMode, exitReadingMode } from '../../lib/books/readingMode.ts';
 import { useBackHandler } from '../../hooks/useBackHandler.ts';
@@ -480,11 +480,20 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           // The font files come from the device cache when offline.
           const within = <T,>(p: Promise<T>, ms: number, fallback: T) =>
             Promise.race([p.catch(() => fallback), new Promise<T>((r) => window.setTimeout(() => r(fallback), ms))]);
-          bookLangRef.current = await within(detectBookLanguage(obj), 2500, book.lang || '');
-          if (bookLangRef.current && bookLangRef.current !== book.lang) {
-            void updateBook(uid, book.hash, { lang: bookLangRef.current }, { sync: false }).catch(() => undefined);
+          let detected = false;
+          bookLangRef.current = await within(
+            detectBookLanguage(obj).then((l) => ((detected = true), l)),
+            2500,
+            book.lang || ''
+          );
+          // bilingual book (e.g. English + Urdu): the second language's font is made ready too
+          const others = detected ? bookOtherLanguages(obj) : book.langs || [];
+          const sameOthers = (book.langs || []).join(',') === others.join(',');
+          if ((bookLangRef.current && bookLangRef.current !== book.lang) || (detected && !sameOthers)) {
+            void updateBook(uid, book.hash, { lang: bookLangRef.current || book.lang, langs: others }, { sync: false }).catch(() => undefined);
           }
-          await within(preloadFontPlan(fontPlanFor(bookLangRef.current)), 3000, false);
+          const plans = [bookLangRef.current, ...others].map((l) => fontPlanFor(l));
+          await within(Promise.all(plans.map((p) => preloadFontPlan(p))).then((r) => r.every(Boolean)), 3000, false);
           if (cancelled) {
             obj?.destroy?.();
             return;

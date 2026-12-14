@@ -74,6 +74,21 @@ export default defineConfig(() => {
           theme_color: '#00A884',
           background_color: '#000000',
           categories: ['communication', 'social'],
+          // Share a book from another app → "p2p" adds it to P2P Books (installed app, Android).
+          // The service worker receives it (public/push-sw.js) and keeps it on this device.
+          share_target: {
+            action: '/books/share-target?from=chats',
+            method: 'POST',
+            enctype: 'multipart/form-data',
+            params: {
+              files: [
+                {
+                  name: 'books',
+                  accept: ['application/epub+zip', '.epub', 'application/pdf', '.pdf', 'application/x-mobipocket-ebook', '.mobi', '.prc', 'application/vnd.amazon.ebook', '.azw', '.azw3', '.kf8', 'application/x-fictionbook+xml', '.fb2', '.fbz', 'application/vnd.comicbook+zip', 'application/x-cbz', '.cbz', 'text/plain', '.txt'],
+                },
+              ],
+            },
+          },
           // Long-press the app icon → "P2P Books" opens the library directly (works offline).
           shortcuts: [
             {

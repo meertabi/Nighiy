@@ -344,7 +344,20 @@ export async function detectBookLanguage(book: AnyBook): Promise<string> {
     }
     if (text.length > 9000) break;
   }
-  return decideLanguage(meta, text.trim() ? guessTextLanguage(text) : null);
+  const lang = decideLanguage(meta, text.trim() ? guessTextLanguage(text) : null);
+  try {
+    if (book && typeof book === 'object') bookOthers.set(book, text.trim() ? otherScriptLanguages(text, lang) : []);
+  } catch {
+    // ignore
+  }
+  return lang;
+}
+
+const bookOthers = new WeakMap<object, string[]>();
+
+/** Second languages of a bilingual book found by detectBookLanguage (e.g. ["ur"] for English + Urdu). */
+export function bookOtherLanguages(book: AnyBook): string[] {
+  return (book && typeof book === 'object' && bookOthers.get(book)) || [];
 }
 
 /** Language of one chapter document, falling back to the book language for short chapters. */
@@ -354,4 +367,221 @@ export function detectDocLanguage(doc: Document, bookLang: string): string {
   if (guess.letters < 120) return bookLang;
   const declared = metaLanguage(doc.documentElement?.getAttribute('lang') || doc.documentElement?.getAttribute('xml:lang') || '');
   return decideLanguage(declared || bookLang, guess);
+}
+
+// ---------------------------------------------------------------------------
+// Bilingual / mixed pages: every paragraph gets the font of its own language
+// ---------------------------------------------------------------------------
+// A bilingual book (e.g. the translator's "original + translation" output, or any English + Urdu
+// book) has two languages on the same page. The page font follows the main language; the
+// paragraphs in the other language are tagged here (data-p2p-lang + lang + dir), and
+// bookFonts.ts gives those paragraphs the font of their language. Only attributes are changed —
+// no nodes are added or removed, so highlights and reading positions (CFI) stay valid.
+
+const XML_NS = 'http://www.w3.org/XML/1998/namespace';
+const BLOCK_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, dd, dt, td, th, figcaption, caption, div';
+const MAX_BLOCKS = 8000;
+
+/** One representative language per script (used when the text is too short to tell more). */
+const SCRIPT_LANG: Record<Script, string> = {
+  arabic: 'ar', deva: 'hi', beng: 'bn', guru: 'pa', gujr: 'gu', taml: 'ta', telu: 'te', knda: 'kn',
+  mlym: 'ml', sinh: 'si', thai: 'th', hebr: 'he', cyrl: 'ru', greek: 'el', han: 'zh', kana: 'ja',
+  hangul: 'ko', latin: 'en',
+};
+
+/** Script family of a script ("han", "kana" and "hangul" are one family: CJK). */
+function familyOf(s: Script): string {
+  return s === 'han' || s === 'kana' || s === 'hangul' ? 'cjk' : SCRIPT_GROUP(SCRIPT_LANG[s]);
+}
+
+/** Script family of a language ("ur" → "arabic", "fr" → "latin", "ja" → "cjk"). */
+function familyOfLang(lang: string): string {
+  const l = (lang || '').toLowerCase();
+  if (l === 'el' || l === 'grc') return 'el';
+  if (l === 'he' || l === 'yi' || l === 'iw') return 'he';
+  if (l === 'bn' || l === 'as' || l === 'mni') return 'bn';
+  if (l === 'pa' || l === 'pa-guru') return 'pa';
+  const g = SCRIPT_GROUP(l);
+  return g === l && !['gu', 'ta', 'te', 'kn', 'ml', 'si', 'th'].includes(l) ? 'latin' : g;
+}
+
+interface ScriptCount {
+  top: Script | null;
+  family: string;
+  share: number;
+  letters: number;
+}
+
+function countScripts(text: string, limit = 4000): ScriptCount {
+  const counts = new Map<string, number>();
+  const first = new Map<string, Script>();
+  let letters = 0;
+  let n = 0;
+  for (const ch of text) {
+    if (++n > limit) break;
+    const s = scriptOf(ch.codePointAt(0) || 0);
+    if (!s) continue;
+    const f = familyOf(s);
+    counts.set(f, (counts.get(f) || 0) + 1);
+    if (!first.has(f)) first.set(f, s);
+    letters += 1;
+  }
+  let family = '';
+  let topN = 0;
+  for (const [f, c] of counts) {
+    if (c > topN) {
+      family = f;
+      topN = c;
+    }
+  }
+  return { top: first.get(family) || null, family, share: letters ? topN / letters : 0, letters };
+}
+
+/** Letters per script family in a text (for the quick "is this page mixed?" check). */
+function familyLetters(text: string, limit = 200000): Map<string, number> {
+  const counts = new Map<string, number>();
+  let n = 0;
+  for (const ch of text) {
+    if (++n > limit) break;
+    const s = scriptOf(ch.codePointAt(0) || 0);
+    if (s) counts.set(familyOf(s), (counts.get(familyOf(s)) || 0) + 1);
+  }
+  return counts;
+}
+
+function explicitLangOf(el: Element): string {
+  const owner = el.closest('[*|lang]');
+  if (!owner) return '';
+  const name = owner.localName.toLowerCase();
+  if (name === 'html' || name === 'body') return '';
+  if (owner.hasAttribute('data-p2p-lang')) return owner.getAttribute('data-p2p-lang') || '';
+  return metaLanguage(owner.getAttribute('lang') || owner.getAttributeNS(XML_NS, 'lang') || '');
+}
+
+/**
+ * Tag the paragraphs of a page that are in a different language from the page (docLang).
+ * Returns the other languages found (e.g. ["ur"] on an English + Urdu page), [] for normal pages.
+ * Safe to call again on the same page.
+ */
+export function tagBlockLanguages(doc: Document, docLang: string): string[] {
+  const root = doc.documentElement;
+  const body = doc.body;
+  if (!root || !body) return [];
+  if (root.hasAttribute('data-p2p-mixed')) {
+    const prev = root.getAttribute('data-p2p-mixed') || '';
+    return prev ? prev.split(',') : [];
+  }
+  const done = (langs: string[]): string[] => {
+    root.setAttribute('data-p2p-mixed', langs.join(','));
+    return langs;
+  };
+  const pageLang = (docLang || '').toLowerCase();
+  const pageFamily = pageLang ? familyOfLang(pageLang) : 'latin';
+
+  // Quick check: one script and no language marks inside the page → nothing to do.
+  const hasExplicit = Boolean(body.querySelector('[*|lang]'));
+  if (!hasExplicit) {
+    const fams = Array.from(familyLetters(body.textContent || '').values()).sort((a, b) => b - a);
+    if (fams.length < 2 || fams[1] < 40) return done([]);
+  }
+
+  // Leaf blocks (paragraphs, headings, list items, cells ... that hold text, not other blocks).
+  type Block = { el: Element; sc: ScriptCount; explicit: string; text: string };
+  const blocks: Block[] = [];
+  const all = body.querySelectorAll(BLOCK_SEL);
+  for (let i = 0; i < all.length && blocks.length < MAX_BLOCKS; i++) {
+    const el = all[i];
+    if (el.querySelector(BLOCK_SEL)) continue;
+    if (el.closest('pre, code, svg, math')) continue;
+    const text = el.textContent || '';
+    const sc = countScripts(text);
+    if (sc.letters < 2 || !sc.top) continue;
+    blocks.push({ el, sc, explicit: explicitLangOf(el), text });
+  }
+  if (!blocks.length) return done([]);
+
+  // Language of each script family on this page, decided from all its paragraphs together.
+  // A language mark (lang="…") on a paragraph is trusted when it matches the paragraph's script.
+  const trusted = (b: Block) => b.explicit && b.sc.share >= 0.6 && familyOfLang(b.explicit) === b.sc.family;
+  const famText = new Map<string, string>();
+  const famMarked = new Set<string>();
+  for (const b of blocks) {
+    if (b.sc.share < 0.6) continue;
+    if (trusted(b)) {
+      famMarked.add(b.sc.family);
+      continue;
+    }
+    const prev = famText.get(b.sc.family) || '';
+    if (prev.length < 12000) famText.set(b.sc.family, `${prev} ${b.text}`);
+  }
+  const famLang = new Map<string, string>();
+  for (const [fam, text] of famText) {
+    const g = guessTextLanguage(text);
+    const firstScript = blocks.find((b) => b.sc.family === fam)?.sc.top || 'latin';
+    if (fam === pageFamily && !famMarked.has(fam)) {
+      // the page's own script: keep the page language (no tagging)
+      famLang.set(fam, pageLang);
+    } else if (fam === pageFamily) {
+      // same script as the page AND marked paragraphs (e.g. English original + French translation):
+      // the unmarked paragraphs are the other language only when the text clearly says so
+      famLang.set(fam, g.lang && g.confidence >= 0.55 ? g.lang : pageLang);
+    } else {
+      famLang.set(fam, g.lang && familyOfLang(g.lang) === fam ? g.lang : SCRIPT_LANG[firstScript]);
+    }
+  }
+
+  const found = new Set<string>();
+  for (const b of blocks) {
+    let lang = '';
+    if (trusted(b)) lang = b.explicit;
+    else if (b.sc.share >= 0.6) lang = famLang.get(b.sc.family) || '';
+    if (!lang) continue;
+    const el = b.el;
+    if (lang === pageLang || (!pageLang && lang === 'en')) {
+      // page language: only fix the direction (e.g. an English page of a book marked as Urdu,
+      // which the reader lays out right-to-left)
+      const rtlPage = fontPlanFor(lang).rtl;
+      const cur = (el.closest('[dir]')?.getAttribute('dir') || 'ltr').toLowerCase();
+      if (rtlPage !== (cur === 'rtl')) el.setAttribute('dir', rtlPage ? 'rtl' : 'ltr');
+      continue;
+    }
+    el.setAttribute('data-p2p-lang', lang);
+    if ((el.getAttribute('lang') || '').toLowerCase() !== lang) {
+      el.setAttribute('lang', lang);
+      try {
+        el.setAttributeNS(XML_NS, 'xml:lang', lang);
+      } catch {
+        // ignore
+      }
+    }
+    // direction of its own language (an English paragraph on an Urdu page stays left-to-right)
+    const rtl = fontPlanFor(lang).rtl;
+    const dirOwner = el.closest('[dir]');
+    const current = (dirOwner?.getAttribute('dir') || 'ltr').toLowerCase();
+    if (rtl && current !== 'rtl') el.setAttribute('dir', 'rtl');
+    else if (!rtl && current === 'rtl') el.setAttribute('dir', 'ltr');
+    found.add(lang);
+  }
+  return done(Array.from(found).slice(0, 4));
+}
+
+/** Other languages in a text sample (different scripts only), e.g. "ur" in an English + Urdu book. */
+export function otherScriptLanguages(text: string, mainLang: string): string[] {
+  const mainFamily = mainLang ? familyOfLang(mainLang) : 'latin';
+  const buf = new Map<string, string>();
+  let last = '';
+  for (const ch of text.slice(0, 30000)) {
+    const s = scriptOf(ch.codePointAt(0) || 0);
+    if (s) last = familyOf(s);
+    if (!last) continue;
+    buf.set(last, (buf.get(last) || '') + ch);
+  }
+  const out: string[] = [];
+  for (const [fam, t] of buf) {
+    if (fam === mainFamily) continue;
+    const g = guessTextLanguage(t);
+    if (g.letters < 200) continue;
+    out.push(g.lang && familyOfLang(g.lang) === fam ? g.lang : fam === 'arabic' ? 'ar' : g.lang || '');
+  }
+  return out.filter(Boolean).slice(0, 3);
 }

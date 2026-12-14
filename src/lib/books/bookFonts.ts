@@ -7,7 +7,7 @@
  * the website is down) once they have been used one time.
  */
 import { BOOK_FONTS, type BookFontFile, type BookFontId } from './bookFontFiles.ts';
-import { type FontPlan } from './bookLang.ts';
+import { fontPlanFor, tagBlockLanguages, type FontPlan } from './bookLang.ts';
 
 const CACHE = 'p2p-books-fonts';
 const bytes = new Map<string, Promise<ArrayBuffer | null>>();
@@ -145,6 +145,44 @@ export function planCss(plan: FontPlan): string {
   return rules.join('\n');
 }
 
+/** Font family of a plan, as used first in a font-family list ("" = none). */
+function primaryFamily(plan: FontPlan): string {
+  if (plan.font) return `"${BOOK_FONTS[plan.font].family}"`;
+  return plan.stack || '';
+}
+
+/**
+ * Bilingual pages: CSS for the paragraphs tagged with another language (bookLang.ts
+ * tagBlockLanguages → data-p2p-lang). Each one gets the font of its own language, so an
+ * English + Urdu page shows English in the English font and Urdu in Nastaliq at the same time.
+ * The downloaded script fonts only cover their own letters (unicode-range), so they are also
+ * listed after the paragraph's font: an Urdu word inside an English paragraph is still Nastaliq.
+ */
+export function mixedCss(page: FontPlan, others: FontPlan[]): string {
+  if (!others.length) return '';
+  const scriptFaces = [page, ...others].filter((p) => p.kind === 'script' && p.font).map(primaryFamily);
+  const rules: string[] = [];
+  for (const p of others) {
+    const sel = `[data-p2p-lang="${p.lang}"]`;
+    const textSel = `${sel}, ${sel} *:not(pre):not(code):not(kbd):not(samp):not(tt):not(svg):not(svg *):not(math):not(math *)`;
+    const own = primaryFamily(p);
+    const extra = scriptFaces.filter((f) => f !== own);
+    let latin = 'var(--p2p-latin-font, ui-serif, Georgia, serif)';
+    if (p.kind === 'latin' && p.font) latin = `var(--p2p-latin-font, ${own}, ui-serif, Georgia, serif)`;
+    const list = p.kind === 'script' && own ? [own, ...extra, latin] : [...extra, latin];
+    rules.push(`${textSel} { font-family: ${list.join(', ')} !important; }`);
+    // size and line height of its own script, not of the page's script
+    const pageScale = page.scale && page.scale !== 1 ? page.scale : 1;
+    const scale = (p.scale || 1) / pageScale;
+    const decl: string[] = [];
+    if (Math.abs(scale - 1) > 0.001) decl.push(`font-size: ${scale.toFixed(4)}em !important;`);
+    if (p.minLineHeight) decl.push(`line-height: max(var(--p2p-lh, 1.5), ${p.minLineHeight}) !important;`);
+    else if (page.minLineHeight) decl.push('line-height: var(--p2p-lh, 1.5) !important;');
+    if (decl.length) rules.push(`${sel} { ${decl.join(' ')} }`);
+  }
+  return rules.join('\n');
+}
+
 /**
  * Apply a plan to one book page: language/direction attributes, FontFace objects and CSS.
  * Safe to call again (replaces the previous plan of that page).
@@ -156,8 +194,16 @@ export function applyFontPlan(doc: Document, plan: FontPlan): Promise<void> {
     const declared = (root.getAttribute('lang') || '').toLowerCase().split('-')[0];
     if (plan.lang && declared !== plan.lang.split('-')[0]) root.setAttribute('lang', plan.lang);
     if (plan.rtl && root.getAttribute('dir') !== 'rtl' && !doc.body?.getAttribute('dir')) root.setAttribute('dir', 'rtl');
+    // bilingual page: paragraphs in another language get that language's font too
+    let others: FontPlan[] = [];
+    try {
+      others = tagBlockLanguages(doc, plan.lang).map((l) => fontPlanFor(l));
+    } catch {
+      others = [];
+    }
+    extraPlans.set(doc, others);
     let style = doc.getElementById(STYLE_ID) as HTMLStyleElement | null;
-    const css = planCss(plan);
+    const css = [planCss(plan), mixedCss(plan, others)].filter(Boolean).join('\n');
     if (!css) {
       style?.remove();
     } else {
@@ -172,5 +218,8 @@ export function applyFontPlan(doc: Document, plan: FontPlan): Promise<void> {
   } catch {
     // never block a page because of fonts
   }
-  return addFontFaces(doc, plan).catch(() => undefined);
+  const extra = extraPlans.get(doc) || [];
+  return Promise.all([plan, ...extra].map((p) => addFontFaces(doc, p).catch(() => undefined))).then(() => undefined);
 }
+
+const extraPlans = new WeakMap<Document, FontPlan[]>();

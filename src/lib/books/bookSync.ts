@@ -273,6 +273,7 @@ export async function importBookFile(
         sizeBytes: file.size,
         hasFile: true,
         lang: info?.lang || existing.lang,
+        langs: info?.langs?.length ? info.langs : existing.langs,
         deletedAt: null,
         dirty: existing.deletedAt ? true : existing.dirty,
         updatedAt: existing.deletedAt ? now : existing.updatedAt,
@@ -302,6 +303,7 @@ export async function importBookFile(
         dirty: true,
         source,
         lang: info?.lang || '',
+        langs: info?.langs || [],
       };
   await putBook(rec);
   notifyChanged();

@@ -164,6 +164,15 @@ async function startServer() {
     next();
   });
 
+  // P2P Books "Share" from other apps (installed web app): the service worker answers this POST
+  // and keeps the files on the device. Only when no service worker is active does it reach the
+  // server: drop the upload (books never go to the server) and tell the library.
+  app.post('/books/share-target', (req, res) => {
+    req.resume();
+    const launch = req.query.from === 'chats' ? 'p2p' : 'books-app';
+    res.redirect(303, `/books?source=${launch}&shared=pwa-failed`);
+  });
+
   app.use(express.json({ limit: '1mb' }));
   app.use('/api/admin', (_req, res) => {
     res.status(404).json({ error: 'Not found.' });
@@ -280,7 +289,9 @@ async function startServer() {
             base === 'index.html' ||
             base === 'sw.js' ||
             base === 'registerSW.js' ||
-            base === 'manifest.webmanifest'
+            base === 'manifest.webmanifest' ||
+            base === 'push-sw.js' ||
+            base === 'books.webmanifest'
           ) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {

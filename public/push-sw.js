@@ -314,3 +314,58 @@ self.addEventListener('notificationclick', (event) => {
     })()
   );
 });
+
+/* P2P Books — "Share" from other apps (installed web app on Android).
+ * The manifests (books.webmanifest, main manifest) declare a share_target that POSTs the
+ * shared files here. They are kept on this device in the Cache Storage inbox and the library
+ * opens; src/lib/books/sharedInbox.ts imports them and empties the inbox. */
+const P2P_SHARE_INBOX = 'p2p-share-inbox-v1';
+const P2P_SHARE_PREFIX = '/__p2p-share-inbox/';
+const P2P_BOOK_EXT = /\.(epub|pdf|mobi|azw3?|kf8|prc|fb2|fbz|zip|cbz|txt)$/i;
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'POST') return;
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return;
+  }
+  if (url.origin !== self.location.origin || url.pathname !== '/books/share-target') return;
+  event.respondWith(
+    (async () => {
+      let count = 0;
+      let firstName = '';
+      try {
+        const form = await req.formData();
+        const cache = await caches.open(P2P_SHARE_INBOX);
+        const stamp = Date.now();
+        for (const value of form.getAll('books')) {
+          if (!value || typeof value === 'string') continue;
+          const name = String(value.name || 'Shared book').slice(0, 180);
+          if (!P2P_BOOK_EXT.test(name) && !/epub|pdf|mobipocket|ebook|fictionbook|comicbook|text\/plain/i.test(value.type || '')) continue;
+          await cache.put(
+            new Request(`${P2P_SHARE_PREFIX}${stamp}-${count}`),
+            new Response(value, {
+              headers: {
+                'Content-Type': value.type || 'application/octet-stream',
+                'X-P2P-Name': encodeURIComponent(name),
+              },
+            })
+          );
+          if (!count) firstName = name;
+          count += 1;
+        }
+      } catch {
+        count = 0;
+      }
+      // shared to "p2p" (chats app) → the library opens inside the chats app (with its X)
+      const launch = url.searchParams.get('from') === 'chats' ? 'p2p' : 'books-app';
+      const target = count
+        ? `/books?source=${launch}&shared=pwa&n=${count}&name=${encodeURIComponent(firstName)}`
+        : `/books?source=${launch}&shared=pwa-failed`;
+      return Response.redirect(target, 303);
+    })()
+  );
+});

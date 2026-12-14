@@ -57,6 +57,7 @@ import {
   rememberBooksUser,
 } from '../../lib/books/booksStandalone.ts';
 import { fontPlanFor } from '../../lib/books/bookLang.ts';
+import { type SharedHint, isAndroidAppShare, readSharedHint, takeSharedBooks } from '../../lib/books/sharedInbox.ts';
 import { prefetchFonts } from '../../lib/books/bookFonts.ts';
 import BookReader from './BookReader.tsx';
 import AddToHomeSheet from './AddToHomeSheet.tsx';
@@ -130,6 +131,9 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
   const [dragOver, setDragOver] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [addHome, setAddHome] = useState(startWithAddToHome);
+  // Android app: a book was sent here with Share; one tap hands it over (see sharedInbox.ts)
+  const [sharedAsk, setSharedAsk] = useState<SharedHint | null>(null);
+  const openNextPickRef = useRef(false);
   // Inside the installed P2P Books app there is nothing to add.
   // Opened from the P2P Books home-screen icon: it is its own app, so no X (it would open the chats
   // inside the Books app) and Back at the library leaves the app instead of going to the chats.
@@ -243,7 +247,37 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId]);
 
+  // Books sent from other apps with Share / "Open with" (Android app, Windows app, installed web app)
+  useEffect(() => {
+    let alive = true;
+    const handle = async (source?: string, n?: number, name?: string) => {
+      const urlHint = readSharedHint();
+      const hint: SharedHint | null = source
+        ? { source, count: Math.max(1, Number(n) || 1), name: String(name || '').slice(0, 160) }
+        : urlHint;
+      if (hint && isAndroidAppShare(hint)) {
+        setSharedAsk(hint);
+        return;
+      }
+      if (hint?.source === 'pwa-failed') {
+        showToast('The shared book did not arrive. Tap + to add it from this device.', 'error');
+      }
+      const files = await takeSharedBooks();
+      if (alive && files.length) await importFiles(files, 'import', files.length === 1);
+    };
+    window.__p2pBooksShared = (source?: string, n?: number, name?: string) => {
+      void handle(source, n, name);
+      return 'ok';
+    };
+    void handle();
+    return () => {
+      alive = false;
+      delete window.__p2pBooksShared;
+    };
+  }, [importFiles, showToast]);
+
   useBackHandler('books-library', !booksApp, onClose);
+  useBackHandler('books-shared', Boolean(sharedAsk), () => setSharedAsk(null));
   useBackHandler('books-action', Boolean(actionFor || infoFor || menuOpen), () => {
     setActionFor(null);
     setInfoFor(null);
@@ -291,7 +325,11 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
   const hasCloudOnly = books.some((b) => !b.hasFile);
 
   // Keep the reading fonts of the books on this device saved for offline use (each font once).
-  const langKey = Array.from(new Set(books.filter((b) => b.hasFile && b.lang).map((b) => b.lang as string))).sort().join(',');
+  const langKey = Array.from(
+    new Set(books.filter((b) => b.hasFile).flatMap((b) => [b.lang || '', ...(b.langs || [])]).filter(Boolean))
+  )
+    .sort()
+    .join(',');
   useEffect(() => {
     if (!langKey || !navigator.onLine) return;
     const t = window.setTimeout(() => void prefetchFonts(langKey.split(',').map((l) => fontPlanFor(l))).catch(() => undefined), 2500);
@@ -348,7 +386,9 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
   const onPick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (files.length) void importFiles(files);
+    const openFirst = openNextPickRef.current && files.length === 1;
+    openNextPickRef.current = false;
+    if (files.length) void importFiles(files, 'import', openFirst);
     else attachForRef.current = null;
   };
 
@@ -711,6 +751,53 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
                   {sort === id && <Check className="w-4 h-4" style={{ color: 'var(--pb-accent)' }} />}
                 </button>
               ))}
+            </motion.div>
+          </>
+        )}
+      </AnimatePresence>
+
+      {/* ---------- a book shared from another app (Android app) ---------- */}
+      <AnimatePresence>
+        {sharedAsk && (
+          <>
+            <motion.div
+              className="absolute inset-0 z-20"
+              style={{ background: 'rgba(0,0,0,.28)' }}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setSharedAsk(null)}
+            />
+            <motion.div
+              role="dialog"
+              aria-label="Add shared book"
+              className="pb-glass pb-glass-strong pb-sheet absolute left-1/2 z-30 w-[calc(100%-16px)] max-w-[480px]"
+              style={{ bottom: 'calc(env(safe-area-inset-bottom) + 8px)', x: '-50%' }}
+              initial={{ y: 60, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 60, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+            >
+              <div className="p-5 text-center">
+                <p className="text-[17px] font-bold">Add to P2P Books</p>
+                <p className="mt-1 text-[14px] truncate" style={{ color: 'var(--pb-fg-2)' }}>
+                  {sharedAsk.count > 1 ? `${sharedAsk.count} books shared with P2P Books` : sharedAsk.name || 'A book was shared with P2P Books'}
+                </p>
+                <button
+                  type="button"
+                  className="pb-press pb-pill mt-4 h-11 w-full bg-[#0a84ff] font-semibold text-white"
+                  onClick={() => {
+                    openNextPickRef.current = true;
+                    setSharedAsk(null);
+                    fileRef.current?.click();
+                  }}
+                >
+                  {sharedAsk.count > 1 ? `Add ${sharedAsk.count} Books` : 'Add Book'}
+                </button>
+                <button type="button" className="pb-press mt-2 h-10 w-full text-[15px] font-medium" style={{ color: 'var(--pb-accent)' }} onClick={() => setSharedAsk(null)}>
+                  Not now
+                </button>
+              </div>
             </motion.div>
           </>
         )}

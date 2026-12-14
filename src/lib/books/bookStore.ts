@@ -58,6 +58,8 @@ export interface LocalBook {
   source?: 'translate' | 'import';
   /** detected language of the book (device only; picks the automatic reading font) */
   lang?: string;
+  /** second languages of a bilingual book, e.g. ["ur"] for English + Urdu (device only; their fonts are saved for offline use too) */
+  langs?: string[];
 }
 
 const DB_NAME = 'p2p-books';

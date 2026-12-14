@@ -7,7 +7,7 @@
  *  - readBookInfo(): title, author and a small cover thumbnail for the library.
  */
 import type { BookFormat } from './bookStore.ts';
-import { detectBookLanguage } from './bookLang.ts';
+import { bookOtherLanguages, detectBookLanguage } from './bookLang.ts';
 
 export const SUPPORTED_EXT = ['epub', 'mobi', 'azw3', 'azw', 'prc', 'fb2', 'fbz', 'cbz', 'pdf', 'txt'];
 export const MAX_BOOK_BYTES = 300 * 1024 * 1024;
@@ -200,7 +200,188 @@ export async function openBookObject(file: Blob, format: BookFormat, fileName = 
   }
   const { makeBook } = await import('foliate-js/view.js');
   const book = await makeBook(namedFile(file, format, fileName));
+  await repairNavigation(book);
   return sanitizeSections(book);
+}
+
+// ---------------------------------------------------------------------------
+// Navigation repair. Some EPUBs (for example books translated by older P2P Translator builds,
+// or hand-edited files) have table-of-contents / landmark entries without a link:
+// <li>Chapter 1</li> instead of <li><a href="...">Chapter 1</a></li>. foliate-js then returns
+// landmark entries with `type: undefined` and the reader crashed on open with
+// "Cannot read properties of undefined (reading 'includes')". Here every entry is made safe,
+// and missing TOC links are recovered from the EPUB 2 NCX file when it lists the same entries.
+// ---------------------------------------------------------------------------
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type NavEntry = { label?: unknown; href?: unknown; type?: unknown; subitems?: NavEntry[] | null; [k: string]: any };
+
+const flatNav = (items: NavEntry[] | null | undefined, out: NavEntry[] = []): NavEntry[] => {
+  for (const it of items || []) {
+    if (!it || typeof it !== 'object') continue;
+    out.push(it);
+    if (Array.isArray(it.subitems)) flatNav(it.subitems, out);
+  }
+  return out;
+};
+
+const hasHref = (it: NavEntry) => typeof it.href === 'string' && it.href.trim() !== '';
+
+/** Drop entries that have no link, keeping their children; make labels plain strings. */
+function pruneNav(items: NavEntry[] | null | undefined): NavEntry[] {
+  const out: NavEntry[] = [];
+  for (const it of items || []) {
+    if (!it || typeof it !== 'object') continue;
+    const kids = Array.isArray(it.subitems) ? pruneNav(it.subitems) : [];
+    if (hasHref(it)) {
+      out.push({ ...it, label: typeof it.label === 'string' ? it.label : String(it.label ?? ''), subitems: kids.length ? kids : null });
+    } else {
+      out.push(...kids);
+    }
+  }
+  return out;
+}
+
+function resolveBookPath(src: string, base: string): string | null {
+  try {
+    const root = 'https://invalid.invalid/';
+    const u = new URL(src.replace(/%2c/gi, ','), root + base);
+    u.search = '';
+    let out = u.href.replace(root, '');
+    for (let i = 0; i < 2; i++) {
+      try {
+        out = decodeURI(out);
+      } catch {
+        break;
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function loadNcxToc(book: any): Promise<NavEntry[] | null> {
+  const ncxPath: unknown = book?.resources?.ncxPath;
+  if (typeof ncxPath !== 'string' || !ncxPath || typeof book.loadText !== 'function') return null;
+  try {
+    const text = await book.loadText(ncxPath);
+    if (typeof text !== 'string' || !text) return null;
+    const doc = new DOMParser().parseFromString(text, 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length) return null;
+    const navMap = Array.from(doc.getElementsByTagName('*')).find((el) => el.localName === 'navMap');
+    if (!navMap) return null;
+    const parse = (parent: Element): NavEntry[] =>
+      Array.from(parent.children)
+        .filter((el) => el.localName === 'navPoint')
+        .map((el) => {
+          const labelEl = Array.from(el.children).find((c) => c.localName === 'navLabel');
+          const contentEl = Array.from(el.children).find((c) => c.localName === 'content');
+          const src = contentEl?.getAttribute('src') || '';
+          const kids = parse(el);
+          return {
+            label: (labelEl?.textContent || '').replace(/\s+/g, ' ').trim(),
+            href: src ? resolveBookPath(src, ncxPath) : null,
+            subitems: kids.length ? kids : null,
+          };
+        });
+    const toc = parse(navMap);
+    return toc.length ? toc : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Labels of the EPUB 3 nav TOC, in the same (pre-order) order foliate flattens it. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function loadNavTocLabels(book: any): Promise<string[] | null> {
+  const navPath: unknown = book?.resources?.navPath;
+  if (typeof navPath !== 'string' || !navPath || typeof book.loadText !== 'function') return null;
+  try {
+    const text = await book.loadText(navPath);
+    if (typeof text !== 'string' || !text) return null;
+    let doc = new DOMParser().parseFromString(text, 'application/xhtml+xml');
+    if (doc.getElementsByTagName('parsererror').length) doc = new DOMParser().parseFromString(text, 'text/html');
+    const navs = Array.from(doc.getElementsByTagName('*')).filter((el) => el.localName === 'nav');
+    const nav =
+      navs.find((n) =>
+        (n.getAttributeNS('http://www.idpf.org/2007/ops', 'type') || n.getAttribute('epub:type') || '').split(/\s+/).includes('toc'),
+      ) || null;
+    if (!nav) return null;
+    const out: string[] = [];
+    const walk = (ol: Element) => {
+      for (const li of Array.from(ol.children).filter((c) => c.localName === 'li')) {
+        const clone = li.cloneNode(true) as Element;
+        Array.from(clone.children)
+          .filter((c) => c.localName === 'ol' || c.localName === 'ul')
+          .forEach((c) => c.remove());
+        out.push((clone.textContent || '').replace(/\s+/g, ' ').trim());
+        const sub = Array.from(li.children).find((c) => c.localName === 'ol');
+        if (sub) walk(sub);
+      }
+    };
+    const top = Array.from(nav.children).find((c) => c.localName === 'ol');
+    if (top) walk(top);
+    return out.length ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export async function repairNavigation(book: any): Promise<any> {
+  if (!book || typeof book !== 'object') return book;
+  try {
+    // Landmarks: foliate calls landmark.type.includes(...) when a book opens.
+    if (Array.isArray(book.landmarks)) {
+      book.landmarks = book.landmarks
+        .filter((m: NavEntry) => m && typeof m === 'object' && hasHref(m))
+        .map((m: NavEntry) => ({
+          ...m,
+          type: Array.isArray(m.type)
+            ? m.type.filter((t: unknown) => typeof t === 'string')
+            : typeof m.type === 'string'
+              ? m.type.split(/\s+/).filter(Boolean)
+              : [],
+        }));
+    } else if (book.landmarks != null) {
+      book.landmarks = [];
+    }
+
+    // Table of contents
+    if (Array.isArray(book.toc)) {
+      const flat = flatNav(book.toc);
+      const missing = flat.filter((it) => !hasHref(it)).length;
+      if (missing) {
+        // foliate reads the label from the <a>, so a link-less entry also lost its text
+        const navLabels = await loadNavTocLabels(book);
+        if (navLabels && navLabels.length === flat.length) {
+          flat.forEach((it, i) => {
+            if (!(typeof it.label === 'string' && it.label.trim()) && navLabels[i]) it.label = navLabels[i];
+          });
+        }
+        const ncx = await loadNcxToc(book);
+        const ncxFlat = flatNav(ncx);
+        if (ncx && ncxFlat.length === flat.length) {
+          // same entries in the same order (translated labels, original links)
+          flat.forEach((it, i) => {
+            if (!hasHref(it) && hasHref(ncxFlat[i])) it.href = ncxFlat[i].href;
+            if (!(typeof it.label === 'string' && it.label.trim())) it.label = ncxFlat[i].label;
+          });
+        } else if (ncx && missing === flat.length) {
+          book.toc = ncx;
+        }
+      }
+      book.toc = pruneNav(book.toc);
+    } else if (book.toc != null) {
+      book.toc = [];
+    }
+
+    if (Array.isArray(book.pageList)) book.pageList = pruneNav(book.pageList);
+  } catch (err) {
+    console.warn('[books] navigation repair skipped', err);
+  }
+  return book;
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +520,7 @@ export async function readBookInfo(
   file: Blob,
   format: BookFormat,
   fileName: string
-): Promise<{ title: string; author: string; cover: Blob | null; lang?: string }> {
+): Promise<{ title: string; author: string; cover: Blob | null; lang?: string; langs?: string[] }> {
   const fallback = stripExt(fileName);
   try {
     const book = await openBookObject(file, format, fileName);
@@ -353,12 +534,14 @@ export async function readBookInfo(
     }
     // language → automatic reading font (so the font can be saved for offline use right away)
     let lang = '';
+    let langs: string[] = [];
     if (book?.rendition?.layout !== 'pre-paginated') {
       try {
         lang = await Promise.race([
           detectBookLanguage(book),
           new Promise<string>((r) => setTimeout(() => r(''), 3000)),
         ]);
+        langs = bookOtherLanguages(book);
       } catch {
         lang = '';
       }
@@ -368,7 +551,7 @@ export async function readBookInfo(
     } catch {
       // ignore
     }
-    return { title: title.slice(0, 200), author: author.slice(0, 160), cover, lang };
+    return { title: title.slice(0, 200), author: author.slice(0, 160), cover, lang, langs };
   } catch {
     return { title: fallback, author: '', cover: null };
   }

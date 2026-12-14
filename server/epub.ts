@@ -894,6 +894,80 @@ function updateOpfMetadata(
   return out;
 }
 
+/**
+ * Model output keeps only plain inline formatting, so links and anchors that lived INSIDE a
+ * translated block were lost (e.g. <li><a href="ch1.xhtml">Chapter 1</a></li> became
+ * <li>باب ۱</li>, which broke the table of contents and made some readers fail to open the book).
+ * This puts the original structure back around the translated text:
+ *  - wrappers that span the whole block (<a href>, <span class>, ...) are re-applied with their
+ *    original attributes;
+ *  - id anchors inside the block are kept as empty <a id> targets (links to them keep working);
+ *  - short in-text links such as footnote markers are kept after the translated text.
+ * Only used for "translated only" output; bilingual output keeps the original block untouched.
+ */
+const INLINE_WRAPPER_TAGS = new Set(['a', 'span', 'em', 'strong', 'i', 'b', 'u', 'small', 'big', 'cite', 'q', 'font', 'abbr', 'bdi', 'bdo', 'mark', 's']);
+
+function isBalancedInner(inner: string, qualifiedTag: string): boolean {
+  const esc = qualifiedTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`<(/?)${esc}(?=[\\s>/])(?:\\s+(?:[^>"']|"[^"]*"|'[^']*')*)?(/?)>`, 'gi');
+  let depth = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(inner)) !== null) {
+    if (m[0].endsWith('/>')) continue; // self-closing
+    depth += m[1] === '/' ? -1 : 1;
+    if (depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+export function restoreInlineStructure(sourceHtml: string, translatedHtml: string): string {
+  if (!translatedHtml) return translatedHtml;
+  let inner = String(sourceHtml || '').trim();
+  const opens: string[] = [];
+  const closes: string[] = [];
+  const wrapperRe = /^<((?:[a-zA-Z0-9_-]+:)?([a-zA-Z0-9-]+))(\s(?:[^>"']|"[^"]*"|'[^']*')*)?>([\s\S]*)<\/\1\s*>$/;
+  for (let guard = 0; guard < 6; guard++) {
+    const m = wrapperRe.exec(inner);
+    if (!m) break;
+    const tag = m[2].toLowerCase();
+    if (!INLINE_WRAPPER_TAGS.has(tag) || !isBalancedInner(m[4], m[1])) break;
+    const attrs = (m[3] || '').trim();
+    // plain <i>/<b>/<span> without attributes: the model keeps those itself
+    if (tag === 'a' || attrs) {
+      opens.push(`<${m[1]}${attrs ? ` ${attrs}` : ''}>`);
+      closes.unshift(`</${m[1]}>`);
+    }
+    inner = m[4].trim();
+  }
+
+  // id targets inside the block (links / TOC fragments that point at them keep working)
+  const keepIds: string[] = [];
+  const tagWithIdRe = /<(?:[a-zA-Z0-9_-]+:)?[a-zA-Z0-9-]+\b[^>]*?\sid\s*=\s*("([^"]*)"|'([^']*)')[^>]*>/gi;
+  let im: RegExpExecArray | null;
+  while ((im = tagWithIdRe.exec(inner)) !== null) {
+    const id = (im[2] ?? im[3] ?? '').trim();
+    if (id && !keepIds.includes(id)) keepIds.push(id);
+  }
+  const idAnchors = keepIds.map((id) => `<a id="${escapeXml(id)}"></a>`).join('');
+
+  // short in-text links (footnote markers, [1], *, ...)
+  const noteLinks: string[] = [];
+  const linkRe = /<((?:[a-zA-Z0-9_-]+:)?a)\b(\s(?:[^>"']|"[^"]*"|'[^']*')*)?>([\s\S]*?)<\/\1\s*>/gi;
+  let lm: RegExpExecArray | null;
+  while ((lm = linkRe.exec(inner)) !== null) {
+    const attrs = lm[2] || '';
+    if (!/\shref\s*=/i.test(attrs)) continue;
+    const text = stripTags(lm[3]);
+    if (/<sup\b/i.test(lm[3]) || /noteref/i.test(attrs) || /^[[(]?(\d{1,4}|[*†‡§¶]{1,3}|[ivxlc]{1,6})[\])]?\.?$/i.test(text)) {
+      // ids were already kept above as anchors; avoid duplicate ids
+      noteLinks.push(lm[0].replace(/\sid\s*=\s*("[^"]*"|'[^']*')/gi, ''));
+    }
+  }
+
+  const body = `${idAnchors}${translatedHtml}${noteLinks.length ? ` ${noteLinks.join(' ')}` : ''}`;
+  return `${opens.join('')}${body}${closes.join('')}`;
+}
+
 export async function exportTranslatedEpub(params: {
   originalBuffer: Buffer;
   opfPath: string;
@@ -941,16 +1015,21 @@ export async function exportTranslatedEpub(params: {
           const origBlock = `${seg.openTag}${seg.sourceHtml}${seg.closeTag}`;
           if (trHtml) {
             const isInlineSeg = seg.tagName === 'span';
-            const trTag = isInlineSeg ? 'span' : seg.tagName.startsWith('h') ? seg.tagName : 'p';
+            // list items / table cells: a <p> after </li> or </td> would break the list or table
+            // (an EPUB table of contents is an <ol> of <li>), so the translation goes inside
+            const isCellLike = ['li', 'td', 'th', 'dt', 'dd', 'caption'].includes(seg.tagName);
+            const trTag = isInlineSeg || isCellLike ? 'span' : seg.tagName.startsWith('h') ? seg.tagName : 'p';
             const trOpen = `<${trTag} class="p2p-bilingual-tr" lang="${bcp47}" xml:lang="${bcp47}" dir="${dir}">`;
-            replacement = isInlineSeg
-              ? `${origBlock} ${trOpen}${trHtml}</${trTag}>`
-              : `${origBlock}\n${trOpen}${trHtml}</${trTag}>`;
+            replacement = isCellLike
+              ? `${seg.openTag}${seg.sourceHtml}<br/>${trOpen}${trHtml}</${trTag}>${seg.closeTag}`
+              : isInlineSeg
+                ? `${origBlock} ${trOpen}${trHtml}</${trTag}>`
+                : `${origBlock}\n${trOpen}${trHtml}</${trTag}>`;
           } else {
             replacement = origBlock;
           }
         } else {
-          const inner = trHtml || seg.sourceHtml;
+          const inner = trHtml ? restoreInlineStructure(seg.sourceHtml, trHtml) : seg.sourceHtml;
           const nextOpen = addLangDirToOpenTag(seg.openTag, bcp47, dir);
           replacement = `${nextOpen}${inner}${seg.closeTag}`;
         }
