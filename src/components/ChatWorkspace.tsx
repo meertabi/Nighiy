@@ -2072,9 +2072,10 @@ export function ChatWorkspace({
     let lastWidth = el.clientWidth;
     let rafId = 0;
     const observer = new ResizeObserver((entries) => {
-      const width = entries[0]?.contentRect?.width ?? el.clientWidth;
-      if (Math.abs(width - lastWidth) >= 1) {
-        lastWidth = width;
+      const cr = entries[0]?.contentRect;
+      if (!cr) return;
+      if (Math.abs(cr.width - lastWidth) >= 1) {
+        lastWidth = cr.width;
         if (rafId) window.cancelAnimationFrame(rafId);
         rafId = window.requestAnimationFrame(() => {
           rafId = 0;

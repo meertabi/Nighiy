@@ -189,15 +189,30 @@ export function LiquidButton({ tone = 'brand', className = '', children, disable
     const onEnter = (e: PointerEvent) => { refreshRect(); pokeAt(e.clientX, e.clientY, 0.5); };
     const onLeave = (e: PointerEvent) => pokeAt(e.clientX, e.clientY, -0.6);
 
-    build();
+    let lastW = 0;
+    let lastH = 0;
+    const buildIfResized = (force = false) => {
+      const r = btn.getBoundingClientRect();
+      if (!force && Math.abs(r.width - lastW) < 0.5 && Math.abs(r.height - lastH) < 0.5) {
+        rectRef.current = r;
+        return;
+      }
+      lastW = r.width;
+      lastH = r.height;
+      build();
+    };
+
+    buildIfResized(true);
     let resizeRafId = 0;
     const ro =
       typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver(() => {
+        ? new ResizeObserver((entries) => {
+            const cr = entries[0]?.contentRect;
+            if (cr && Math.abs(cr.width - lastW) < 0.5 && Math.abs(cr.height - lastH) < 0.5) return;
             if (resizeRafId) window.cancelAnimationFrame(resizeRafId);
             resizeRafId = window.requestAnimationFrame(() => {
               resizeRafId = 0;
-              build();
+              buildIfResized();
             });
           })
         : null;

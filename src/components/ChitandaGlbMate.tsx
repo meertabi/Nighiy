@@ -532,10 +532,20 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       };
       updateSize();
 
+      let lastW = Math.round(container.clientWidth || 120);
+      let lastH = Math.round(container.clientHeight || 156);
       let resizeRafId = 0;
       const ro =
         typeof ResizeObserver !== 'undefined'
-          ? new ResizeObserver(() => {
+          ? new ResizeObserver((entries) => {
+              const cr = entries[0]?.contentRect;
+              if (cr) {
+                const nw = Math.round(cr.width);
+                const nh = Math.round(cr.height);
+                if (nw === lastW && nh === lastH) return;
+                lastW = nw;
+                lastH = nh;
+              }
               if (resizeRafId) window.cancelAnimationFrame(resizeRafId);
               resizeRafId = window.requestAnimationFrame(() => {
                 resizeRafId = 0;

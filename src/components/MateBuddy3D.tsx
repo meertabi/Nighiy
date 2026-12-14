@@ -352,10 +352,20 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       camera.updateProjectionMatrix();
     };
     updateSize();
+    let lastW = Math.round(container.clientWidth || 120);
+    let lastH = Math.round(container.clientHeight || 156);
     let resizeRaf = 0;
     const ro =
       typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver(() => {
+        ? new ResizeObserver((entries) => {
+            const cr = entries[0]?.contentRect;
+            if (cr) {
+              const nw = Math.round(cr.width);
+              const nh = Math.round(cr.height);
+              if (nw === lastW && nh === lastH) return;
+              lastW = nw;
+              lastH = nh;
+            }
             if (resizeRaf) cancelAnimationFrame(resizeRaf);
             resizeRaf = requestAnimationFrame(() => {
               resizeRaf = 0;

@@ -9,6 +9,21 @@ initPerf();
 initLiquidGlass();
 
 if (typeof window !== 'undefined') {
+  window.addEventListener(
+    'error',
+    (event) => {
+      if (
+        typeof event.message === 'string' &&
+        (event.message.includes('ResizeObserver loop completed with undelivered notifications') ||
+          event.message.includes('ResizeObserver loop limit exceeded'))
+      ) {
+        event.stopImmediatePropagation();
+        event.preventDefault();
+      }
+    },
+    true
+  );
+
   if ('serviceWorker' in navigator) {
     registerSW({ immediate: true });
   }
