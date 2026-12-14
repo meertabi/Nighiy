@@ -36,6 +36,40 @@ const ARM_MS = 650;
 /** How far the finger must slide from where the wheel opened before release-to-pick counts (px). */
 const SLIDE_PX = 26;
 
+/**
+ * Picking a slot (or tapping outside) closes the wheel right inside pointerup. The browser then still
+ * sends the follow-up click (and on phones the extra mouse events) — and with the wheel already gone
+ * they land on whatever is behind it (a chat, a profile…). For a moment after a pick / close, those
+ * leftover events are swallowed so the tap only plays the animation.
+ */
+const GHOST_EVENTS = ['click', 'dblclick', 'auxclick', 'mousedown', 'mouseup', 'contextmenu'] as const;
+const GHOST_MS = 600;
+let ghostUntil = 0;
+let ghostOn = false;
+function swallowGhost(e: Event): void {
+  if (performance.now() > ghostUntil) return;
+  e.preventDefault();
+  e.stopPropagation();
+  e.stopImmediatePropagation();
+}
+export function shieldGhostClicks(ms = GHOST_MS): void {
+  if (typeof window === 'undefined') return;
+  ghostUntil = performance.now() + ms;
+  if (ghostOn) return;
+  ghostOn = true;
+  for (const t of GHOST_EVENTS) window.addEventListener(t, swallowGhost, true);
+  const off = () => {
+    const left = ghostUntil - performance.now();
+    if (left > 0) {
+      window.setTimeout(off, left + 20);
+      return;
+    }
+    ghostOn = false;
+    for (const t of GHOST_EVENTS) window.removeEventListener(t, swallowGhost, true);
+  };
+  window.setTimeout(off, ms + 20);
+}
+
 function polar(cx: number, cy: number, r: number, deg: number): [number, number] {
   const a = (deg * Math.PI) / 180;
   return [cx + r * Math.cos(a), cy + r * Math.sin(a)];
@@ -128,7 +162,10 @@ export const BuddyEmoteWheel = forwardRef<EmoteWheelHandle, Props>(function Budd
       },
       release(x: number, y: number) {
         const s = slotAt(x, y);
-        if (armedRef.current && movedRef.current && typeof s === 'number') pickSlot(s);
+        if (armedRef.current && movedRef.current && typeof s === 'number') {
+          shieldGhostClicks();
+          pickSlot(s);
+        }
         setHover(null);
       },
     }),
@@ -190,8 +227,18 @@ export const BuddyEmoteWheel = forwardRef<EmoteWheelHandle, Props>(function Budd
         if (!downOnWheelRef.current || !armedRef.current) return;
         downOnWheelRef.current = false;
         const s = slotAt(e.clientX, e.clientY);
+        if (typeof s === 'number' || s === 'outside') {
+          // The tap is for the wheel only — never for what is behind it.
+          e.preventDefault();
+          e.stopPropagation();
+          shieldGhostClicks();
+        }
         if (typeof s === 'number') pickSlot(s);
         else if (s === 'outside') onClose();
+      }}
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
       }}
       onWheel={(e) => changePage(e.deltaY > 0 ? 1 : -1)}
     >

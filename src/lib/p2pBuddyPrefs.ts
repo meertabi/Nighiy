@@ -5,8 +5,7 @@ export type BuddyAnimationFrequency = 'low' | 'normal' | 'lively';
 export interface BuddyPrefs {
   enabled: boolean;
   hidden: boolean;
-  soundEnabled: boolean;
-  /** Character voice lines (separate from the little sound effects). */
+  /** Character voice lines. (The old "Buddy Sound" effects were removed for good.) */
   voiceEnabled: boolean;
   animationFrequency: BuddyAnimationFrequency;
   petCount: number;
@@ -19,7 +18,6 @@ const STORAGE_KEY = 'p2p_buddy_chitanda_prefs_v1';
 const DEFAULT_PREFS: BuddyPrefs = {
   enabled: true,
   hidden: false,
-  soundEnabled: true,
   voiceEnabled: true,
   animationFrequency: 'normal',
   petCount: 0,
@@ -49,10 +47,6 @@ export function loadBuddyPrefs(): BuddyPrefs {
     return {
       enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_PREFS.enabled,
       hidden: typeof parsed.hidden === 'boolean' ? parsed.hidden : DEFAULT_PREFS.hidden,
-      soundEnabled:
-        typeof parsed.soundEnabled === 'boolean'
-          ? parsed.soundEnabled
-          : DEFAULT_PREFS.soundEnabled,
       voiceEnabled: typeof parsed.voiceEnabled === 'boolean' ? parsed.voiceEnabled : DEFAULT_PREFS.voiceEnabled,
       animationFrequency: sanitizeFrequency(parsed.animationFrequency),
       petCount:
@@ -93,13 +87,6 @@ export function setBuddyHidden(hidden: boolean): void {
   persistAndNotify({
     ...cachedPrefs,
     hidden,
-  });
-}
-
-export function setBuddySoundEnabled(soundEnabled: boolean): void {
-  persistAndNotify({
-    ...cachedPrefs,
-    soundEnabled,
   });
 }
 

@@ -531,18 +531,13 @@ export function AccountSettingsPage({
                   <PhoneCall className="w-4 h-4 text-[#21C063] shrink-0" />
                   One-to-One Voice Calling
                 </p>
-                {canUseFirestoreSignaling ? (
-                  <p className="text-xs text-[#1DA855] dark:text-[#25D366] flex items-center gap-1.5 flex-wrap">
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    <span>
-                      Active via Firebase Auth ({firebaseUser?.email || firebaseUser?.uid}) + Firestore signaling with encrypted WebSocket relay fallback.
-                    </span>
-                  </p>
-                ) : (
-                  <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
-                    Active automatically over authenticated live WebSocket signaling with automatic Firestore upgrade when linked.
-                  </p>
-                )}
+                {/* Only what the user needs to know — no backend / server details here. */}
+                <p className="text-xs text-[#1DA855] dark:text-[#25D366] flex items-center gap-1.5 flex-wrap">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {canUseFirestoreSignaling && firebaseUser?.email ? `Active · linked with ${firebaseUser.email}` : 'Active'}
+                  </span>
+                </p>
               </div>
               {canUseFirestoreSignaling && (
                 <div className="shrink-0">
@@ -617,9 +612,7 @@ export function AccountSettingsPage({
                 <div className="p-3 rounded-xl bg-[#F2F2F7] dark:bg-[#2C2C2E]">
                   <p className="text-slate-500 dark:text-zinc-400">Remaining Quota</p>
                   <p className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
-                    {userStorage.effectivePremium
-                      ? `Infra capacity (${formatFileSize(userStorage.infraFreeBytes)} free)`
-                      : formatFileSize(userStorage.remainingBytes)}
+                    {formatFileSize(userStorage.remainingBytes)}
                   </p>
                 </div>
                 <div className="p-3 rounded-xl bg-[#F2F2F7] dark:bg-[#2C2C2E]">
@@ -635,10 +628,6 @@ export function AccountSettingsPage({
                   Your {userStorage.freeQuotaMb} MB Free storage quota is full. Delete older uploaded files below to free up space, or ask the administrator to enable Premium storage on your account.
                 </div>
               )}
-
-              <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-                {userStorage.providerNotice}
-              </p>
 
               {/* User Self-Service Uploaded Files List */}
               <div className="pt-2 space-y-2 border-t border-black/[0.06] dark:border-white/[0.07]">

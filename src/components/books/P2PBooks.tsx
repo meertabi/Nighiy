@@ -32,6 +32,7 @@ import {
 import {
   type LocalBook,
   deleteFile,
+  getBook,
   listBooks,
   readingSecondsToday,
   readingStreakDays,
@@ -41,8 +42,11 @@ import {
   BookImportError,
   LIBRARY_CHANGED,
   OPEN_BOOKS_EVENT,
+  type PendingOpen,
   importBookFile,
+  lookupOpenedKey,
   pushDirty,
+  rememberOpenedKey,
   syncLibrary,
   takePendingImport,
 } from '../../lib/books/bookSync.ts';
@@ -123,6 +127,8 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
   });
   const [q, setQ] = useState('');
   const [importing, setImporting] = useState<string | null>(null);
+  /** Download progress of a book that is still coming ("Open in P2P Books" from AI Translate). */
+  const [dlPct, setDlPct] = useState<number | null | undefined>(undefined);
   const [reading, setReading] = useState<{ book: LocalBook; rect: DOMRect | null } | null>(null);
   const [actionFor, setActionFor] = useState<LocalBook | null>(null);
   const [infoFor, setInfoFor] = useState<LocalBook | null>(null);
@@ -233,9 +239,35 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
       void reload();
     });
     const onChanged = () => void reload();
+    const openRemote = async (p: PendingOpen) => {
+      // Added before (same translation): open the saved copy instantly, no download.
+      if (p.key) {
+        const hash = lookupOpenedKey(userId, p.key);
+        const saved = hash ? await getBook(userId, hash).catch(() => undefined) : undefined;
+        if (saved && saved.hasFile && !saved.deletedAt) {
+          setReading({ book: saved, rect: null });
+          return;
+        }
+      }
+      if (!p.fetchFile) return;
+      setImporting(p.name || 'book');
+      setDlPct(null);
+      try {
+        const file = await p.fetchFile((pct) => setDlPct(pct));
+        setDlPct(undefined);
+        const rec = await importFiles([file], p.source, true);
+        if (rec && p.key) rememberOpenedKey(userId, p.key, rec.hash);
+      } catch (err) {
+        setDlPct(undefined);
+        setImporting(null);
+        showToast(err instanceof Error ? `Could not open the book: ${err.message}` : 'Could not open the book.', 'error');
+      }
+    };
     const onOpenReq = () => {
       const p = takePendingImport();
-      if (p) void importFiles([p.file], p.source, true);
+      if (!p) return;
+      if (p.file) void importFiles([p.file], p.source, true);
+      else void openRemote(p);
     };
     onOpenReq();
     window.addEventListener(LIBRARY_CHANGED, onChanged);
@@ -464,7 +496,9 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
 
   const content = (
     <div
-      className={`pb-root ${glassOn ? '' : 'pb-solid'}`}
+      className={`pb-root ${glassOn ? '' : 'pb-solid'} ${reading ? 'pb-reading' : ''} ${
+        actionFor || infoFor || menuOpen || addHome || sharedAsk ? 'pb-calm' : ''
+      }`}
       onTouchStart={(e) => e.stopPropagation()}
       onTouchMove={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
@@ -515,7 +549,15 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
           {(syncing || importing) && (
             <span className="pb-glass pb-pill h-9 px-3 flex items-center gap-1.5 text-[12px] font-semibold max-w-[46vw]">
               <Loader2 className="w-3.5 h-3.5 pb-spin shrink-0" />
-              <span className="truncate">{importing ? `Adding ${importing}` : 'Syncing'}</span>
+              <span className="truncate">
+                {importing
+                  ? dlPct !== undefined
+                    ? dlPct === null
+                      ? 'Downloading…'
+                      : `Downloading ${dlPct}%`
+                    : `Adding ${importing}`
+                  : 'Syncing'}
+              </span>
             </span>
           )}
           {tab === 'library' && (

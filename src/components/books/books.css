@@ -69,6 +69,11 @@
 .dark .pb-water i:nth-child(1) { background: radial-gradient(circle, rgba(10, 132, 255, 0.32), rgba(10, 132, 255, 0) 62%); }
 .dark .pb-water i:nth-child(2) { background: radial-gradient(circle, rgba(0, 168, 132, 0.3), rgba(0, 168, 132, 0) 62%); }
 .dark .pb-water i:nth-child(3) { background: radial-gradient(circle, rgba(94, 92, 230, 0.26), rgba(94, 92, 230, 0) 62%); }
+/* The moving water forces the GPU to redraw every frame. Behind the open reader nobody can see it, and
+   under a big glass sheet every one of those frames also re-blurs the whole sheet (the 10–15 fps drop in
+   "Themes & Settings"). So: no water while a book is open, and still water while a sheet is open. */
+.pb-root.pb-reading > .pb-water { display: none; }
+.pb-root.pb-calm > .pb-water i { animation-play-state: paused; }
 @keyframes pb-drift-a { to { transform: translate3d(12vmax, 8vmax, 0) scale(1.08); } }
 @keyframes pb-drift-b { to { transform: translate3d(-10vmax, 12vmax, 0) scale(0.94); } }
 @keyframes pb-drift-c { to { transform: translate3d(8vmax, -10vmax, 0) scale(1.1); } }

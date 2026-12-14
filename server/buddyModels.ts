@@ -782,26 +782,38 @@ function listModelRows(): BuddyModelRow[] {
     .all() as unknown as BuddyModelRow[];
 }
 
-function readUserRow(userId: string): { unlocked: string[]; selected: string | null } {
+/**
+ * unlocked_json keeps the user's unlocked model ids. An entry written as "!<id>" means the admin
+ * revoked that model for this user (it stays hidden even if it is "Free for all", and the same old
+ * code can't bring it back). Kept inside the existing column so the Cloud SQL schema is unchanged.
+ */
+const REVOKED_PREFIX = '!';
+
+function readUserRow(userId: string): { unlocked: string[]; revoked: string[]; selected: string | null } {
   const r = db
     .prepare('SELECT unlocked_json, selected_model_id FROM buddy_user_models WHERE user_id = ?')
     .get(userId) as { unlocked_json?: string; selected_model_id?: string | null } | undefined;
-  let unlocked: string[] = [];
+  let entries: string[] = [];
   try {
     const parsed = JSON.parse(r?.unlocked_json || '[]');
-    if (Array.isArray(parsed)) unlocked = parsed.map(String);
+    if (Array.isArray(parsed)) entries = parsed.map(String);
   } catch {
-    unlocked = [];
+    entries = [];
   }
-  return { unlocked, selected: r?.selected_model_id || null };
+  const revoked = entries.filter((e) => e.startsWith(REVOKED_PREFIX)).map((e) => e.slice(REVOKED_PREFIX.length));
+  const unlocked = entries.filter((e) => !e.startsWith(REVOKED_PREFIX) && !revoked.includes(e));
+  return { unlocked, revoked, selected: r?.selected_model_id || null };
 }
 
-function writeUserRow(userId: string, unlocked: string[], selected: string | null): void {
+function writeUserRow(userId: string, unlocked: string[], selected: string | null, revoked?: string[]): void {
+  const rev = Array.from(new Set(revoked ?? readUserRow(userId).revoked)).filter((id) => id && id !== BUILTIN_MODEL_ID);
+  const unl = Array.from(new Set(unlocked)).filter((id) => !rev.includes(id));
+  const entries = [...unl, ...rev.map((id) => REVOKED_PREFIX + id)];
   db.prepare(
     `INSERT INTO buddy_user_models (user_id, unlocked_json, selected_model_id, updated_at) VALUES (?, ?, ?, ?)
      ON CONFLICT(user_id) DO UPDATE SET unlocked_json = excluded.unlocked_json,
        selected_model_id = excluded.selected_model_id, updated_at = excluded.updated_at`
-  ).run(userId, JSON.stringify(Array.from(new Set(unlocked))), selected, nowIso());
+  ).run(userId, JSON.stringify(entries), selected && rev.includes(selected) ? null : selected, nowIso());
   pgUpsertUser(userId);
 }
 
@@ -813,7 +825,7 @@ export function getUserBuddyState(userId: string): {
   selectedId: string;
   sharedClipsUrl: string;
 } {
-  const { unlocked, selected } = readUserRow(userId);
+  const { unlocked, revoked, selected } = readUserRow(userId);
   const models: PublicBuddyModel[] = [
     {
       ...BUILTIN_MODEL,
@@ -827,6 +839,8 @@ export function getUserBuddyState(userId: string): {
   ];
   for (const r of listModelRows()) {
     if (r.status !== 'live') continue;
+    // Revoked for this user by the admin (Nezuko, the built-in buddy, can never be revoked).
+    if (revoked.includes(r.id)) continue;
     const isFree = Number(r.is_free) === 1;
     // A model stays invisible to a user until they unlock it with a redeem code
     // (or the admin marks it "Free for all").
@@ -886,7 +900,15 @@ export function redeemBuddyCode(userId: string, rawCode: string) {
   const already = db
     .prepare('SELECT 1 AS x FROM buddy_code_redemptions WHERE code_id = ? AND user_id = ?')
     .get(row.id, userId);
-  const { unlocked, selected } = readUserRow(userId);
+  const { unlocked, revoked, selected } = readUserRow(userId);
+  // A buddy the admin revoked can't come back with the same old code (a new code from the admin does).
+  if (already) {
+    const blocked = modelIds.filter((id) => revoked.includes(id));
+    if (blocked.length > 0 && blocked.length === modelIds.length) {
+      throw new Error('This buddy was removed from your account by the administrator.');
+    }
+    modelIds = modelIds.filter((id) => !revoked.includes(id));
+  }
   const newlyUnlocked = modelIds.filter((id) => !unlocked.includes(id));
 
   if (!already) {
@@ -911,7 +933,12 @@ export function redeemBuddyCode(userId: string, rawCode: string) {
     );
   }
 
-  writeUserRow(userId, [...unlocked, ...modelIds], selected);
+  writeUserRow(
+    userId,
+    [...unlocked, ...modelIds],
+    selected,
+    revoked.filter((id) => !modelIds.includes(id))
+  );
   const names = listModelRows()
     .filter((m) => newlyUnlocked.includes(m.id))
     .map((m) => m.name);
@@ -930,6 +957,69 @@ function codeUses(codeId: string): number {
     n: number;
   };
   return Number(r?.n || 0);
+}
+
+/** Admin: which buddies one user has (for the per-user revoke list). */
+export function adminGetUserBuddies(userId: string) {
+  const uid = String(userId || '').trim();
+  if (!uid) throw new Error('User not found.');
+  const { unlocked, revoked, selected } = readUserRow(uid);
+  const models = listModelRows().map((r) => {
+    const isFree = Number(r.is_free) === 1;
+    const access = revoked.includes(r.id)
+      ? 'revoked'
+      : unlocked.includes(r.id)
+        ? 'unlocked'
+        : isFree
+          ? 'free'
+          : 'none';
+    return {
+      id: r.id,
+      name: r.name,
+      status: r.status,
+      isFree,
+      access,
+      selected: selected === r.id,
+    };
+  });
+  return {
+    userId: uid,
+    builtin: { id: BUILTIN_MODEL_ID, name: BUILTIN_MODEL.name, selected: !selected || !models.some((m) => m.selected) },
+    models,
+  };
+}
+
+/**
+ * Admin: revoke one buddy from one user (or give it back). Nezuko is the built-in free buddy and is
+ * never revoked. A revoked buddy disappears from the user's app (if it was selected, Nezuko takes over).
+ */
+export async function adminSetUserBuddy(userId: string, modelId: string, action: string) {
+  await ensureBuddyHydrated();
+  const uid = String(userId || '').trim();
+  const id = String(modelId || '').trim();
+  if (!uid) throw new Error('User not found.');
+  if (!id) throw new Error('Pick a buddy.');
+  if (id === BUILTIN_MODEL_ID) throw new Error('Nezuko is the free default buddy and can’t be revoked.');
+  if (!listModelRows().some((r) => r.id === id)) throw new Error('This buddy model does not exist.');
+  const { unlocked, revoked, selected } = readUserRow(uid);
+  if (action === 'revoke') {
+    writeUserRow(
+      uid,
+      unlocked.filter((x) => x !== id),
+      selected === id ? null : selected,
+      [...revoked, id]
+    );
+  } else if (action === 'restore' || action === 'grant') {
+    writeUserRow(
+      uid,
+      [...unlocked, id],
+      selected,
+      revoked.filter((x) => x !== id)
+    );
+  } else {
+    throw new Error('Unknown action.');
+  }
+  return adminGetUserBuddies(uid);
 }
 
 export function adminListBuddy() {

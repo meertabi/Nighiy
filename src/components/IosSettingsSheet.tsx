@@ -53,7 +53,6 @@ interface IosSettingsSheetProps {
   onEnableBrowserNotifs: () => void;
   onSetBuddyEnabled: (val: boolean) => void;
   onSetBuddyHidden: (val: boolean) => void;
-  onSetBuddySound: (val: boolean) => void;
   onCycleBuddyActivity: () => void;
   onLogout: () => Promise<void>;
 }
@@ -78,7 +77,6 @@ export function IosSettingsSheet({
   onEnableBrowserNotifs,
   onSetBuddyEnabled,
   onSetBuddyHidden,
-  onSetBuddySound,
   onCycleBuddyActivity,
   onLogout,
 }: IosSettingsSheetProps) {
@@ -394,24 +392,6 @@ export function IosSettingsSheet({
                         </span>
                         <span className="text-xs text-slate-500 dark:text-zinc-400">
                           {buddyPrefs.hidden ? 'Hidden' : 'Visible'}
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => onSetBuddySound(!buddyPrefs.soundEnabled)}
-                        className="w-full px-4 py-3 flex items-center justify-between gap-3 hover:bg-black/[0.02] dark:hover:bg-white/[0.04] text-left min-h-[46px]"
-                      >
-                        <span className="flex items-center gap-3 text-sm">
-                          {buddyPrefs.soundEnabled ? (
-                            <Volume2 className="w-4 h-4 text-[#21C063]" />
-                          ) : (
-                            <VolumeX className="w-4 h-4 text-slate-400" />
-                          )}
-                          Buddy Sound
-                        </span>
-                        <span className="text-xs text-slate-500 dark:text-zinc-400">
-                          {buddyPrefs.soundEnabled ? 'ON' : 'OFF'}
                         </span>
                       </button>
 

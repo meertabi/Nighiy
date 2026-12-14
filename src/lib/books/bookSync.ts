@@ -315,15 +315,63 @@ export async function importBookFile(
 // "Open in P2P Books" (e.g. from AI Translate Studio)
 // ---------------------------------------------------------------------------
 export const OPEN_BOOKS_EVENT = 'p2p:books-open';
-let pendingImport: { file: File; source: 'translate' | 'import' } | null = null;
+
+export interface PendingOpen {
+  source: 'translate' | 'import';
+  /** A file that is already on the device. */
+  file?: File;
+  /** Or: a file that still has to be downloaded (P2P Books opens first and shows the progress). */
+  fetchFile?: (onProgress: (pct: number | null) => void) => Promise<File>;
+  /** Stable id of the download (e.g. a translation job): opening it again needs no download at all. */
+  key?: string;
+  name?: string;
+}
+let pendingImport: PendingOpen | null = null;
 
 export function requestOpenInBooks(file?: File, source: 'translate' | 'import' = 'translate'): void {
   if (file) pendingImport = { file, source };
   window.dispatchEvent(new Event(OPEN_BOOKS_EVENT));
 }
 
-export function takePendingImport(): { file: File; source: 'translate' | 'import' } | null {
+/** Open P2P Books right away; the book downloads inside it (or opens instantly if it was added before). */
+export function requestOpenRemoteInBooks(req: Omit<PendingOpen, 'file'>): void {
+  pendingImport = req;
+  window.dispatchEvent(new Event(OPEN_BOOKS_EVENT));
+}
+
+export function takePendingImport(): PendingOpen | null {
   const p = pendingImport;
   pendingImport = null;
   return p;
+}
+
+// Which library book a download (translation job) became — so "Open in P2P Books" a second time
+// opens the saved copy instantly instead of downloading the whole EPUB again.
+const OPENED_KEY_STORE = 'p2p_books_opened_from_v1';
+
+function readOpenedMap(): Record<string, string> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(OPENED_KEY_STORE) || '{}');
+    return raw && typeof raw === 'object' ? (raw as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function lookupOpenedKey(uid: string, key: string): string | null {
+  const v = readOpenedMap()[`${uid}|${key}`];
+  return typeof v === 'string' && v ? v : null;
+}
+
+export function rememberOpenedKey(uid: string, key: string, hash: string): void {
+  try {
+    const map = readOpenedMap();
+    delete map[`${uid}|${key}`];
+    map[`${uid}|${key}`] = hash;
+    const keys = Object.keys(map);
+    for (const k of keys.slice(0, Math.max(0, keys.length - 200))) delete map[k];
+    localStorage.setItem(OPENED_KEY_STORE, JSON.stringify(map));
+  } catch {
+    // storage full / private mode: it just downloads again next time
+  }
 }

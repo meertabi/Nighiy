@@ -4855,13 +4855,22 @@ export function createTranslateRouter(): express.Router {
       return;
     }
 
-    // 2. Restore translated EPUB (or checkpoint + original) from Cloud SQL persistent storage
+    // 2. Restore the translated EPUB from Cloud SQL persistent storage. Only the finished EPUB is
+    //    fetched first — pulling the original book + the big checkpoint too made "Download" and
+    //    "Open in P2P Books" very slow after a server restart. Those come only if the EPUB is missing.
     if (isCloudSqlActive()) {
       await hydrateTranslateJobFilesFromCloud(row.id, {
         includeOutput: true,
-        includeCheckpoint: true,
-        includeOriginal: true,
+        includeCheckpoint: false,
+        includeOriginal: false,
       });
+      if (!fs.existsSync(outPath)) {
+        await hydrateTranslateJobFilesFromCloud(row.id, {
+          includeOutput: true,
+          includeCheckpoint: true,
+          includeOriginal: true,
+        });
+      }
       if (fs.existsSync(outPath)) {
         const stat = fs.statSync(outPath);
         res.setHeader('Content-Type', 'application/epub+zip');

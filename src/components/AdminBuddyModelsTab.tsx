@@ -11,6 +11,7 @@ import {
   type AdminVoicePack,
 } from './AdminBuddyAnimationsPanel.tsx';
 import type { BuddyAnimConfig } from '../lib/mate/mateClips.ts';
+import { AdminBuddyUserAccess } from './AdminBuddyUserAccess.tsx';
 
 // Live preview of the picked model (lazy: the 3D engine loads only when the admin picks a file).
 const LazyMateBuddy3D = lazy(() => import('./MateBuddy3D.tsx'));
@@ -725,6 +726,9 @@ export function AdminBuddyModelsTab() {
           </table>
         </div>
       </div>
+
+      {/* Per-user access: revoke any buddy (except Nezuko) from one user */}
+      <AdminBuddyUserAccess />
     </div>
   );
 }

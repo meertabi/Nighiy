@@ -358,7 +358,7 @@ export function getUserStorageStatus(userId: string): UserStorageStatus {
       quotaReached: infra.maxSupportableFileBytes <= 0,
       infraFreeBytes: infra.infraFreeBytes,
       storageProvider: infra.storageProvider,
-      providerNotice: infra.providerNotice,
+      providerNotice: '', // backend details stay in the admin panel only
     };
   }
 
@@ -381,7 +381,7 @@ export function getUserStorageStatus(userId: string): UserStorageStatus {
     quotaReached: usedBytes >= freeQuotaBytes || infra.maxSupportableFileBytes <= 0,
     infraFreeBytes: infra.infraFreeBytes,
     storageProvider: infra.storageProvider,
-    providerNotice: infra.providerNotice,
+    providerNotice: '', // backend details stay in the admin panel only
   };
 }
 

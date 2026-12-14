@@ -147,6 +147,8 @@ import {
   adminDeleteBuddyModel,
   adminBuddyCloudCheck,
   adminListBuddy,
+  adminGetUserBuddies,
+  adminSetUserBuddy,
   adminSaveBuddyModel,
   adminUpdateBuddyCode,
   ensureBuddyHydrated,
@@ -7370,6 +7372,40 @@ export function createApiRouter(): express.Router {
   router.get('/khuljasimsim/buddy-models', requireAdmin, async (_req: AuthedRequest, res) => {
     await ensureBuddyHydrated();
     res.json(adminListBuddy());
+  });
+
+  // Per-user buddy access: the admin can revoke any buddy from one user (never Nezuko).
+  router.get('/khuljasimsim/buddy-users/:userId', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      await ensureBuddyHydrated();
+      const uid = String(req.params.userId || '');
+      const exists = db.prepare('SELECT 1 AS x FROM profiles WHERE id = ?').get(uid);
+      if (!exists) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      res.json(adminGetUserBuddies(uid));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to load this user’s buddies.' });
+    }
+  });
+
+  router.post('/khuljasimsim/buddy-users/:userId', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const uid = String(req.params.userId || '');
+      const exists = db.prepare('SELECT 1 AS x FROM profiles WHERE id = ?').get(uid);
+      if (!exists) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      const body = (req.body || {}) as { modelId?: unknown; action?: unknown };
+      const result = await adminSetUserBuddy(uid, String(body.modelId || ''), String(body.action || ''));
+      // The user's open app refreshes its buddy list right away (a revoked buddy disappears).
+      sendToUser(uid, 'buddy:models_updated', { at: Date.now() });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update this user’s buddies.' });
+    }
   });
 
   router.post('/khuljasimsim/buddy-cloud-check', requireAdmin, async (_req: AuthedRequest, res) => {

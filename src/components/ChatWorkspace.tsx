@@ -163,7 +163,7 @@ import { P2PBuddyChitanda } from './P2PBuddyChitanda.tsx';
 import { RichEmojiText } from './RichEmojiText.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { SaleCalculator } from './SaleCalculator.tsx';
-import { OPEN_BOOKS_EVENT } from '../lib/books/bookSync.ts';
+import { OPEN_BOOKS_EVENT, takePendingImport } from '../lib/books/bookSync.ts';
 
 const P2PBooks = React.lazy(() => import('./books/P2PBooks.tsx'));
 import { SwipeableChatRow, type ChatRowSwipeSide } from './SwipeableChatRow.tsx';
@@ -172,11 +172,11 @@ import {
   setBuddyAnimationFrequency,
   setBuddyEnabled,
   setBuddyHidden,
-  setBuddySoundEnabled,
   useBuddyPrefs,
   type BuddyAnimationFrequency,
 } from '../lib/p2pBuddyPrefs.ts';
 import { dispatchBuddyEmotion, type BuddyEmotion } from '../types/buddy.ts';
+import { fetchBuddyModels } from '../lib/buddyModels.ts';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
 import {
   claimTouchGestureOwner,
@@ -436,6 +436,7 @@ export function ChatWorkspace({
   }, [activeCall]);
   const openBooks = useCallback(() => {
     if (activeCallRef.current) {
+      takePendingImport(); // don't open that book later by surprise
       showToast('Finish the call to open P2P Books.', 'info');
       return;
     }
@@ -1924,6 +1925,12 @@ export function ChatWorkspace({
 
     if (event === 'platform:settings_updated' || event === 'account:tier_updated') {
       refreshUserStorage();
+      return;
+    }
+
+    if (event === 'buddy:models_updated') {
+      // The admin changed this user's buddies (e.g. revoked one): refresh the list now.
+      void fetchBuddyModels().catch(() => undefined);
       return;
     }
 
@@ -6413,7 +6420,6 @@ export function ChatWorkspace({
         onEnableBrowserNotifs={() => void handleEnableBrowserNotifications()}
         onSetBuddyEnabled={(val) => setBuddyEnabled(val)}
         onSetBuddyHidden={(val) => setBuddyHidden(val)}
-        onSetBuddySound={(val) => setBuddySoundEnabled(val)}
         onCycleBuddyActivity={() => {
           const order: BuddyAnimationFrequency[] = ['low', 'normal', 'lively'];
           const idx = order.indexOf(buddyPrefs.animationFrequency);

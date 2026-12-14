@@ -1,6 +1,5 @@
 import React, { Component, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { apiRequest } from '../lib/api.ts';
-import { playBuddySfx } from '../lib/buddySfx.ts';
 import { playBuddyVoice, stopBuddyVoice, VOICE_TAP_KEY } from '../lib/buddyVoice.ts';
 import { shouldYieldToScroll } from '../lib/perf.ts';
 import {
@@ -916,7 +915,6 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
           setBehaviorState('secret', 2600);
           showBubble(`Hehe~ ${prev.score}! You caught me! ♥`, 3000);
           spawnParticle('★');
-          playBuddySfx('secret', prefsRef.current.soundEnabled);
           return { active: false, score: prev.score, secondsLeft: 0 };
         }
         return { ...prev, secondsLeft: prev.secondsLeft - 1 };
@@ -936,7 +934,6 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       setMood('happy');
       setBehaviorState('jump', 1600);
       showBubble('Catch me if you can~!', 2400);
-      playBuddySfx('jump', prefsRef.current.soundEnabled);
     };
     window.addEventListener('p2p:buddy-start-minigame', onStartGame);
     return () => window.removeEventListener('p2p:buddy-start-minigame', onStartGame);
@@ -1672,7 +1669,6 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       y: s.y + s.spriteH * 0.5,
       items: list.map((m) => ({ id: m.id, label: m.label })),
     });
-    playBuddySfx('tap', prefsRef.current.soundEnabled);
     return true;
   }, []);
 
@@ -1716,11 +1712,9 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     if (newCount > 0 && newCount % 10 === 0) {
       setBehaviorState('secret', 2800);
       spawnParticle('★');
-      playBuddySfx('secret', prefsRef.current.soundEnabled);
     } else {
       setBehaviorState('pet', 2400);
       spawnParticle('♥');
-      playBuddySfx('pet', prefsRef.current.soundEnabled);
     }
     void triggerSmartCompanionReaction('pet', newCount);
   }, [setBehaviorState, spawnParticle, triggerSmartCompanionReaction]);
@@ -1821,7 +1815,6 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       if (s.behavior !== 'drag') {
         s.dragStartedAt = Date.now();
         setBehaviorState('drag', 60000);
-        playBuddySfx('drag', prefsRef.current.soundEnabled);
       }
       const bounds = getViewportBounds(s.spriteW, s.spriteH);
       const nextX = Math.max(bounds.minX, Math.min(bounds.maxX, d.startSpriteX + dxTotal));
@@ -1905,7 +1898,6 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       setMiniGame((prev) => (prev.active ? { ...prev, score: prev.score + 1 } : prev));
       setBehaviorState('jump', 1200);
       spawnParticle('★');
-      playBuddySfx('score', prefsRef.current.soundEnabled);
       const bounds = getViewportBounds(s.spriteW, s.spriteH);
       s.targetX = bounds.minX + Math.random() * (bounds.maxX - bounds.minX);
       s.targetY = bounds.minY + Math.random() * (bounds.maxY - bounds.minY);
@@ -1938,7 +1930,6 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       setMood(chosen === 'secret' ? 'affectionate' : 'curious');
       setBehaviorState(chosen, 2200);
       spawnParticle(chosen === 'secret' ? '★' : '💕');
-      playBuddySfx(chosen === 'secret' ? 'secret' : 'tap', prefsRef.current.soundEnabled);
       void triggerSmartCompanionReaction('rapidTap');
     } else if (gap < 340 && s.rapidTapCount >= 2) {
       s.squashX = 1.14;
@@ -1947,7 +1938,6 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       setMood('happy');
       setBehaviorState('jump', 1900);
       spawnParticle('✨');
-      playBuddySfx('jump', prefsRef.current.soundEnabled);
       void triggerSmartCompanionReaction('doubleTap');
     } else if (d.headZone) {
       triggerPetReaction();
@@ -1959,7 +1949,6 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       setMood('affectionate');
       setBehaviorState(pick, 2200);
       spawnParticle(pick === 'curious' ? '?' : '♥');
-      playBuddySfx('tap', prefsRef.current.soundEnabled);
       speak(VOICE_TAP_KEY, false);
       void triggerSmartCompanionReaction('tap');
     }
@@ -2087,7 +2076,6 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
               e.preventDefault();
               simRef.current.winkUntil = Date.now() + 450;
               setBehaviorState('wave', 2000);
-              playBuddySfx('tap', prefs.soundEnabled);
               speak(VOICE_TAP_KEY, false);
               void triggerSmartCompanionReaction('tap');
             }

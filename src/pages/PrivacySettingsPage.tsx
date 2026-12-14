@@ -127,7 +127,7 @@ export function PrivacySettingsPage({
         <div className="px-1.5 flex items-start gap-2.5 text-xs text-slate-500 dark:text-zinc-400">
           <Shield className="w-4 h-4 text-[#21C063] shrink-0 mt-0.5" />
           <p className="leading-relaxed">
-            All privacy rules are strictly enforced by backend API permissions and real-time WebSocket filters.
+            All privacy rules are strictly enforced on our servers.
           </p>
         </div>
 

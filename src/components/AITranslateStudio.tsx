@@ -31,7 +31,7 @@ import {
 import { getAuthToken, notifyRateLimited, parseRetryAfterHeader } from '../lib/api.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
-import { requestOpenInBooks } from '../lib/books/bookSync.ts';
+import { requestOpenRemoteInBooks } from '../lib/books/bookSync.ts';
 
 export type SupportedLanguage =
   | 'English'
@@ -897,25 +897,51 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
   };
 
   const [openingInBooksId, setOpeningInBooksId] = useState<string | null>(null);
-  const handleOpenInBooks = async (job: TranslateJob) => {
+  const handleOpenInBooks = (job: TranslateJob) => {
     if (openingInBooksId) return;
+    // P2P Books opens right away and downloads the EPUB itself (with progress). A translation that was
+    // already added opens instantly from the device — no second download.
     setOpeningInBooksId(job.id);
-    try {
-      const href = job.cloudBackup?.downloadUrl || `/api/translate/jobs/${job.id}/download`;
-      const headers = new Headers({ 'X-Requested-With': 'XMLHttpRequest' });
-      const token = getAuthToken();
-      if (token) headers.set('Authorization', `Bearer ${token}`);
-      const res = await fetch(href, { headers, credentials: 'include' });
-      if (!res.ok) throw new Error(`Request failed (${res.status})`);
-      const blob = await res.blob();
-      const safeTitle = (job.title || 'Translated book').replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 120) || 'Translated book';
-      const file = new File([blob], `${safeTitle}.epub`, { type: 'application/epub+zip' });
-      requestOpenInBooks(file, 'translate');
-    } catch (err) {
-      showToast(err instanceof Error ? `Could not open in P2P Books: ${err.message}` : 'Could not open in P2P Books.', 'error');
-    } finally {
-      setOpeningInBooksId(null);
-    }
+    window.setTimeout(() => setOpeningInBooksId((cur) => (cur === job.id ? null : cur)), 1200);
+    const href = job.cloudBackup?.downloadUrl || `/api/translate/jobs/${job.id}/download`;
+    const safeTitle = (job.title || 'Translated book').replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 120) || 'Translated book';
+    requestOpenRemoteInBooks({
+      source: 'translate',
+      key: `translate:${job.id}:${job.updatedAt || ''}`,
+      name: `${safeTitle}.epub`,
+      fetchFile: async (onProgress) => {
+        const headers = new Headers({ 'X-Requested-With': 'XMLHttpRequest' });
+        const token = getAuthToken();
+        if (token) headers.set('Authorization', `Bearer ${token}`);
+        const res = await fetch(href, { headers, credentials: 'include' });
+        if (!res.ok) throw new Error(`Request failed (${res.status})`);
+        const total = Number(res.headers.get('Content-Length') || res.headers.get('X-File-Size') || 0);
+        let blob: Blob;
+        if (res.body && total > 0) {
+          const reader = res.body.getReader();
+          const chunks: Uint8Array[] = [];
+          let got = 0;
+          let lastPct = -1;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value);
+              got += value.byteLength;
+              const pct = Math.min(99, Math.floor((got / total) * 100));
+              if (pct !== lastPct) {
+                lastPct = pct;
+                onProgress(pct);
+              }
+            }
+          }
+          blob = new Blob(chunks as BlobPart[], { type: 'application/epub+zip' });
+        } else {
+          blob = await res.blob();
+        }
+        return new File([blob], `${safeTitle}.epub`, { type: 'application/epub+zip' });
+      },
+    });
   };
 
   const handleCopyDownloadLink = async (job: TranslateJob) => {
