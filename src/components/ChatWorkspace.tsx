@@ -2532,6 +2532,42 @@ export function ChatWorkspace({
   };
 
   // ======================= Reply / jump-to-quote / forward (Round 11) =======================
+  // A reply started by swipe / double-click focuses the message box from code. Mobile browsers only
+  // bring a focused box above the keyboard by themselves after a TAP on it, so once the keyboard is
+  // up, scroll the composer into the visible area (same result as tapping the message box).
+  const keepComposerAboveKeyboard = useCallback(() => {
+    const vv = window.visualViewport;
+    const input = composerInputRef.current;
+    if (!vv || !input) return;
+    const bar = (input.closest('[data-buddy-composer-bar="true"]') as HTMLElement | null) || input;
+    let stopped = false;
+    const timers: number[] = [];
+    const stop = () => {
+      stopped = true;
+      vv.removeEventListener('resize', reveal);
+      timers.forEach((t) => window.clearTimeout(t));
+    };
+    function reveal() {
+      if (stopped) return;
+      if (document.activeElement !== input) {
+        stop();
+        return;
+      }
+      const r = bar.getBoundingClientRect();
+      const visibleBottom = vv!.offsetTop + vv!.height;
+      if (r.bottom > visibleBottom + 2) {
+        try {
+          bar.scrollIntoView({ block: 'end', inline: 'nearest' });
+        } catch {
+          bar.scrollIntoView(false);
+        }
+      }
+    }
+    vv.addEventListener('resize', reveal);
+    [150, 400, 750, 1200].forEach((ms) => timers.push(window.setTimeout(reveal, ms)));
+    timers.push(window.setTimeout(stop, 1800));
+  }, []);
+
   const handleReplyToMessage = useCallback((m: EncryptedMessage) => {
     setEditingMsg(null);
     setReplyTo(m);
@@ -2549,8 +2585,9 @@ export function ChatWorkspace({
       } catch {
         // Ignore inputs that don't support selection ranges
       }
+      keepComposerAboveKeyboard();
     }
-  }, []);
+  }, [keepComposerAboveKeyboard]);
 
   const handleJumpToMessage = useCallback(
     (messageId: string) => {
@@ -3934,7 +3971,7 @@ export function ChatWorkspace({
         className={`${
           activeConversationId ? 'hidden md:flex' : 'flex'
         } relative w-full md:w-[376px] lg:w-[410px] shrink-0 flex-col border-r border-black/[0.08] dark:border-white/[0.09] ${
-          sidebarTab === 'you' ? 'bg-[#F2F2F7] dark:bg-black' : 'bg-white dark:bg-black'
+          sidebarTab === 'you' ? 'bg-[#F2F2F7] dark:bg-black' : 'bg-white dark:bg-black p2p-bar-fade-white'
         } overscroll-x-none`}
       >
         {/* Compact Frosted Liquid Glass Navigation Header */}

@@ -960,3 +960,44 @@ html.lg-on:not(.dark) .lg-strip {
 @media (prefers-reduced-motion: reduce) {
   .p2p-msg-flash { animation-duration: 1.2s; }
 }
+
+/* ==================================================================== */
+/* Round 21: floating top bars all over the app.                         */
+/* Every top bar (`ios-glass-bar`: chat list / calls / translate / you,   */
+/* settings pages, search, profile, contact info) loses its rectangular   */
+/* box: no fill, no blur, no border line, no shadow. The buttons inside   */
+/* keep their own round glass (`ios-glass-btn`), so they float.           */
+/* On pages where the content scrolls UNDER the bar, a soft fade in the   */
+/* page's own background colour (no edge, invisible at rest) keeps the    */
+/* title readable, like iOS 26's scroll edge effect.                      */
+/* ==================================================================== */
+:root { --p2p-bar-fade: #F2F2F7; }
+.dark { --p2p-bar-fade: #000000; }
+/* sidebar tabs with a white background (Chats, Calls, Translate) */
+.p2p-bar-fade-white { --p2p-bar-fade: #FFFFFF; }
+.dark .p2p-bar-fade-white { --p2p-bar-fade: #000000; }
+
+.ios-glass-bar {
+  background: transparent !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+  border-color: transparent !important;
+  isolation: isolate;
+}
+.ios-glass-bar::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: -14px;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    var(--p2p-bar-fade) 0%,
+    var(--p2p-bar-fade) 58%,
+    transparent 100%
+  );
+}
