@@ -8,6 +8,7 @@ import type {
 } from '../types/index.ts';
 import { apiRequest, getAuthToken, setAuthToken } from '../lib/api.ts';
 import { isReadingPaused, onReadingModeChange } from '../lib/books/readingMode.ts';
+import { isNativeBooksWindow } from '../lib/books/booksStandalone.ts';
 import {
   clearCryptoSessionCaches,
   clearDeviceKeyHistory,
@@ -491,7 +492,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const syncMeteredRealtime = useCallback(async () => {
     // P2P Books reading mode: stay fully offline until the book is closed.
-    if (isReadingPaused()) {
+    // P2P Books window of the Android / Windows app: books only, the chats app keeps the realtime.
+    if (isReadingPaused() || isNativeBooksWindow()) {
       disconnectMeteredRealtime(null);
       return;
     }
@@ -583,6 +585,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     (token: string) => {
       // P2P Books reading mode: no socket while a book is open (reconnects on close).
       if (isReadingPaused()) return;
+      // P2P Books window of the Android / Windows app: no socket (no second ring; the chats app rings).
+      if (isNativeBooksWindow()) return;
       if (
         wsRef.current &&
         (wsRef.current.readyState === WebSocket.OPEN ||

@@ -48,7 +48,14 @@ import {
 } from '../../lib/books/bookSync.ts';
 import { useBackHandler } from '../../hooks/useBackHandler.ts';
 import { navigateTo } from '../../lib/navigation.ts';
-import { isBooksAppLaunch, isRunningAsInstalledApp, rememberBooksUser } from '../../lib/books/booksStandalone.ts';
+import {
+  addNativeBooksShortcut,
+  isBooksAppLaunch,
+  isRunningAsInstalledApp,
+  nativeBooksShortcut,
+  nativeBooksShortcutMessage,
+  rememberBooksUser,
+} from '../../lib/books/booksStandalone.ts';
 import { fontPlanFor } from '../../lib/books/bookLang.ts';
 import { prefetchFonts } from '../../lib/books/bookFonts.ts';
 import BookReader from './BookReader.tsx';
@@ -124,10 +131,12 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
   const [syncing, setSyncing] = useState(false);
   const [addHome, setAddHome] = useState(startWithAddToHome);
   // Inside the installed P2P Books app there is nothing to add.
-  const showAddHome = !(standalone && isRunningAsInstalledApp());
   // Opened from the P2P Books home-screen icon: it is its own app, so no X (it would open the chats
   // inside the Books app) and Back at the library leaves the app instead of going to the chats.
   const booksApp = standalone && isBooksAppLaunch();
+  // Android app 2.1.6+ / Windows app 2.0.3+ add the P2P Books icon themselves (one tap).
+  const nativeShortcut = nativeBooksShortcut();
+  const showAddHome = booksApp ? false : nativeShortcut ? true : !(standalone && isRunningAsInstalledApp());
   const fileRef = useRef<HTMLInputElement | null>(null);
   const attachForRef = useRef<LocalBook | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -243,6 +252,15 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
   useBackHandler('books-add-home', addHome, () => setAddHome(false));
 
   const openAddHome = () => {
+    if (nativeShortcut) {
+      // Inside the Android / Windows app: the app adds the icon itself, no browser needed.
+      void addNativeBooksShortcut().then((r) => {
+        const msg = nativeBooksShortcutMessage(r);
+        if (msg) showToast(msg, r === 'error' ? 'error' : r === 'exists' ? 'info' : 'success');
+        else setAddHome(true); // launcher can't pin icons: show the manual steps
+      });
+      return;
+    }
     // The home-screen icon must point at /books, so open the library as its own page first.
     if (!standalone) navigateTo('/books?add=1');
     else setAddHome(true);

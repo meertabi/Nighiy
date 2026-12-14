@@ -12,6 +12,8 @@ export interface P2PNativeBridge {
   micCheck?: () => string;
   requestPersistentStorage?: () => void;
   exitApp?: () => void;
+  /** 2.1.6+: pin a "P2P Books" icon on the home screen ('requested' | 'exists' | 'unsupported' | 'error'). */
+  addBooksShortcut?: () => string;
 }
 
 export interface NativeAndroidEventDetail {

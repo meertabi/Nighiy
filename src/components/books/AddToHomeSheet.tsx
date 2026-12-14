@@ -7,10 +7,13 @@ import React, { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import { Check, Copy, Download, MoreVertical, Share, SquarePlus, X } from 'lucide-react';
 import {
+  addNativeBooksShortcut,
   BOOKS_INSTALL_READY,
   canInstallBooks,
   deviceKind,
   installBooks,
+  nativeBooksShortcut,
+  nativeBooksShortcutMessage,
 } from '../../lib/books/booksStandalone.ts';
 
 interface Props {
@@ -35,6 +38,9 @@ function Step({ n, children }: { n: number; children: React.ReactNode }) {
 export default function AddToHomeSheet({ onClose, showToast }: Props) {
   const [canInstall, setCanInstall] = useState(canInstallBooks());
   const [copied, setCopied] = useState(false);
+  // Android app 2.1.6+ / Windows app 2.0.3+: the app adds the icon itself (no Chrome, no link).
+  const [native, setNative] = useState(nativeBooksShortcut());
+  const [adding, setAdding] = useState(false);
   const kind = deviceKind();
   const link = `${window.location.origin}/books`;
 
@@ -50,6 +56,20 @@ export default function AddToHomeSheet({ onClose, showToast }: Props) {
       showToast('P2P Books was added to your home screen', 'success');
       onClose();
     } else if (r === 'unavailable') setCanInstall(false);
+  };
+
+  const addNative = async () => {
+    if (adding) return;
+    setAdding(true);
+    const r = await addNativeBooksShortcut();
+    setAdding(false);
+    const msg = nativeBooksShortcutMessage(r);
+    if (msg) {
+      showToast(msg, r === 'error' ? 'error' : r === 'exists' ? 'info' : 'success');
+      if (r !== 'error') onClose();
+    } else {
+      setNative(null); // this launcher cannot pin icons: show the manual steps
+    }
   };
 
   const copy = async () => {
@@ -109,7 +129,19 @@ export default function AddToHomeSheet({ onClose, showToast }: Props) {
         </div>
 
         <div className="px-4 pb-4 space-y-4">
-          {canInstall && (
+          {native && (
+            <button
+              type="button"
+              onClick={() => void addNative()}
+              disabled={adding}
+              className="pb-pill pb-press w-full h-12 text-white font-semibold flex items-center justify-center gap-2"
+              style={{ background: 'var(--pb-accent)', opacity: adding ? 0.7 : 1 }}
+            >
+              <SquarePlus className="w-5 h-5" /> {native === 'windows' ? 'Add to Desktop' : 'Add to Home Screen'}
+            </button>
+          )}
+
+          {!native && canInstall && (
             <button
               type="button"
               onClick={() => void install()}
@@ -120,7 +152,7 @@ export default function AddToHomeSheet({ onClose, showToast }: Props) {
             </button>
           )}
 
-          {kind === 'ios' && (
+          {!native && kind === 'ios' && (
             <ol className="space-y-3">
               <Step n={1}>
                 Open this page in <b>Safari</b> and tap <Share className="inline w-4 h-4 -mt-1" /> <b>Share</b>.
@@ -134,7 +166,7 @@ export default function AddToHomeSheet({ onClose, showToast }: Props) {
             </ol>
           )}
 
-          {kind === 'android' && !canInstall && (
+          {!native && kind === 'android' && !canInstall && (
             <ol className="space-y-3">
               <Step n={1}>
                 In Chrome, tap the <MoreVertical className="inline w-4 h-4 -mt-1" /> menu (top right).
@@ -149,7 +181,7 @@ export default function AddToHomeSheet({ onClose, showToast }: Props) {
             </ol>
           )}
 
-          {kind === 'android-app' && (
+          {!native && kind === 'android-app' && (
             <ol className="space-y-3">
               <Step n={1}>Copy the P2P Books link below.</Step>
               <Step n={2}>
@@ -160,7 +192,7 @@ export default function AddToHomeSheet({ onClose, showToast }: Props) {
             </ol>
           )}
 
-          {kind === 'desktop' && !canInstall && (
+          {!native && kind === 'desktop' && !canInstall && (
             <ol className="space-y-3">
               <Step n={1}>
                 <b>Chrome / Edge:</b> click the install icon in the address bar, or open the{' '}
@@ -173,6 +205,7 @@ export default function AddToHomeSheet({ onClose, showToast }: Props) {
             </ol>
           )}
 
+          {!native && (
           <div className="pb-glass rounded-2xl flex items-center gap-2 pl-3 pr-1.5 h-11">
             <span className="flex-1 truncate text-[13px] font-medium">{link}</span>
             <button type="button" onClick={() => void copy()} className="pb-pill pb-press h-8 px-3 text-[13px] font-semibold flex items-center gap-1.5">
@@ -180,12 +213,7 @@ export default function AddToHomeSheet({ onClose, showToast }: Props) {
               {copied ? 'Copied' : 'Copy'}
             </button>
           </div>
-
-          <p className="text-[12px] leading-relaxed" style={{ color: 'var(--pb-fg-2)' }}>
-            Open P2P Books once while online on this device so it is saved for offline use. Books you read, your
-            place, highlights and settings stay on this device; anything changed while offline is saved to your
-            account automatically when the website is back.
-          </p>
+          )}
         </div>
       </motion.div>
     </>
