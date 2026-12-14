@@ -5048,8 +5048,9 @@ export function ChatWorkspace({
           )
         ) : (
           <>
-            {/* iOS 26 Liquid Glass Chat Header */}
-            <header className="ios-glass-bar px-2.5 sm:px-4 pb-2.5 pt-[max(0.6rem,env(safe-area-inset-top))] border-b border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between gap-2 shrink-0 z-20">
+            {/* Floating Chat Header: no outer bar background; the back button, profile pill and
+                round buttons keep their own glass and float over the chat wallpaper */}
+            <header className="bg-transparent px-2.5 sm:px-4 pb-2.5 pt-[max(0.6rem,env(safe-area-inset-top))] flex items-center justify-between gap-2 shrink-0 z-20">
               <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
                 <button
                   type="button"
@@ -5373,7 +5374,7 @@ export function ChatWorkspace({
 
             {/* In-chat message search bar with jump & highlight */}
             {msgSearchOpen && (
-              <div className="px-4 py-2 bg-white dark:bg-[#111B21] border-b border-slate-200 dark:border-slate-800 flex items-center gap-2">
+              <div className="mx-2.5 sm:mx-4 mb-2 px-4 py-2 rounded-full ios-glass-pill flex items-center gap-2">
                 <Search className="w-4 h-4 text-slate-400 shrink-0" />
                 <input
                   type="text"
@@ -5699,23 +5700,25 @@ export function ChatWorkspace({
 
             {/* Composer Area */}
             {activeConversation.isBlocked ? (
-              <div className="p-4 pb-[max(1rem,env(safe-area-inset-bottom))] bg-white dark:bg-[#202C33] border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
-                  <ShieldAlert className="w-4 h-4 text-red-500 shrink-0" />
-                  Messaging is disabled because a block is active between these accounts.
+              <div className="bg-transparent px-2.5 sm:px-3 pt-1 pb-[max(0.625rem,env(safe-area-inset-bottom))] shrink-0">
+                <div className="px-4 py-3 rounded-2xl ios-glass-pill flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
+                    <ShieldAlert className="w-4 h-4 text-red-500 shrink-0" />
+                    Messaging is disabled because a block is active between these accounts.
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleUnblockPeer}
+                    className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#00A884] text-white hover:bg-[#008f70] shrink-0"
+                  >
+                    Unblock
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleUnblockPeer}
-                  className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#00A884] text-white hover:bg-[#008f70] shrink-0"
-                >
-                  Unblock
-                </button>
               </div>
             ) : (
               <div
                 data-buddy-composer-bar="true"
-                className="relative bg-[#F0F2F5] dark:bg-[#202C33] border-t border-slate-200 dark:border-slate-800 p-2.5 sm:p-3 pb-[max(0.625rem,env(safe-area-inset-bottom))] shrink-0"
+                className="relative bg-transparent p-2.5 sm:p-3 pb-[max(0.625rem,env(safe-area-inset-bottom))] shrink-0"
               >
                 {/* Emoji Picker Popover */}
                 {emojiOpen && (
