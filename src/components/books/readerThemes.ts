@@ -92,6 +92,8 @@ ${theme.bold ? 'body, body p, body li, body span, body div, body blockquote { fo
 img, svg, video { max-width: 100%; height: auto; }
 ${theme.dark ? 'img { filter: brightness(0.88) contrast(1.05); }' : ''}
 pre { white-space: pre-wrap !important; }
+.p2p-bilingual-tr { border: 0 !important; padding-left: 0 !important; padding-right: 0 !important; opacity: 1 !important; text-decoration: none !important; }
+:is(h1, h2, h3, h4, h5, h6):has(+ .p2p-bilingual-tr) { border-bottom: 0 !important; text-decoration: none !important; box-shadow: none !important; }
 ::selection { background: ${theme.dark ? 'rgba(10,132,255,.45)' : 'rgba(10,132,255,.28)'}; }
 aside[epub|type~="endnote"], aside[epub|type~="footnote"], aside[epub|type~="note"], aside[epub|type~="rearnote"] { display: none; }
 `;

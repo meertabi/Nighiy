@@ -16,6 +16,7 @@
  *       - a "scene cast" with only the characters and terms that appear in that passage.
  *     This is more accurate than sending the full list every time, and uses fewer tokens.
  */
+import { getBookBrainTargetRules } from './translationStyle.ts';
 
 export type BrainGender = 'f' | 'm' | 'u';
 
@@ -315,6 +316,8 @@ export function buildBookBrainPrompt(params: {
     'You read the whole dossier carefully and prepare the "bible" that the translators will follow, so names, genders,',
     'voices, and terms stay consistent and the translation reads like it was written by a skilled human.',
     'Decide gender from evidence (pronouns, titles, honorifics, how others speak to them). Use "u" only when truly unknown.',
+    'Identify the first-person narrator (if any) and his/her gender, so the narrator\'s verbs stay consistent for the whole book.',
+    getBookBrainTargetRules(params.targetLanguage),
     'Return ONLY valid compact JSON, no markdown.',
   ].join('\n');
 
@@ -332,9 +335,9 @@ export function buildBookBrainPrompt(params: {
     '{',
     `  "title": "book title in ${params.targetLanguage}",`,
     '  "summary": "2 sentences",',
-    `  "narration": "POV + tense + overall tone, e.g. first-person past, light comedic",`,
-    `  "style": "4-8 short rules for a natural, human ${params.targetLanguage} light-novel voice: register of narration vs dialogue, honorifics policy, sound effects, inner monologue, names",`,
-    `  "chars": [["original name", "aliases separated by |", "name in ${params.targetLanguage} script", "f|m|u", "role (max 6 words)", "voice in ${params.targetLanguage}: register, pronoun choice, gendered verb forms, quirks (max 18 words)", "how they address key others (max 14 words)"]],`,
+    `  "narration": "POV + tense + tone + NARRATOR name and gender, e.g. first-person past, light comedic; narrator Ayanokouji (m)",`,
+    `  "style": "4-8 short rules for a natural, published-quality ${params.targetLanguage} light-novel voice for THIS book: register of narration vs dialogue, honorifics policy, address forms, sound effects, inner monologue, names",`,
+    `  "chars": [["original name (family name first if the source does so)", "aliases separated by |", "name in ${params.targetLanguage} script, without honorific", "f|m|u", "role (max 6 words)", "voice in ${params.targetLanguage}: register, pronoun choice, gendered verb forms, quirks (max 18 words)", "how they address key others and how others address them, e.g. aap/tum, -kun/-san (max 16 words)"]],`,
     `  "terms": [["source term", "${params.targetLanguage} term", "note (max 6 words)"]]`,
     '}',
     'Include up to 40 characters, ordered by importance, and up to 40 terms (places, skills, magic, items, titles, recurring phrases).',
@@ -464,7 +467,7 @@ export function parseBookBrainResponse(raw: string, fallbackTitle: string, chapt
   }
 
   const style = str(j.style, 1200);
-  const narration = str(j.narration, 200);
+  const narration = str(j.narration, 260);
   return {
     translatedTitle: str(j.title, 160) || fallbackTitle,
     summary: str(j.summary, 500),

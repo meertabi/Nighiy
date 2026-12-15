@@ -73,6 +73,9 @@ import {
   restoreEngineVersion,
   refreshEngineConfigFromCloud,
   buildEngineSystemPrompt,
+  getHonorificInstructions,
+  getBookBrainModelConfig,
+  saveBookBrainModelConfig,
   getDefaultTranslationPrompt,
   getDefaultGlossaryPrompt,
   getLockedFormatPreview,
@@ -104,6 +107,7 @@ import {
 import { callCustomEngineOnce, CustomEngineFatalError } from './customEngineClient.ts';
 import { OWN_KEY_DEVICE_WAIT_MESSAGE, onOwnKeyDeviceOnline } from './ownKeyRelay.ts';
 import { createEnginesRouter, createCustomEnginesRouter } from './translateAdminRoutes.ts';
+import { getBookBrainTargetRules } from './translationStyle.ts';
 import {
   freeCodePrefix,
   getFreeDailyPromo,
@@ -898,52 +902,6 @@ function stopActiveJob(jobId: string, kind: 'pause' | 'cancel'): boolean {
     // already aborted
   }
   return true;
-}
-
-function getHonorificInstructions(targetLanguage: SupportedLanguage): string {
-  switch (targetLanguage) {
-    case 'Urdu':
-      return [
-        'HONORIFICS PRESERVATION RULE (MANDATORY):',
-        '- Preserve light-novel/Japanese honorifics naturally attached to character names using clean Urdu transliteration with hyphen or space:',
-        '  -san -> سان (e.g. رِن-سان)',
-        '  -chan -> چان (e.g. میساکی-چان)',
-        '  -kun -> کُن (e.g. ہارُوکی-کُن)',
-        '  -sama -> ساما (e.g. شینونومے-ساما)',
-        '  -senpai -> سینپائی (e.g. تاکاگی-سینپائی)',
-        '  -kouhai -> کوہائی',
-        '  sensei -> سینسے (e.g. کوروکاوا-سینسے)',
-        '  -dono -> دونو',
-        '- NEVER erase, skip, or overly Westernize honorifics like "-san", "-kun", "-chan", "-sama", "-senpai", "sensei", or "-dono".',
-        'URDU LITERARY & RTL RULES:',
-        '- Write fluent, natural, expressive literary Urdu (اردو ادب) with proper Urdu punctuation (۔ ، ؟ !).',
-        '- Do NOT drop dialogue nuance, emotional tone, or speaker voice.',
-      ].join('\n');
-    case 'Hindi':
-      return [
-        'HONORIFICS PRESERVATION RULE (MANDATORY):',
-        '- Preserve light-novel/Japanese honorifics naturally attached to character names in Devanagari Hindi:',
-        '  -san -> सान, -chan -> चान, -kun -> कुन, -sama -> सामा, -senpai -> सेनपाई, -kouhai -> कोहाई, sensei -> सेनसेई, -dono -> दोनो (e.g., रिन-सान, हारुकी-कुन).',
-        '- Write natural literary Hindi prose matching dialogue register.',
-      ].join('\n');
-    case 'Chinese':
-      return [
-        'HONORIFICS PRESERVATION RULE (MANDATORY):',
-        '- Write fluent Simplified Chinese (简体中文).',
-        '- Preserve light-novel honorifics faithfully alongside names: -san -> 桑, -chan -> 酱, -kun -> 君, -sama -> 大人 / 萨玛, -senpai -> 前辈, -kouhai -> 后辈, sensei -> 老师, -dono -> 殿下.',
-      ].join('\n');
-    case 'German':
-    case 'French':
-    case 'English':
-      return [
-        'HONORIFICS PRESERVATION RULE (MANDATORY):',
-        `- Keep Japanese/light-novel honorifics hyphenated directly on character names in ${targetLanguage}: -san, -chan, -kun, -sama, -senpai, -kouhai, -sensei, -dono (e.g., Rin-san, Haruki-kun, Takagi-senpai, Kurokawa-sensei).`,
-        `- Write fluent, natural literary ${targetLanguage} prose without literal stiffness.`,
-      ].join('\n');
-    case 'Japanese':
-    default:
-      return 'Write fluent, natural literary Japanese preserving character voice, keigo levels, and established honorifics.';
-  }
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -2423,6 +2381,39 @@ async function generateBookBrainContext(params: {
   controller: { paused: boolean; cancelled: boolean };
 }): Promise<BookContext | null> {
   if (params.tier === 'lite_max') return null;
+
+  // Optional admin-chosen Book Brain model (stronger model only for the analysis). When it is not
+  // set — or it fails — the job's own engine runs Book Brain exactly as before.
+  const override = getBookBrainModelConfig();
+  if (override.engine) {
+    const ovSizes: ('small' | 'medium' | 'large')[] =
+      override.size === 'auto' ? ['large', 'medium'] : [override.size];
+    for (const size of ovSizes) {
+      try {
+        const { system, user } = buildBookBrainPrompt({
+          chapters: params.chapters,
+          title: params.title,
+          author: params.author,
+          sourceLanguage: params.sourceLanguage,
+          targetLanguage: params.targetLanguage,
+          size,
+        });
+        const raw = await callBookBrainOverrideModel(override, system, user, params.controller);
+        const ctx = parseBookBrainResponse(raw, params.title, params.chapters);
+        console.log(
+          `[translate] Book Brain via admin model ${override.engine}${override.model ? `/${override.model}` : ''} (${size}) ready: ${ctx.characters.length} characters, ${ctx.glossary.length} terms`
+        );
+        return ctx as BookContext;
+      } catch (err) {
+        if (err instanceof Error && (err.message === 'JOB_PAUSED' || err.message === 'JOB_CANCELLED')) throw err;
+        console.warn(
+          `[translate] Book Brain admin model ${override.engine} (${size}) failed, using the job engine:`,
+          err instanceof Error ? err.message : err
+        );
+      }
+    }
+  }
+
   const isJson = isJsonPipelineTier(params.tier);
   const firstSize: 'small' | 'medium' | 'large' =
     params.tier === 'spitze' ? 'small' : params.tier === 'pro' || params.tier === 'lite_pro' || params.tier === 'bunny' ? 'large' : 'medium';
@@ -2477,6 +2468,43 @@ async function generateBookBrainContext(params: {
   return null;
 }
 
+/** One Book Brain request through the admin-selected engine (built-in tier or custom engine). */
+async function callBookBrainOverrideModel(
+  cfg: { engine: string; model: string },
+  system: string,
+  user: string,
+  controller: { paused: boolean; cancelled: boolean }
+): Promise<string> {
+  const engine = cfg.engine;
+  let text = '';
+  if (isCustomTier(engine)) {
+    const custom = getCustomEngine(engine);
+    if (!custom || custom.status === 'disabled') throw new Error(`Book Brain engine ${engine} is disabled or missing`);
+    const res = await callCustomEngineOnce({
+      engine: custom,
+      modelOverride: cfg.model || undefined,
+      systemPrompt: system,
+      userPrompt: user,
+      controller,
+    });
+    text = res.content;
+  } else if (engine === 'poop' || engine === 'nova') {
+    text = await getJsonRuntime(engine).callOnce({ systemPrompt: system, userPrompt: user, controller });
+  } else if (engine === 'pro' || engine === 'lite_pro' || engine === 'spitze' || engine === 'bunny') {
+    text = await callLlmEngine({
+      tier: engine,
+      systemInstruction: system,
+      prompt: user,
+      responseMimeType: 'application/json',
+      controller,
+    });
+  } else {
+    throw new Error(`Unknown Book Brain engine ${engine}`);
+  }
+  if (!text || text.indexOf('{') < 0) throw new Error('Invalid Book Brain JSON');
+  return text;
+}
+
 async function enrichGlossaryForChapter(params: {
   tier: EngineTier;
   targetLanguage: SupportedLanguage;
@@ -2496,6 +2524,7 @@ async function enrichGlossaryForChapter(params: {
   const systemInstruction = [
     `Maintain glossary consistency for a literary ${params.targetLanguage} translation.`,
     getHonorificInstructions(params.targetLanguage),
+    getBookBrainTargetRules(params.targetLanguage),
     'Return ONLY valid JSON: { "newCharacters": [...], "newTerms": [...] } with entries NOT already listed.',
   ].join('\n');
 
@@ -2505,7 +2534,7 @@ async function enrichGlossaryForChapter(params: {
     `Chapter Title: ${params.chapterTitle}`,
     `Chapter Excerpt:\n${params.chapterSample.slice(0, 2600)}`,
     'Identify ONLY newly introduced characters or recurring proper nouns/magic terms in this chapter (empty arrays if none).',
-    'JSON format: { "newCharacters": [{ "name": "", "translatedName": "", "role": "", "speechStyle": "" }], "newTerms": [{ "source": "", "target": "", "note": "" }] }',
+    'JSON format: { "newCharacters": [{ "name": "", "translatedName": "", "gender": "f|m|u", "role": "", "speechStyle": "" }], "newTerms": [{ "source": "", "target": "", "note": "" }] }',
   ].join('\n');
 
   try {
@@ -2527,11 +2556,14 @@ async function enrichGlossaryForChapter(params: {
     for (const c of parsed.newCharacters || []) {
       if (c?.name && !knownTerms.has(c.name.toLowerCase())) {
         knownTerms.add(c.name.toLowerCase());
+        const gs = String(c.gender || '').toLowerCase();
+        const g: 'f' | 'm' | 'u' = gs.startsWith('f') ? 'f' : gs.startsWith('m') ? 'm' : 'u';
         nextChars.push({
           name: String(c.name),
           translatedName: String(c.translatedName || c.name),
           role: String(c.role || ''),
-          speechStyle: String(c.speechStyle || ''),
+          speechStyle: [g === 'f' ? 'female' : g === 'm' ? 'male' : '', String(c.speechStyle || '')].filter(Boolean).join('; '),
+          gender: g,
         });
       }
     }
@@ -5859,6 +5891,25 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
       })
     );
     res.json({ results });
+  });
+
+  // Optional separate model for Book Brain (book analysis only). Empty engine = automatic.
+  router.get('/book-brain-model', (_req, res) => {
+    res.json({ config: getBookBrainModelConfig() });
+  });
+
+  router.put('/book-brain-model', (req, res) => {
+    try {
+      const body = (req.body || {}) as { engine?: unknown; model?: unknown; size?: unknown };
+      const engine = typeof body.engine === 'string' ? body.engine.trim() : '';
+      if (isCustomTier(engine) && !getCustomEngine(engine)) {
+        res.status(400).json({ error: 'That custom engine does not exist.' });
+        return;
+      }
+      res.json({ config: saveBookBrainModelConfig(body, 'admin') });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // Mount Admin Translation Engine management routes

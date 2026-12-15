@@ -833,11 +833,9 @@ function injectDocumentAttributesAndStyle(
 
   const styleBlock =
     mode === 'bilingual'
-      ? `<style type="text/css">.p2p-bilingual-tr{margin-top:0.35em;margin-bottom:0.95em;padding-left:0.65em;border-left:2px solid #00A884;opacity:0.95;}${
-          dir === 'rtl'
-            ? '.p2p-bilingual-tr{padding-left:0;padding-right:0.65em;border-left:none;border-right:2px solid #00A884;}'
-            : ''
-        }${rtlRule}</style>`
+      ? // No border or opacity on the translation: a side line looked like a line drawn on the text in
+        // many readers, and opacity on every paragraph is slow on weak phones. Spacing alone separates them.
+        `<style type="text/css">.p2p-bilingual-tr{margin-top:0.3em;margin-bottom:1em;}span.p2p-bilingual-tr{display:block;margin:0.2em 0 0;}${rtlRule}</style>`
       : `<style type="text/css">${rtlRule}</style>`;
 
   let out = html.replace(/<html\b([^>]*)>/i, (_full, attrs: string) => {
@@ -1017,8 +1015,10 @@ export async function exportTranslatedEpub(params: {
             const isInlineSeg = seg.tagName === 'span';
             // list items / table cells: a <p> after </li> or </td> would break the list or table
             // (an EPUB table of contents is an <ol> of <li>), so the translation goes inside
-            const isCellLike = ['li', 'td', 'th', 'dt', 'dd', 'caption'].includes(seg.tagName);
-            const trTag = isInlineSeg || isCellLike ? 'span' : seg.tagName.startsWith('h') ? seg.tagName : 'p';
+            // headings too: a second <hN> after the original put the book's heading rule (border-bottom /
+            // <hr>-like line) between the two titles, so it looked like a line drawn over the translation.
+            const isCellLike = ['li', 'td', 'th', 'dt', 'dd', 'caption', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'].includes(seg.tagName);
+            const trTag = isInlineSeg || isCellLike ? 'span' : 'p';
             const trOpen = `<${trTag} class="p2p-bilingual-tr" lang="${bcp47}" xml:lang="${bcp47}" dir="${dir}">`;
             replacement = isCellLike
               ? `${seg.openTag}${seg.sourceHtml}<br/>${trOpen}${trHtml}</${trTag}>${seg.closeTag}`

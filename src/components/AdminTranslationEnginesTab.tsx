@@ -2771,6 +2771,210 @@ function CustomEngineWizardModal({
 // Main Tab Component
 // ============================================================================
 
+interface BookBrainModelConfigView {
+  engine: string;
+  model: string;
+  size: 'auto' | 'small' | 'medium' | 'large';
+  updatedAt: string | null;
+}
+
+/**
+ * Optional, separate (stronger) model only for Book Brain — the one-time analysis of each book
+ * (names, genders, voices, terms). Translation itself keeps using the job's engine.
+ * Empty = automatic: the job's own engine (or the user's own key) runs Book Brain, as before.
+ */
+function BookBrainModelCard({
+  builtIns,
+  customEngines,
+}: {
+  builtIns: BuiltInEngineView[];
+  customEngines: CustomEngineView[];
+}) {
+  const { showToast } = useToast();
+  const [cfg, setCfg] = useState<BookBrainModelConfigView>({ engine: '', model: '', size: 'auto', updatedAt: null });
+  const [saved, setSaved] = useState<BookBrainModelConfigView | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [models, setModels] = useState<string[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    adminApiRequest<{ config: BookBrainModelConfigView }>('/khuljasimsim/translate/book-brain-model')
+      .then((res) => {
+        if (!alive || !res?.config) return;
+        setCfg(res.config);
+        setSaved(res.config);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const isCustom = cfg.engine.startsWith('custom_');
+  const options = useMemo(
+    () => [
+      ...builtIns
+        .filter((b) => b.tier !== 'lite_max' && b.keyConfigured)
+        .map((b) => ({ id: b.tier as string, label: `${b.adminLabel || b.publicName} — ${b.effective?.model || 'default model'}` })),
+      ...customEngines
+        .filter((c) => c.status !== 'disabled')
+        .map((c) => ({ id: c.id, label: `${c.adminName} (custom) — ${c.model}` })),
+    ],
+    [builtIns, customEngines]
+  );
+
+  const dirty =
+    !saved || saved.engine !== cfg.engine || saved.model !== cfg.model || saved.size !== cfg.size;
+
+  const loadModels = async () => {
+    if (!isCustom) return;
+    setLoadingModels(true);
+    try {
+      const res = await adminApiRequest<{ models: string[] }>('/khuljasimsim/translate/custom-engines/models', {
+        method: 'POST',
+        body: JSON.stringify({ engineId: cfg.engine }),
+      });
+      setModels((res.models || []).slice(0, 300));
+      if (!res.models?.length) showToast('No models returned by this provider.', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not load models.', 'error');
+    } finally {
+      setLoadingModels(false);
+    }
+  };
+
+  const save = async (next: BookBrainModelConfigView) => {
+    setSaving(true);
+    try {
+      const res = await adminApiRequest<{ config: BookBrainModelConfigView }>('/khuljasimsim/translate/book-brain-model', {
+        method: 'PUT',
+        body: JSON.stringify({ engine: next.engine, model: next.model, size: next.size }),
+      });
+      setCfg(res.config);
+      setSaved(res.config);
+      showToast(res.config.engine ? 'Book Brain model saved.' : 'Book Brain set to automatic.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save.', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="p-5 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 space-y-3">
+      <div className="flex items-start gap-3">
+        <div className="p-2 rounded-xl bg-violet-500/15 text-violet-500 shrink-0">
+          <Sparkles className="w-5 h-5" />
+        </div>
+        <div className="min-w-0">
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">Book Brain model (optional)</h3>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            A stronger model used only once per book to read it and build the character list (names, genders,
+            voices, terms). Translation still uses the cheaper engine. Leave on Automatic to let each job&apos;s own
+            engine do it. If the chosen model fails, the job engine is used automatically.
+          </p>
+        </div>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-3">
+        <label className="block sm:col-span-1">
+          <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">Engine</span>
+          <select
+            value={cfg.engine}
+            onChange={(e) => {
+              setModels([]);
+              setCfg((c) => ({ ...c, engine: e.target.value, model: '' }));
+            }}
+            className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B141A] px-3 py-2 text-xs text-slate-800 dark:text-slate-100"
+          >
+            <option value="">Automatic (job engine)</option>
+            {options.map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="block sm:col-span-1">
+          <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+            Model {isCustom ? '(optional override)' : ''}
+          </span>
+          <div className="mt-1 flex gap-1.5">
+            <input
+              value={cfg.model}
+              disabled={!isCustom}
+              list="book-brain-models"
+              onChange={(e) => setCfg((c) => ({ ...c, model: e.target.value }))}
+              placeholder={isCustom ? "Engine's model" : "Engine's configured model"}
+              className="min-w-0 flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B141A] px-3 py-2 text-xs text-slate-800 dark:text-slate-100 disabled:opacity-50"
+            />
+            {isCustom && (
+              <button
+                type="button"
+                onClick={() => void loadModels()}
+                disabled={loadingModels}
+                title="Load models"
+                className="px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+              >
+                {loadingModels ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              </button>
+            )}
+          </div>
+          <datalist id="book-brain-models">
+            {models.map((m) => (
+              <option key={m} value={m} />
+            ))}
+          </datalist>
+        </label>
+
+        <label className="block sm:col-span-1">
+          <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">How much it reads</span>
+          <select
+            value={cfg.size}
+            disabled={!cfg.engine}
+            onChange={(e) => setCfg((c) => ({ ...c, size: e.target.value as BookBrainModelConfigView['size'] }))}
+            className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B141A] px-3 py-2 text-xs text-slate-800 dark:text-slate-100 disabled:opacity-50"
+          >
+            <option value="auto">Auto (large, then medium)</option>
+            <option value="large">Large (≈ 15–45k tokens)</option>
+            <option value="medium">Medium (≈ 10–20k tokens)</option>
+            <option value="small">Small (≈ 5–10k tokens)</option>
+          </select>
+        </label>
+      </div>
+
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+          {saved?.engine ? `Active: ${saved.engine}${saved.model ? ` / ${saved.model}` : ''}` : 'Active: Automatic'}
+        </span>
+        <div className="flex gap-2">
+          {saved?.engine ? (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void save({ engine: '', model: '', size: 'auto', updatedAt: null })}
+              className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200"
+            >
+              Use automatic
+            </button>
+          ) : null}
+          <button
+            type="button"
+            disabled={saving || !dirty}
+            onClick={() => void save(cfg)}
+            className="px-3.5 py-1.5 rounded-xl bg-[#00A884] hover:bg-[#008f70] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+          >
+            {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+            Save
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function AdminTranslationEnginesTab({ onSwitchToApiKeys }: AdminTranslationEnginesTabProps) {
   const { showToast } = useToast();
   const [builtIns, setBuiltIns] = useState<BuiltInEngineView[]>([]);
@@ -2919,6 +3123,10 @@ export function AdminTranslationEnginesTab({ onSwitchToApiKeys }: AdminTranslati
           Refresh Engines
         </button>
       </div>
+
+      {!loading || builtIns.length > 0 ? (
+        <BookBrainModelCard builtIns={builtIns} customEngines={customEngines} />
+      ) : null}
 
       {/* Built-in Engines List */}
       <div className="space-y-3">

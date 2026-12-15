@@ -3,6 +3,7 @@ import { pgDb } from '../src/db/index.ts';
 import { platformSettings } from '../src/db/schema.ts';
 import { persistPlatformSettingKeyToCloudBg } from './cloudSync.ts';
 import { type SupportedLanguage } from './epub.ts';
+import { getTargetStyleGuide } from './translationStyle.ts';
 
 export type ConfigurableEngine = 'pro' | 'lite_pro' | 'spitze' | 'bunny' | 'poop' | 'nova';
 
@@ -42,19 +43,17 @@ export function getHonorificInstructions(targetLanguage: SupportedLanguage): str
     case 'Urdu':
       return [
         'HONORIFICS PRESERVATION RULE (MANDATORY):',
-        '- Preserve light-novel/Japanese honorifics naturally attached to character names using clean Urdu transliteration with hyphen or space:',
-        '  -san -> سان (e.g. رِن-سان)',
+        '- Keep light-novel/Japanese honorifics on character names, always joined with a hyphen in Urdu script:',
+        '  -san -> سان (e.g. رن-سان)',
         '  -chan -> چان (e.g. میساکی-چان)',
-        '  -kun -> کُن (e.g. ہارُوکی-کُن)',
+        '  -kun -> کن (e.g. ہاروکی-کن)',
         '  -sama -> ساما (e.g. شینونومے-ساما)',
         '  -senpai -> سینپائی (e.g. تاکاگی-سینپائی)',
         '  -kouhai -> کوہائی',
         '  sensei -> سینسے (e.g. کوروکاوا-سینسے)',
         '  -dono -> دونو',
-        '- NEVER erase, skip, or overly Westernize honorifics like "-san", "-kun", "-chan", "-sama", "-senpai", "sensei", or "-dono".',
-        'URDU LITERARY & RTL RULES:',
-        '- Write fluent, natural, expressive literary Urdu (اردو ادب) with proper Urdu punctuation (۔ ، ؟ !).',
-        '- Do NOT drop dialogue nuance, emotional tone, or speaker voice.',
+        '- NEVER erase, skip, or Westernize honorifics, never write them in English letters, never use سینسی/کون/صاحب.',
+        '- Do NOT drop dialogue nuance, emotional tone, or speaker voice. Proper Urdu punctuation (۔ ، ؟ !).',
       ].join('\n');
     case 'Hindi':
       return [
@@ -122,9 +121,10 @@ export function getDefaultTranslationPrompt(tier: ConfigurableEngine | string): 
       '   the original is polite. Keep each character\'s speech style consistent: German du/Sie, French tu/vous, Urdu/Hindi tum/aap.',
       '6. Keep every number, name, URL, quote, and nuance faithfully. No translator notes or commentary.',
       '7. Language-specific style:',
-      '   Urdu: natural fluent Urdu (اردو), proper Urdu punctuation and full stop "۔".',
+      '   Urdu: modern Pakistani Urdu with everyday English words written in Urdu script (see URDU HOUSE STYLE), full stop "۔".',
       '   Hindi: everyday Devanagari Hindi, not overly Sanskritised.',
       '   German: „…“ quotation marks (the closing mark is “, never a plain "). French: « … » with correct spacing before ! ? : ;',
+      '   English: published light-novel quality (Yen Press / Seven Seas level), honorifics kept.',
       '   {{targetLanguage}}: idiomatic, smooth prose.',
     ].join('\n');
   }
@@ -228,11 +228,14 @@ export function buildEngineSystemPrompt(
       params.glossaryText || 'none',
     ].join('\n');
 
+    // Publisher-grade house style of the target language (locked, so a custom admin prompt still gets it).
+    const houseStyle = `\n${getTargetStyleGuide(params.targetLanguage)}`;
+
     if (hasGlossaryPlaceholder) {
-      return `${filledPrompt}\n${lockedRule8}`;
+      return `${filledPrompt}\n${lockedRule8}\n${houseStyle}`;
     }
 
-    return `${filledPrompt}\n${lockedRule8}\n${lockedGlossary}`;
+    return `${filledPrompt}\n${lockedRule8}\n${houseStyle}\n${lockedGlossary}`;
   }
 
   // Gemini (pro, lite_pro) and Groq (spitze), DeepSeek (bunny)
@@ -260,7 +263,7 @@ export function buildEngineSystemPrompt(
     '- Keep character names, honorifics, and terms strictly consistent with the Book Context & Glossary.',
   ].join('\n\n');
 
-  return [filledPrompt, lockedFormatting].join('\n\n');
+  return [filledPrompt, getTargetStyleGuide(params.targetLanguage), lockedFormatting].join('\n\n');
 }
 
 export function getEngineConfig(tier: ConfigurableEngine): EngineConfig {
@@ -496,7 +499,8 @@ export async function refreshEngineConfigFromCloud(): Promise<void> {
       (r) =>
         r.key.startsWith(CONFIG_PREFIX) ||
         r.key.startsWith('translate_custom_engine_') ||
-        r.key === 'translate_custom_engines_index'
+        r.key === 'translate_custom_engines_index' ||
+        r.key === BOOK_BRAIN_MODEL_KEY
     );
 
     if (relevant.length > 0) {
@@ -516,7 +520,86 @@ export async function refreshEngineConfigFromCloud(): Promise<void> {
     }
 
     configCache.clear();
+    bookBrainModelCache = null;
   } catch (err) {
     console.warn('[translateEngineConfig] Cloud SQL refresh failed:', err);
   }
+}
+
+// --------------------------------------------------------------------------
+// Optional Book Brain model (admin): a separate, stronger engine/model used ONLY for the one-time
+// book analysis. Empty engine = automatic (the job's own engine / own key runs Book Brain, as before).
+// Stored as JSON in platform_settings (no schema change).
+// --------------------------------------------------------------------------
+
+export const BOOK_BRAIN_MODEL_KEY = 'book_brain_model_cfg';
+
+export interface BookBrainModelConfig {
+  /** '' = automatic. Otherwise a built-in tier (pro, lite_pro, spitze, bunny, poop, nova) or a custom engine id. */
+  engine: string;
+  /** Optional model id override (custom engines only); '' = the engine's own model. */
+  model: string;
+  /** How much of the book the analysis reads: auto = large with a medium retry. */
+  size: 'auto' | 'small' | 'medium' | 'large';
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+const BOOK_BRAIN_BUILTINS = ['pro', 'lite_pro', 'spitze', 'bunny', 'poop', 'nova'];
+let bookBrainModelCache: BookBrainModelConfig | null = null;
+
+function defaultBookBrainModelConfig(): BookBrainModelConfig {
+  return { engine: '', model: '', size: 'auto', updatedAt: null, updatedBy: null };
+}
+
+export function getBookBrainModelConfig(): BookBrainModelConfig {
+  if (bookBrainModelCache) return bookBrainModelCache;
+  const out = defaultBookBrainModelConfig();
+  try {
+    const row = db.prepare('SELECT value FROM platform_settings WHERE key = ?').get(BOOK_BRAIN_MODEL_KEY) as
+      | { value?: string }
+      | undefined;
+    if (row?.value) {
+      const p = JSON.parse(row.value) as Partial<BookBrainModelConfig>;
+      out.engine = typeof p.engine === 'string' ? p.engine.trim() : '';
+      out.model = typeof p.model === 'string' ? p.model.trim() : '';
+      out.size = p.size === 'small' || p.size === 'medium' || p.size === 'large' ? p.size : 'auto';
+      out.updatedAt = typeof p.updatedAt === 'string' ? p.updatedAt : null;
+      out.updatedBy = typeof p.updatedBy === 'string' ? p.updatedBy : null;
+    }
+  } catch {
+    // Broken JSON: behave as "automatic".
+  }
+  bookBrainModelCache = out;
+  return out;
+}
+
+export function saveBookBrainModelConfig(
+  partial: { engine?: unknown; model?: unknown; size?: unknown },
+  adminId: string | null
+): BookBrainModelConfig {
+  const engine = typeof partial.engine === 'string' ? partial.engine.trim() : '';
+  if (engine && !BOOK_BRAIN_BUILTINS.includes(engine) && !/^custom_[a-z0-9_-]{1,80}$/i.test(engine)) {
+    throw new Error('Unknown engine for Book Brain.');
+  }
+  if (engine.startsWith('custom_byok_')) {
+    throw new Error("A user's own key cannot be used as the Book Brain model.");
+  }
+  const model = typeof partial.model === 'string' ? partial.model.trim().slice(0, 160) : '';
+  const size =
+    partial.size === 'small' || partial.size === 'medium' || partial.size === 'large' ? partial.size : 'auto';
+  const nowIso = new Date().toISOString();
+  const next: BookBrainModelConfig = {
+    engine,
+    model: engine ? model : '',
+    size: engine ? size : 'auto',
+    updatedAt: nowIso,
+    updatedBy: adminId,
+  };
+  db.prepare(
+    'INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+  ).run(BOOK_BRAIN_MODEL_KEY, JSON.stringify(next), nowIso);
+  bookBrainModelCache = next;
+  persistPlatformSettingKeyToCloudBg(BOOK_BRAIN_MODEL_KEY);
+  return next;
 }

@@ -3,6 +3,7 @@ import {
   buildEngineSystemPrompt,
   getHonorificInstructions,
 } from './translateEngineConfig.ts';
+import { getTargetStyleGuide } from './translationStyle.ts';
 import { type SupportedLanguage } from './epub.ts';
 
 // Current today's prompt builders for baseline comparison:
@@ -13,6 +14,7 @@ function originalTranslateBatchSystemInstruction(
   return [
     `You are an award-winning literary translator translating from ${sourceLanguage} into ${targetLanguage}.`,
     getHonorificInstructions(targetLanguage),
+    getTargetStyleGuide(targetLanguage),
     'FORMATTING RULES:',
     '- Each input paragraph is wrapped as [[N]]...[[/N]].',
     '- Output EVERY paragraph strictly in the same format [[N]]translated text[[/N]], preserving the exact index numbers.',
@@ -49,18 +51,21 @@ function originalKiraSystemPromptWithGermanFix(
     '   the original is polite. Keep each character\'s speech style consistent: German du/Sie, French tu/vous, Urdu/Hindi tum/aap.',
     '6. Keep every number, name, URL, quote, and nuance faithfully. No translator notes or commentary.',
     '7. Language-specific style:',
-    '   Urdu: natural fluent Urdu (اردو), proper Urdu punctuation and full stop "۔".',
+    '   Urdu: modern Pakistani Urdu with everyday English words written in Urdu script (see URDU HOUSE STYLE), full stop "۔".',
     '   Hindi: everyday Devanagari Hindi, not overly Sanskritised.',
     '   German: „…“ quotation marks (the closing mark is “, never a plain "). French: « … » with correct spacing before ! ? : ;',
+    '   English: published light-novel quality (Yen Press / Seven Seas level), honorifics kept.',
     `   ${targetLanguage}: idiomatic, smooth prose.`,
     '8. Output ONLY the requested JSON object: {"t":[{"id":"...","text":"..."}]}.',
+    '',
+    getTargetStyleGuide(targetLanguage),
     '',
     `GLOSSARY (source → ${targetLanguage}; (f)=female, (m)=male):`,
     glossaryText || 'none',
   ].join('\n');
 }
 
-const targetLanguages: SupportedLanguage[] = ['Urdu', 'Hindi', 'German', 'Japanese'];
+const targetLanguages: SupportedLanguage[] = ['Urdu', 'Hindi', 'German', 'Japanese', 'English'];
 const nonPoopEngines = ['pro', 'lite_pro', 'spitze', 'bunny'] as const;
 
 console.log('Running translateEngineConfig prompt byte-identical tests...');
@@ -107,5 +112,13 @@ for (const target of targetLanguages) {
     `Byte-mismatch for engine=poop with empty glossary, target=${target}!`
   );
 }
+
+// 3. House style content checks
+const urduPrompt = buildEngineSystemPrompt('poop', { sourceLanguage: 'English', targetLanguage: 'Urdu' });
+assert.ok(urduPrompt.includes('URDU HOUSE STYLE'), 'Urdu house style missing');
+assert.ok(urduPrompt.includes('-سینسے'), 'Urdu honorific spelling missing');
+assert.ok(!urduPrompt.includes('اردو ادب'), 'old literary-Urdu rule still present');
+const enPrompt = buildEngineSystemPrompt('pro', { sourceLanguage: 'Japanese', targetLanguage: 'English' });
+assert.ok(enPrompt.includes('Yen Press / Seven Seas'), 'English publisher style missing');
 
 console.log('All byte-identical prompt assertions passed successfully!');
