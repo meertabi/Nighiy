@@ -347,7 +347,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       ]);
 
       const [authPub, vault] = await Promise.all([
-        apiRequest<{ publicKeyJwk?: JsonWebKey; fingerprint?: string }>(`/keys/public/${userId}`).catch(
+        apiRequest<{ publicKeyJwk?: JsonWebKey | null; fingerprint?: string | null }>(`/keys/public/${userId}?optional=1`).catch(
           () => null
         ),
         restoreVaultKeys(userId),

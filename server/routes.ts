@@ -81,6 +81,8 @@ import {
   persistReactionToCloud,
   persistReportToCloud,
   persistUserSettingsToCloud,
+  persistChatLockPinToCloud,
+  fetchCloudChatLockPinHash,
   removeAttachmentFromCloud,
   removeDeviceFromCloud,
   restoreAvatarFromCloud,
@@ -2127,6 +2129,12 @@ export function createApiRouter(): express.Router {
       | undefined;
 
     if (!row) {
+      // ?optional=1 (own-key check at sign-in): "no key yet" is a normal answer, not an error,
+      // so it does not show up as a red 404 in the browser console on every new device/account.
+      if (req.query.optional === '1') {
+        res.json({ userId: req.params.userId, publicKeyJwk: null, fingerprint: null, notPublished: true });
+        return;
+      }
       res.status(404).json({ error: 'Public key not published yet for this user.' });
       return;
     }
@@ -2513,57 +2521,94 @@ export function createApiRouter(): express.Router {
   // ============================================================================
   // CHAT LOCK PIN MANAGEMENT (SCRYPT HASHED PER USER)
   // ============================================================================
-  router.get('/chat-lock/status', requireAuth, (req: AuthedRequest, res) => {
+  // Turns a typed PIN into plain ASCII digits (Urdu/Arabic/Persian digits and spaces are allowed).
+  const normalizeChatLockPin = (raw: unknown): string | null => {
+    if (typeof raw !== 'string') return null;
+    const ascii = raw
+      .normalize('NFKC')
+      .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[\s\u200B-\u200F\u202A-\u202E\u2066-\u2069]/g, '');
+    return /^\d{4,12}$/.test(ascii) ? ascii : null;
+  };
+
+  // Checks a PIN against the local hash and the Cloud SQL hash. If only the cloud hash matches,
+  // the local copy is repaired. If only the local hash matches, it is saved to the cloud again.
+  const checkChatLockPin = async (userId: string, pin: string): Promise<'ok' | 'wrong' | 'none'> => {
+    const row = db
+      .prepare('SELECT chat_lock_pin_hash FROM user_settings WHERE user_id = ?')
+      .get(userId) as { chat_lock_pin_hash?: string | null } | undefined;
+    const localHash = row?.chat_lock_pin_hash || null;
+    if (localHash && (await verifyPassword(pin, localHash))) return 'ok';
+    const cloudHash = await fetchCloudChatLockPinHash(userId);
+    if (cloudHash && cloudHash !== localHash && (await verifyPassword(pin, cloudHash))) {
+      db.prepare('UPDATE user_settings SET chat_lock_pin_hash = ? WHERE user_id = ?').run(cloudHash, userId);
+      return 'ok';
+    }
+    if (!localHash && !cloudHash) return 'none';
+    return 'wrong';
+  };
+
+  router.get('/chat-lock/status', requireAuth, async (req: AuthedRequest, res) => {
     const row = db
       .prepare('SELECT chat_lock_pin_hash FROM user_settings WHERE user_id = ?')
       .get(req.userId!) as { chat_lock_pin_hash?: string | null } | undefined;
-    res.json({ hasPin: Boolean(row?.chat_lock_pin_hash) });
+    let hasPin = Boolean(row?.chat_lock_pin_hash);
+    if (!hasPin) {
+      const cloudHash = await fetchCloudChatLockPinHash(req.userId!);
+      if (cloudHash) {
+        db.prepare('UPDATE user_settings SET chat_lock_pin_hash = ? WHERE user_id = ?').run(cloudHash, req.userId!);
+        hasPin = true;
+      }
+    }
+    res.json({ hasPin });
   });
 
   router.put('/chat-lock/pin', requireAuth, rateLimit('chat_lock_pin', 20, 10 * 60 * 1000), async (req: AuthedRequest, res) => {
-    const { pin, currentPin } = req.body as { pin?: unknown; currentPin?: unknown };
-    if (typeof pin !== 'string' || !/^\d{4,12}$/.test(pin.trim())) {
+    const { pin: rawPin, currentPin: rawCurrent } = req.body as { pin?: unknown; currentPin?: unknown };
+    const pin = normalizeChatLockPin(rawPin);
+    if (!pin) {
       res.status(400).json({ error: 'Chat lock PIN must be 4 to 12 numeric digits.' });
       return;
     }
 
-    const row = db
-      .prepare('SELECT chat_lock_pin_hash FROM user_settings WHERE user_id = ?')
-      .get(req.userId!) as { chat_lock_pin_hash?: string | null } | undefined;
-
-    if (row?.chat_lock_pin_hash) {
-      if (typeof currentPin !== 'string' || !(await verifyPassword(currentPin.trim(), row.chat_lock_pin_hash))) {
-        res.status(403).json({ error: 'Current Chat Lock PIN is incorrect.' });
-        return;
-      }
+    const currentPin = normalizeChatLockPin(rawCurrent);
+    const state = await checkChatLockPin(req.userId!, currentPin || '0000-none');
+    if (state === 'wrong') {
+      res.status(currentPin ? 403 : 409).json({
+        error: currentPin ? 'Current Chat Lock PIN is incorrect.' : 'A Chat Lock PIN already exists. Enter it to continue.',
+        code: currentPin ? 'PIN_WRONG' : 'PIN_EXISTS',
+      });
+      return;
     }
 
-    const hashed = await hashPassword(pin.trim());
+    const hashed = await hashPassword(pin);
     db.prepare('UPDATE user_settings SET chat_lock_pin_hash = ?, updated_at = ? WHERE user_id = ?').run(
       hashed,
       new Date().toISOString(),
       req.userId!
     );
-    void persistUserSettingsToCloud(req.userId!).catch(() => {});
+    try {
+      await persistChatLockPinToCloud(req.userId!, hashed);
+    } catch (err) {
+      console.warn('[chat-lock] cloud save failed:', err instanceof Error ? err.message : err);
+    }
     res.json({ ok: true, hasPin: true });
   });
 
   router.post('/chat-lock/verify', requireAuth, rateLimit('chat_lock_verify', 30, 10 * 60 * 1000), async (req: AuthedRequest, res) => {
-    const { pin } = req.body as { pin?: unknown };
-    if (typeof pin !== 'string' || !/^\d{4,12}$/.test(pin.trim())) {
+    const pin = normalizeChatLockPin((req.body as { pin?: unknown }).pin);
+    if (!pin) {
       res.status(400).json({ error: 'Enter a valid numeric PIN.' });
       return;
     }
-    const row = db
-      .prepare('SELECT chat_lock_pin_hash FROM user_settings WHERE user_id = ?')
-      .get(req.userId!) as { chat_lock_pin_hash?: string | null } | undefined;
-
-    if (!row?.chat_lock_pin_hash) {
-      res.status(400).json({ error: 'No Chat Lock PIN configured yet.' });
+    const state = await checkChatLockPin(req.userId!, pin);
+    if (state === 'none') {
+      res.status(400).json({ error: 'No Chat Lock PIN configured yet.', code: 'PIN_REQUIRED' });
       return;
     }
-    if (!(await verifyPassword(pin.trim(), row.chat_lock_pin_hash))) {
-      res.status(403).json({ error: 'Incorrect Chat Lock PIN.' });
+    if (state === 'wrong') {
+      res.status(403).json({ error: 'Incorrect Chat Lock PIN.', code: 'PIN_WRONG' });
       return;
     }
     res.json({ verified: true });
@@ -3118,15 +3163,13 @@ export function createApiRouter(): express.Router {
     }
 
     if (typeof body.isLocked === 'boolean') {
-      const settingsRow = db
-        .prepare('SELECT chat_lock_pin_hash FROM user_settings WHERE user_id = ?')
-        .get(req.userId!) as { chat_lock_pin_hash?: string | null } | undefined;
-
-      if (!settingsRow?.chat_lock_pin_hash) {
+      const lockPin = normalizeChatLockPin(body.pin);
+      const state = await checkChatLockPin(req.userId!, lockPin || '0000-none');
+      if (state === 'none') {
         res.status(400).json({ error: 'Set a Chat Lock PIN before locking or unlocking a chat.', code: 'PIN_REQUIRED' });
         return;
       }
-      if (typeof body.pin !== 'string' || !(await verifyPassword(body.pin.trim(), settingsRow.chat_lock_pin_hash))) {
+      if (!lockPin || state !== 'ok') {
         res.status(403).json({ error: 'Valid Chat Lock PIN is required.' });
         return;
       }
@@ -3644,7 +3687,18 @@ export function createApiRouter(): express.Router {
           }
         }
 
-        const msgId = crypto.randomUUID();
+        // The message id comes from the client's message id, so a retry of the same send that
+        // lands on another server instance makes the SAME row (Cloud SQL upserts by id) instead
+        // of a second copy of the message.
+        const msgId = cleanClientId
+          ? (() => {
+              const h = crypto
+                .createHash('sha256')
+                .update(`msg:${convId}:${req.userId!}:${cleanClientId}`)
+                .digest('hex');
+              return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${((parseInt(h[16], 16) & 3) | 8).toString(16)}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+            })()
+          : crypto.randomUUID();
         const now = new Date().toISOString();
         const expiresAt = getConversationExpiresAt(convId, now);
         const deliveredAt = isSelfChat || (peer && isUserOnline(peer.user_id)) ? now : null;
@@ -3652,7 +3706,7 @@ export function createApiRouter(): express.Router {
         const recoveryCiphertext = safeRecoveryPlain ? encryptServerEnvelope(safeRecoveryPlain) : null;
 
         db.prepare(
-          `INSERT INTO messages (
+          `INSERT OR IGNORE INTO messages (
             id, conversation_id, sender_id, ciphertext, iv, sender_public_key,
             message_type, reply_to_id, delivered_at, read_at, expires_at, recovery_ciphertext, created_at, client_message_id
           ) VALUES (?, ?, ?, ?, ?, ?, 'text', ?, ?, ?, ?, ?, ?, ?)`
@@ -8178,6 +8232,12 @@ export function createApiRouter(): express.Router {
             res.setHeader('Retry-After', String(err.retryAfterSeconds));
           }
           console.warn(`[buddy/react] HTTP ${err.status}: ${err.message}`);
+          if (err.status === 503) {
+            // AI not configured / temporarily down: the buddy simply stays quiet (no console error,
+            // the client waits 10 minutes before asking again).
+            res.json({ line: '', emotion: 'love', unavailable: true });
+            return;
+          }
           res.status(err.status).json({
             error: err.message,
             retryAfterSeconds: err.retryAfterSeconds,
@@ -8185,9 +8245,7 @@ export function createApiRouter(): express.Router {
           return;
         }
         console.warn('[buddy/react] unavailable:', err instanceof Error ? err.message : err);
-        res.status(503).json({
-          error: 'Unable to reach Miko right now.',
-        });
+        res.json({ line: '', emotion: 'love', unavailable: true });
       }
     }
   );

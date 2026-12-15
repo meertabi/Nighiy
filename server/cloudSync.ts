@@ -996,11 +996,43 @@ export async function persistUserSettingsToCloud(userId: string): Promise<void> 
         encryptedKeyBackup: r.encrypted_key_backup ? String(r.encrypted_key_backup) : null,
         keyBackupSalt: r.key_backup_salt ? String(r.key_backup_salt) : null,
         keyBackupIv: r.key_backup_iv ? String(r.key_backup_iv) : null,
-        chatLockPinHash: r.chat_lock_pin_hash ? String(r.chat_lock_pin_hash) : null,
+        // chatLockPinHash is NOT written here. A server instance with an old local copy (after a
+        // restart, or the backfill job) used to upload its old PIN hash or null over the newest one,
+        // so after some days the correct PIN was reported as wrong. Only the PIN route writes it
+        // now (persistChatLockPinToCloud).
         vaultKeyBundle: r.vault_key_bundle ? String(r.vault_key_bundle) : null,
         updatedAt: String(r.updated_at),
       },
     });
+}
+
+/** Saves the Chat Lock PIN hash to Cloud SQL. Only the PIN routes call this. */
+export async function persistChatLockPinToCloud(userId: string, pinHash: string): Promise<void> {
+  if (!pgDb) return;
+  const updated = await pgDb
+    .update(userSettings)
+    .set({ chatLockPinHash: pinHash })
+    .where(eq(userSettings.userId, userId))
+    .returning({ userId: userSettings.userId });
+  if (updated.length === 0) {
+    await persistUserSettingsToCloud(userId);
+    await pgDb.update(userSettings).set({ chatLockPinHash: pinHash }).where(eq(userSettings.userId, userId));
+  }
+}
+
+/** Gets the Chat Lock PIN hash from Cloud SQL (null if there is none or Cloud SQL is off). */
+export async function fetchCloudChatLockPinHash(userId: string): Promise<string | null> {
+  if (!pgDb) return null;
+  try {
+    const rows = await pgDb
+      .select({ h: userSettings.chatLockPinHash })
+      .from(userSettings)
+      .where(eq(userSettings.userId, userId))
+      .limit(1);
+    return rows[0]?.h ? String(rows[0].h) : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function persistPublicKeyToCloud(userId: string): Promise<void> {
@@ -1675,6 +1707,45 @@ export async function persistPlatformSettingsToCloud(): Promise<void> {
         },
       });
   }
+}
+
+/**
+ * Pause/Stop signal shared by all server instances. If Pause is pressed on an instance that is not
+ * running the job, the instance that IS running it reads this key (every few seconds) and stops.
+ * It lives only in Cloud SQL platform_settings (no new table). Each signal carries its time, and a
+ * run only obeys signals newer than its own start, so an old copy can never stop a new run.
+ */
+const JOB_STOP_KEY_PREFIX = 'job_stop_signal:';
+export async function setCloudJobStopSignal(jobId: string, kind: 'pause' | 'cancel'): Promise<void> {
+  if (!pgDb) return;
+  const now = new Date().toISOString();
+  const value = JSON.stringify({ kind, at: Date.now() });
+  await pgDb
+    .insert(platformSettings)
+    .values({ key: JOB_STOP_KEY_PREFIX + jobId, value, updatedAt: now })
+    .onConflictDoUpdate({ target: platformSettings.key, set: { value, updatedAt: now } });
+}
+export async function readCloudJobStopSignal(
+  jobId: string
+): Promise<{ kind: 'pause' | 'cancel'; at: number } | null> {
+  if (!pgDb) return null;
+  try {
+    const rows = await pgDb
+      .select({ value: platformSettings.value })
+      .from(platformSettings)
+      .where(eq(platformSettings.key, JOB_STOP_KEY_PREFIX + jobId))
+      .limit(1);
+    if (!rows[0]) return null;
+    const v = JSON.parse(rows[0].value) as { kind?: string; at?: number };
+    if ((v.kind === 'pause' || v.kind === 'cancel') && typeof v.at === 'number') return { kind: v.kind, at: v.at };
+  } catch {
+    // ignore
+  }
+  return null;
+}
+export async function clearCloudJobStopSignal(jobId: string): Promise<void> {
+  if (!pgDb) return;
+  await pgDb.delete(platformSettings).where(eq(platformSettings.key, JOB_STOP_KEY_PREFIX + jobId)).catch(() => {});
 }
 
 export async function deletePlatformSettingFromCloud(key: string): Promise<void> {

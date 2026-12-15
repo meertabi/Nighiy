@@ -1,0 +1,544 @@
+/**
+ * Book Brain — a one-time analysis pass per book, run before translation starts, that makes light
+ * novels read like a human translation (correct names, genders, voices, and terms) without long
+ * prompts on every request.
+ *
+ * Steps:
+ *  1. Local scan (free, no tokens): reads the WHOLE book and finds the recurring names, honorifics,
+ *     he/she evidence next to each name, and a few spoken lines per character.
+ *  2. One "agent" request (about 15k–45k tokens in, about 2k–6k out, well under 100k per book):
+ *     the model gets that dossier plus short excerpts from the start, middle, and end of the book,
+ *     and returns a compact character sheet (name, target spelling, gender, role, voice, how they
+ *     address others), a term glossary, and a style guide.
+ *  3. During translation each request only gets:
+ *       - a short fixed "core" block (style guide + main cast), which stays the same so the
+ *         provider's prompt cache can reuse it, and
+ *       - a "scene cast" with only the characters and terms that appear in that passage.
+ *     This is more accurate than sending the full list every time, and uses fewer tokens.
+ */
+
+export type BrainGender = 'f' | 'm' | 'u';
+
+export interface BrainCharacter {
+  name: string;
+  translatedName: string;
+  role: string;
+  speechStyle: string;
+  gender?: BrainGender;
+  aliases?: string[];
+  /** How the character sounds in the TARGET language (register, pronoun choice, gendered forms). */
+  voice?: string;
+  /** e.g. "calls Subaru 'Subaru-kun'; formal with Roswaal". */
+  addressing?: string;
+  /** Mentions in the book (local scan), used to order the main cast. */
+  mentions?: number;
+}
+
+export interface BrainGlossaryEntry {
+  source: string;
+  target: string;
+  note: string;
+}
+
+export interface BrainContext {
+  translatedTitle: string;
+  summary: string;
+  characters: BrainCharacter[];
+  glossary: BrainGlossaryEntry[];
+  styleGuidelines: string;
+  /** Set when the context was built by the Book Brain pass. */
+  brainVersion?: number;
+  narration?: string;
+}
+
+export const BOOK_BRAIN_VERSION = 1;
+
+interface SegmentLike {
+  plainText: string;
+}
+interface ChapterLike {
+  title: string;
+  segments: SegmentLike[];
+}
+
+interface Candidate {
+  name: string;
+  count: number;
+  firstChapter: number;
+  he: number;
+  she: number;
+  honorifics: Map<string, number>;
+  titles: Map<string, number>;
+  quotes: string[];
+  context: string;
+}
+
+const CJK_RE = /[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/;
+
+const STOP_WORDS = new Set(
+  (
+    'The A An And But Or If When While Then There Their They This That These Those What Who Why How Where ' +
+    'I I\'m I\'ll I\'ve I\'d It It\'s Its He She We You Your Our My Me Him Her His Hers Them Us Yes No Not ' +
+    'Oh Ah Eh Uh Um Huh Hmm Hey Well So Now Just Even Still Yet Also Only Though Although Because Since ' +
+    'After Before During Into Onto Upon With Without Within From For Of On In At By To As Is Was Were Be ' +
+    'Been Are Do Does Did Done Have Has Had Can Could Would Should Will Shall May Might Must Let Lets ' +
+    'Chapter Prologue Epilogue Volume Part Afterword Contents Illustration Interlude Side Story Translator ' +
+    'Mr Mrs Ms Miss Sir Lady Lord Dr King Queen Prince Princess Master Madam Sister Brother Mother Father ' +
+    'Monday Tuesday Wednesday Thursday Friday Saturday Sunday January February March April June July ' +
+    'August September October November December God Okay OK Thank Thanks Please Sorry Good Great Right ' +
+    'All Some Any Every Each Both Many Much More Most Such Very Too Here Again Once Never Always Maybe ' +
+    'Perhaps Really Actually Anyway However Instead Otherwise Meanwhile Suddenly Finally First Second Next Last'
+  ).split(/\s+/)
+);
+
+const HONORIFIC_RE = /^(san|kun|chan|sama|senpai|sensei|dono|tan|chin|nee|nii|neesan|niisan|oneesan|oniisan|oneechan|oniichan|ojousama|bocchama)$/i;
+const MALE_TITLES = new Set(['mr', 'sir', 'lord', 'king', 'prince', 'duke', 'baron', 'count', 'master', 'brother', 'father', 'uncle', 'grandpa', 'mister']);
+const FEMALE_TITLES = new Set(['mrs', 'ms', 'miss', 'lady', 'queen', 'princess', 'duchess', 'baroness', 'countess', 'madam', 'mistress', 'sister', 'mother', 'aunt', 'grandma', 'missus']);
+const SPEECH_VERBS =
+  'said|asked|replied|shouted|yelled|whispered|muttered|murmured|cried|answered|added|continued|exclaimed|called|screamed|sighed|laughed|giggled|snapped|mumbled|declared|grumbled|retorted|insisted|protested|stammered|began';
+
+function clip(s: string, n: number): string {
+  const t = s.replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+}
+
+function bump(map: Map<string, number>, key: string, by = 1): void {
+  map.set(key, (map.get(key) || 0) + by);
+}
+
+/** Step 1: free local scan of the whole book. */
+export function scanBookLocally(chapters: ChapterLike[]): { candidates: Candidate[]; isCjk: boolean; totalChars: number } {
+  let totalChars = 0;
+  let cjkChars = 0;
+  let sampled = 0;
+  for (const ch of chapters) {
+    for (const s of ch.segments) {
+      totalChars += s.plainText.length;
+      if (sampled < 6000) {
+        for (const c of s.plainText.slice(0, 200)) {
+          if (/\s/.test(c)) continue;
+          sampled += 1;
+          if (CJK_RE.test(c)) cjkChars += 1;
+        }
+      }
+    }
+  }
+  const isCjk = sampled > 0 && cjkChars / sampled > 0.3;
+  const cands = new Map<string, Candidate>();
+  const get = (name: string, chIdx: number): Candidate => {
+    let c = cands.get(name);
+    if (!c) {
+      c = { name, count: 0, firstChapter: chIdx, he: 0, she: 0, honorifics: new Map(), titles: new Map(), quotes: [], context: '' };
+      cands.set(name, c);
+    }
+    return c;
+  };
+
+  if (isCjk) {
+    // Japanese / Chinese / Korean: names followed by an honorific, and katakana names.
+    // Kanji/katakana only: hiragana particles (の, や, と …) must not stick to the name.
+    const jpHon = /([\u4E00-\u9FFF\u30A0-\u30FFー]{1,6})(さん|くん|君|ちゃん|様|さま|先輩|先生|殿|たん)/g;
+    const kata = /[\u30A0-\u30FFー]{2,10}/g;
+    chapters.forEach((ch, chIdx) => {
+      for (const seg of ch.segments) {
+        const t = seg.plainText;
+        let m: RegExpExecArray | null;
+        jpHon.lastIndex = 0;
+        while ((m = jpHon.exec(t))) {
+          const c = get(m[1], chIdx);
+          c.count += 1;
+          bump(c.honorifics, m[2]);
+          if (!c.context) c.context = clip(t, 160);
+        }
+        kata.lastIndex = 0;
+        while ((m = kata.exec(t))) {
+          if (m[0].replace(/ー/g, '').length < 2) continue;
+          const c = get(m[0], chIdx);
+          c.count += 1;
+          if (!c.context) c.context = clip(t, 160);
+        }
+      }
+    });
+    // he/she evidence: 彼女 / 她 (she) vs 彼 / 他 (he) in the same paragraph as the name.
+    for (const c of cands.values()) {
+      if (c.count < 3) continue;
+      let seen = 0;
+      for (const ch of chapters) {
+        for (const seg of ch.segments) {
+          const t = seg.plainText;
+          if (!t.includes(c.name)) continue;
+          const she = (t.match(/彼女|她/g) || []).length;
+          const he = (t.replace(/彼女/g, '').match(/彼|他/g) || []).length;
+          c.she += she;
+          c.he += he;
+          if (c.quotes.length < 2) {
+            const q = t.match(/「([^」]{4,80})」/);
+            if (q) c.quotes.push(q[1]);
+          }
+          if (++seen > 60) break;
+        }
+        if (seen > 60) break;
+      }
+    }
+  } else {
+    // Latin and other alphabetic scripts.
+    const nameRe = /\b([A-Z][a-z'’]+(?:[ -][A-Z][a-z'’]+){0,2})(?:-(san|kun|chan|sama|senpai|sensei|dono|tan|nee|nii|neesan|niisan|oneesan|oniisan|oneechan|oniichan))?\b/g;
+    const titleRe = /\b(Mr|Mrs|Ms|Miss|Sir|Lady|Lord|King|Queen|Prince|Princess|Duke|Duchess|Master|Madam|Brother|Sister|Uncle|Aunt)\.?\s+([A-Z][a-z'’]+)/g;
+    const speechAfter = new RegExp(`["“”]\\s*,?\\s*(?:${SPEECH_VERBS})\\s+([A-Z][a-z'’]+)`, 'g');
+    const speechBefore = new RegExp(`([A-Z][a-z'’]+)\\s+(?:${SPEECH_VERBS})\\s*[,:]?\\s*["“]`, 'g');
+    chapters.forEach((ch, chIdx) => {
+      for (const seg of ch.segments) {
+        const t = seg.plainText;
+        if (!t) continue;
+        const sentences = t.split(/(?<!\b(?:Mr|Mrs|Ms|Dr|St|Mt|Jr|Sr)\.)(?<=[.!?…"”])\s+/);
+        for (let si = 0; si < sentences.length; si += 1) {
+          const sent = sentences[si];
+          let m: RegExpExecArray | null;
+          nameRe.lastIndex = 0;
+          while ((m = nameRe.exec(sent))) {
+            const full = m[1].replace(/['’]s$/, '');
+            const first = full.split(/[ -]/)[0];
+            if (STOP_WORDS.has(first) || STOP_WORDS.has(full)) continue;
+            if (full.length < 2) continue;
+            // Skip a capitalised word that only starts a sentence (no other evidence yet).
+            const atStart = m.index === 0 || /["“(]\s*$/.test(sent.slice(Math.max(0, m.index - 2), m.index));
+            const c = get(full, chIdx);
+            c.count += atStart ? 0.5 : 1;
+            if (m[2]) bump(c.honorifics, m[2].toLowerCase());
+            if (!c.context && !atStart) c.context = clip(sent, 160);
+            // he/she evidence: this sentence and the next one.
+            const window = `${sent} ${sentences[si + 1] || ''}`.toLowerCase();
+            const he = (window.match(/\b(he|him|his|himself)\b/g) || []).length;
+            const she = (window.match(/\b(she|her|hers|herself)\b/g) || []).length;
+            if (he && !she) c.he += 1;
+            else if (she && !he) c.she += 1;
+          }
+          titleRe.lastIndex = 0;
+          while ((m = titleRe.exec(sent))) {
+            if (STOP_WORDS.has(m[2])) continue;
+            const c = get(m[2], chIdx);
+            bump(c.titles, m[1].toLowerCase());
+          }
+        }
+        let m: RegExpExecArray | null;
+        for (const re of [speechAfter, speechBefore]) {
+          re.lastIndex = 0;
+          while ((m = re.exec(t))) {
+            const c = cands.get(m[1]);
+            if (!c || c.quotes.length >= 2) continue;
+            const q = t.match(/["“]([^"”]{6,110})["”]/);
+            if (q && !c.quotes.includes(q[1])) c.quotes.push(q[1]);
+          }
+        }
+      }
+    });
+  }
+
+  const minCount = totalChars < 60_000 ? 2 : 3;
+  const candidates = [...cands.values()]
+    .filter((c) => c.count >= minCount)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 70);
+  return { candidates, isCjk, totalChars };
+}
+
+function genderHint(c: Candidate): string {
+  let m = c.he;
+  let f = c.she;
+  for (const [t, n] of c.titles) {
+    if (MALE_TITLES.has(t)) m += n * 3;
+    if (FEMALE_TITLES.has(t)) f += n * 3;
+  }
+  for (const [h, n] of c.honorifics) {
+    if (/^(kun|君|nii|niisan|oniisan|oniichan|bocchama)$/i.test(h)) m += n;
+    if (/^(chan|ちゃん|nee|neesan|oneesan|oneechan|ojousama)$/i.test(h)) f += n * 0.6;
+  }
+  if (m + f < 2) return 'unclear';
+  if (m >= f * 2) return `likely male (he:${c.he}/she:${c.she})`;
+  if (f >= m * 2) return `likely female (he:${c.he}/she:${c.she})`;
+  return `mixed (he:${c.he}/she:${c.she})`;
+}
+
+/** Excerpts spread across the book (start, middle, end), within a character budget. */
+function spreadExcerpts(chapters: ChapterLike[], budgetChars: number, pieces: number): string[] {
+  const paras: string[] = [];
+  for (const ch of chapters) for (const s of ch.segments) if (s.plainText.trim()) paras.push(s.plainText.trim());
+  if (paras.length === 0) return [];
+  const whole = paras.join('\n');
+  if (whole.length <= budgetChars) return [whole]; // short book: send it once, no repeats
+  const per = Math.max(600, Math.floor(budgetChars / pieces));
+  const out: string[] = [];
+  for (let i = 0; i < pieces; i += 1) {
+    const startIdx = Math.floor((paras.length * i) / pieces);
+    let buf = '';
+    for (let j = startIdx; j < paras.length && buf.length < per; j += 1) buf += `${paras[j]}\n`;
+    out.push(clip(buf, per));
+  }
+  return out;
+}
+
+/** Step 2: the prompt for the one analysis request. Size stays within roughly 45k tokens. */
+export function buildBookBrainPrompt(params: {
+  chapters: ChapterLike[];
+  title: string;
+  author: string;
+  sourceLanguage: string;
+  targetLanguage: string;
+  /** small ≈ 6k tokens in (Groq / small models), medium ≈ 12k, large ≈ 25k (Gemini, DeepSeek). */
+  size?: 'small' | 'medium' | 'large';
+}): { system: string; user: string } {
+  const scan = scanBookLocally(params.chapters);
+  const size = params.size || 'medium';
+  // About 4 chars per token for Latin scripts and about 1.2 for CJK.
+  const latinBudget = size === 'large' ? 48_000 : size === 'medium' ? 24_000 : 10_000;
+  const excerptBudget = scan.isCjk ? Math.round(latinBudget / 3) : latinBudget;
+  const maxCands = size === 'large' ? 70 : size === 'medium' ? 55 : 30;
+  const excerpts = spreadExcerpts(params.chapters, excerptBudget, size === 'small' ? 5 : 8);
+  const dossier = scan.candidates.slice(0, maxCands).map((c) => {
+    const hon = [...c.honorifics.entries()].map(([h, n]) => `${h}×${n}`).join(' ');
+    const ttl = [...c.titles.entries()].map(([h, n]) => `${h}×${n}`).join(' ');
+    return [
+      `- ${c.name} | mentions ${Math.round(c.count)} | first ch ${c.firstChapter + 1} | gender evidence: ${genderHint(c)}`,
+      hon ? ` | honorifics: ${hon}` : '',
+      ttl ? ` | titles: ${ttl}` : '',
+      c.quotes.length ? ` | says: ${c.quotes.map((q) => `"${clip(q, 90)}"`).join(' ')}` : '',
+      c.context ? ` | e.g. ${clip(c.context, 140)}` : '',
+    ].join('');
+  });
+  const tocTitles = params.chapters
+    .slice(0, 80)
+    .map((c, i) => `${i + 1}. ${clip(c.title || '', 50)}`)
+    .join(' | ');
+
+  const system = [
+    `You are the lead localisation editor of a professional light-novel translation team (${params.sourceLanguage} -> ${params.targetLanguage}).`,
+    'You read the whole dossier carefully and prepare the "bible" that the translators will follow, so names, genders,',
+    'voices, and terms stay consistent and the translation reads like it was written by a skilled human.',
+    'Decide gender from evidence (pronouns, titles, honorifics, how others speak to them). Use "u" only when truly unknown.',
+    'Return ONLY valid compact JSON, no markdown.',
+  ].join('\n');
+
+  const user = [
+    `BOOK: "${params.title}" by ${params.author}`,
+    `CHAPTERS: ${tocTitles}`,
+    '',
+    'NAME CANDIDATES FOUND IN THE WHOLE BOOK (automatic scan; some may be places, items, or false positives — drop those or move them to terms):',
+    dossier.join('\n') || 'none',
+    '',
+    'EXCERPTS FROM ACROSS THE BOOK (start → end):',
+    ...excerpts.map((e, i) => `--- excerpt ${i + 1}/${excerpts.length} ---\n${e}`),
+    '',
+    'Return JSON with this exact compact shape (arrays, not objects, to keep it short):',
+    '{',
+    `  "title": "book title in ${params.targetLanguage}",`,
+    '  "summary": "2 sentences",',
+    `  "narration": "POV + tense + overall tone, e.g. first-person past, light comedic",`,
+    `  "style": "4-8 short rules for a natural, human ${params.targetLanguage} light-novel voice: register of narration vs dialogue, honorifics policy, sound effects, inner monologue, names",`,
+    `  "chars": [["original name", "aliases separated by |", "name in ${params.targetLanguage} script", "f|m|u", "role (max 6 words)", "voice in ${params.targetLanguage}: register, pronoun choice, gendered verb forms, quirks (max 18 words)", "how they address key others (max 14 words)"]],`,
+    `  "terms": [["source term", "${params.targetLanguage} term", "note (max 6 words)"]]`,
+    '}',
+    'Include up to 40 characters, ordered by importance, and up to 40 terms (places, skills, magic, items, titles, recurring phrases).',
+  ].join('\n');
+
+  return { system, user };
+}
+
+/** Parses JSON, repairing a reply that was cut off at the end. */
+export function parseLooseJson(raw: string): unknown {
+  const start = raw.indexOf('{');
+  if (start < 0) throw new Error('No JSON');
+  let body = raw.slice(start).replace(/```\s*$/g, '');
+  const end = body.lastIndexOf('}');
+  try {
+    return JSON.parse(body.slice(0, end + 1));
+  } catch {
+    // Cut off: drop the unfinished tail, then close the open brackets.
+  }
+  for (let cut = body.length; cut > 0; ) {
+    const lastSep = Math.max(body.lastIndexOf('],', cut - 1), body.lastIndexOf('",', cut - 1), body.lastIndexOf('"]', cut - 1));
+    if (lastSep <= 0) break;
+    const head = body.slice(0, lastSep + (body[lastSep + 1] === ',' ? 1 : 2));
+    const stack: string[] = [];
+    let inStr = false;
+    let esc = false;
+    for (const ch of head) {
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === '{' || ch === '[') stack.push(ch);
+      else if (ch === '}' || ch === ']') stack.pop();
+    }
+    if (!inStr) {
+      const closed = head.replace(/,\s*$/, '') + stack.reverse().map((c) => (c === '{' ? '}' : ']')).join('');
+      try {
+        return JSON.parse(closed);
+      } catch {
+        // keep cutting
+      }
+    }
+    cut = lastSep;
+    body = body.slice(0, lastSep + 1);
+  }
+  throw new Error('Invalid JSON');
+}
+
+function str(v: unknown, max = 200): string {
+  return typeof v === 'string' ? clip(v, max) : '';
+}
+
+/** Turns the model's reply into the book context, adding mention counts from the local scan. */
+export function parseBookBrainResponse(raw: string, fallbackTitle: string, chapters: ChapterLike[]): BrainContext {
+  const j = parseLooseJson(raw) as Record<string, unknown>;
+  const chars: BrainCharacter[] = [];
+  const seen = new Set<string>();
+  for (const row of Array.isArray(j.chars) ? j.chars : []) {
+    let name = '';
+    let aliases: string[] = [];
+    let tn = '';
+    let g: BrainGender = 'u';
+    let role = '';
+    let voice = '';
+    let addressing = '';
+    if (Array.isArray(row)) {
+      name = str(row[0], 60);
+      aliases = str(row[1], 160).split('|').map((a) => a.trim()).filter(Boolean).slice(0, 6);
+      tn = str(row[2], 60);
+      const gs = str(row[3], 4).toLowerCase();
+      g = gs.startsWith('f') ? 'f' : gs.startsWith('m') ? 'm' : 'u';
+      role = str(row[4], 80);
+      voice = str(row[5], 200);
+      addressing = str(row[6], 160);
+    } else if (row && typeof row === 'object') {
+      const o = row as Record<string, unknown>;
+      name = str(o.name, 60);
+      tn = str(o.translatedName, 60);
+      role = str(o.role, 80);
+      voice = str(o.voice || o.speechStyle, 200);
+      const gs = str(o.gender, 8).toLowerCase();
+      g = gs.startsWith('f') ? 'f' : gs.startsWith('m') ? 'm' : 'u';
+    }
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    chars.push({
+      name,
+      translatedName: tn || name,
+      gender: g,
+      aliases,
+      role,
+      voice,
+      addressing,
+      speechStyle: [g === 'f' ? 'female' : g === 'm' ? 'male' : '', voice].filter(Boolean).join('; '),
+    });
+    if (chars.length >= 45) break;
+  }
+  const glossary: BrainGlossaryEntry[] = [];
+  for (const row of Array.isArray(j.terms) ? j.terms : []) {
+    const r = Array.isArray(row) ? row : row && typeof row === 'object' ? [(row as Record<string, unknown>).source, (row as Record<string, unknown>).target, (row as Record<string, unknown>).note] : [];
+    const source = str(r[0], 80);
+    const target = str(r[1], 80);
+    if (!source || !target) continue;
+    glossary.push({ source, target, note: str(r[2], 60) });
+    if (glossary.length >= 50) break;
+  }
+  if (chars.length === 0 && glossary.length === 0) throw new Error('Empty Book Brain result');
+
+  // Count mentions in the whole book to know the main cast.
+  const fullText = chapters.map((c) => c.segments.map((s) => s.plainText).join('\n')).join('\n');
+  for (const c of chars) {
+    let n = 0;
+    for (const nm of [c.name, ...(c.aliases || [])]) {
+      if (!nm || nm.length < 2) continue;
+      let idx = fullText.indexOf(nm);
+      let guard = 0;
+      while (idx >= 0 && guard < 5000) {
+        n += 1;
+        guard += 1;
+        idx = fullText.indexOf(nm, idx + nm.length);
+      }
+    }
+    c.mentions = n;
+  }
+
+  const style = str(j.style, 1200);
+  const narration = str(j.narration, 200);
+  return {
+    translatedTitle: str(j.title, 160) || fallbackTitle,
+    summary: str(j.summary, 500),
+    characters: chars,
+    glossary,
+    styleGuidelines: style,
+    narration,
+    brainVersion: BOOK_BRAIN_VERSION,
+  };
+}
+
+function charLine(c: BrainCharacter): string {
+  const g = c.gender === 'f' ? 'f' : c.gender === 'm' ? 'm' : '?';
+  const parts = [c.role, c.voice, c.addressing].filter(Boolean).join('; ');
+  const alias = c.aliases && c.aliases.length ? ` aka ${c.aliases.slice(0, 3).join('/')}` : '';
+  return `${c.name}${alias} (${g}) → ${c.translatedName}${parts ? ` [${clip(parts, 220)}]` : ''}`;
+}
+
+const CORE_CAST = 10;
+const CORE_TERMS = 12;
+
+function mainCast(ctx: BrainContext): BrainCharacter[] {
+  return [...ctx.characters].sort((a, b) => (b.mentions || 0) - (a.mentions || 0)).slice(0, CORE_CAST);
+}
+
+/**
+ * Fixed block for the system prompt (same for the whole book, so the provider can cache it):
+ * style guide, narration, main cast, and the most important terms.
+ */
+export function buildCoreGlossaryBlock(ctx: BrainContext): string {
+  const lines: string[] = [];
+  if (ctx.narration) lines.push(`NARRATION: ${ctx.narration}`);
+  if (ctx.styleGuidelines) lines.push(`STYLE GUIDE: ${ctx.styleGuidelines}`);
+  lines.push('MAIN CAST (use these spellings; make verbs/adjectives agree with each speaker\'s gender; keep each voice):');
+  for (const c of mainCast(ctx)) lines.push(charLine(c));
+  const terms = ctx.glossary.slice(0, CORE_TERMS);
+  if (terms.length) {
+    lines.push('KEY TERMS:');
+    for (const g of terms) lines.push(`${g.source} → ${g.target}${g.note ? ` [${g.note}]` : ''}`);
+  }
+  lines.push('Other characters and terms of each passage are listed with the passage.');
+  return lines.join('\n');
+}
+
+function appears(text: string, lower: string, term: string): boolean {
+  if (!term || term.length < 2) return false;
+  if (CJK_RE.test(term)) return text.includes(term);
+  const t = term.toLowerCase();
+  let idx = lower.indexOf(t);
+  while (idx >= 0) {
+    const before = idx === 0 ? ' ' : lower[idx - 1];
+    const after = lower[idx + t.length] || ' ';
+    if (!/[\p{L}\p{N}]/u.test(before) && !/[\p{L}\p{N}]/u.test(after)) return true;
+    idx = lower.indexOf(t, idx + 1);
+  }
+  return false;
+}
+
+/**
+ * Per-request block: only the characters (outside the main cast) and terms that appear in this
+ * passage. Returns '' when there is nothing extra.
+ */
+export function buildSceneCastBlock(ctx: BrainContext, passageText: string): string {
+  if (!ctx.brainVersion) return '';
+  const lower = passageText.toLowerCase();
+  const core = new Set(mainCast(ctx).map((c) => c.name));
+  const coreTerms = new Set(ctx.glossary.slice(0, CORE_TERMS).map((g) => g.source));
+  const cast = ctx.characters.filter(
+    (c) => !core.has(c.name) && [c.name, ...(c.aliases || [])].some((n) => appears(passageText, lower, n))
+  );
+  const terms = ctx.glossary.filter((g) => !coreTerms.has(g.source) && appears(passageText, lower, g.source));
+  if (cast.length === 0 && terms.length === 0) return '';
+  const lines: string[] = ['ALSO IN THIS PASSAGE (follow exactly):'];
+  for (const c of cast.slice(0, 12)) lines.push(charLine(c));
+  for (const g of terms.slice(0, 15)) lines.push(`${g.source} → ${g.target}${g.note ? ` [${g.note}]` : ''}`);
+  return lines.join('\n');
+}

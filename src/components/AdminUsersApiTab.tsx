@@ -120,8 +120,8 @@ export function AdminUsersApiTab() {
             <KeyRound className="w-5 h-5 text-[#00A884]" /> Users API
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Every API key users entered in Translate Studio (“Use your own API key”), with its API URL. Keys stay here even
-            after a user removes them in the app.
+            Working API keys users entered in Translate Studio (“Use your own API key”), with their API URL. Keys that only
+            gave an error are not listed. Keys stay here even after a user removes them in the app.
           </p>
         </div>
         <button type="button" onClick={() => void load()} className={btnGhost} disabled={loading}>

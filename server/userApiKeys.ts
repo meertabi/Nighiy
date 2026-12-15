@@ -559,7 +559,15 @@ export function noteUserKeyJobCompleted(engineId: string | null | undefined): vo
 // ---------------------------------------------------------------------------
 export async function adminListUserApiKeys() {
   await pullRecordsFromCloud();
-  const records = listLocalRecords().sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  // Only keys that WORKED are shown: the provider listed models for it, or it was activated / used.
+  // Keys that only gave an error (wrong key, wrong URL, blocked, no models) stay hidden. They are
+  // not deleted; if the same key works later, it appears.
+  const worked = (r: UserApiKeyRecord) =>
+    r.status !== 'error' &&
+    ((r.models?.length || 0) > 0 || Boolean(r.activatedAt) || (r.requests || 0) > 0 || (r.jobsCompleted || 0) > 0);
+  const records = listLocalRecords()
+    .filter(worked)
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
   return records.map((r) => {
     let apiKey = '';
     try {

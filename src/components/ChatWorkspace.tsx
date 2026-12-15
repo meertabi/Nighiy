@@ -335,6 +335,11 @@ export function ChatWorkspace({
   const [openingSavedChat, setOpeningSavedChat] = useState(false);
 
   const [composerText, setComposerText] = useState('');
+  // Send: one tap = one message (double taps while the first send is starting are ignored).
+  const sendLockRef = useRef<string | null>(null);
+  const composerConsumedRef = useRef(false);
+  const peerKeyCheckedAtRef = useRef(new Map<string, number>());
+  const peerKeyFetchRef = useRef(new Map<string, Promise<JsonWebKey | null>>());
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [replyTo, setReplyTo] = useState<EncryptedMessage | null>(null);
   const [editingMsg, setEditingMsg] = useState<EncryptedMessage | null>(null);
@@ -2169,30 +2174,53 @@ export function ChatWorkspace({
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       return activeConversation.peer.publicKeyJwk || null;
     }
-    try {
-      const keyData = await apiRequest<{ publicKeyJwk?: JsonWebKey }>(
-        `/keys/public/${activeConversation.peer.id}`
-      );
-      if (keyData?.publicKeyJwk) {
-        const freshKey = keyData.publicKeyJwk;
-        const cached = activeConversation.peer.publicKeyJwk;
-        if (!cached || cached.x !== freshKey.x || cached.y !== freshKey.y) {
-          const peerId = activeConversation.peer.id;
-          setConversations((prev) =>
-            prev.map((c) =>
-              c.peer.id === peerId
-                ? { ...c, peer: { ...c.peer, publicKeyJwk: freshKey } }
-                : c
-            )
-          );
+    // The peer key is checked on the server at most every 2 minutes (and when the chat opens), so
+    // pressing Send does not wait for a network round trip each time. On a slow network a cached
+    // key is used after 2.5 s while the check finishes in the background.
+    const peerId = activeConversation.peer.id;
+    const cachedKey = activeConversation.peer.publicKeyJwk || null;
+    const checkedAt = peerKeyCheckedAtRef.current.get(peerId) || 0;
+    if (cachedKey && Date.now() - checkedAt < 120_000) return cachedKey;
+    let pending = peerKeyFetchRef.current.get(peerId);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const keyData = await apiRequest<{ publicKeyJwk?: JsonWebKey }>(`/keys/public/${peerId}`);
+          if (keyData?.publicKeyJwk) {
+            const freshKey = keyData.publicKeyJwk;
+            peerKeyCheckedAtRef.current.set(peerId, Date.now());
+            if (!cachedKey || cachedKey.x !== freshKey.x || cachedKey.y !== freshKey.y) {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.peer.id === peerId
+                    ? { ...c, peer: { ...c.peer, publicKeyJwk: freshKey } }
+                    : c
+                )
+              );
+            }
+            return freshKey;
+          }
+        } catch {
+          // Fall back to cached conversation peer key if transient network failure
         }
-        return freshKey;
-      }
-    } catch {
-      // Fall back to cached conversation peer key if transient network failure
+        return null;
+      })().finally(() => peerKeyFetchRef.current.delete(peerId));
+      peerKeyFetchRef.current.set(peerId, pending);
     }
-    return activeConversation.peer.publicKeyJwk || null;
+    if (cachedKey) {
+      const quick = await Promise.race([
+        pending,
+        new Promise<undefined>((r) => window.setTimeout(() => r(undefined), 2500)),
+      ]);
+      return quick || cachedKey;
+    }
+    return (await pending) || null;
   };
+  // Check the peer's key as soon as a chat opens, so the first Send is instant too.
+  useEffect(() => {
+    if (activeConversation && !activeConversation.isSelfChat && identityKeys) void ensurePeerPublicKey();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeConversation?.id, Boolean(identityKeys)]);
 
   const sendEncryptedTextPayload = async (
     convId: string,
@@ -2839,6 +2867,34 @@ export function ChatWorkspace({
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeConversation || !identityKeys) return;
+    const text = composerText.trim();
+    const isPlainText = !pendingFile && !editingMsg && Boolean(text);
+    const lockKey = pendingFile
+      ? `file:${activeConversation.id}:${pendingFile.name}:${pendingFile.size}`
+      : `text:${activeConversation.id}:${editingMsg?.id || ''}:${text}`;
+    if (sendLockRef.current === lockKey) return; // same message already being sent (double tap)
+    sendLockRef.current = lockKey;
+    composerConsumedRef.current = false;
+    const savedReply = replyTo;
+    if (isPlainText) {
+      // Clear the box on the first tap so the user sees the send was registered.
+      setComposerText('');
+      setReplyTo(null);
+    }
+    try {
+      await sendMessageNow();
+    } finally {
+      if (sendLockRef.current === lockKey) sendLockRef.current = null;
+      if (isPlainText && !composerConsumedRef.current) {
+        // Not sent (offline, maintenance, no key …): give the text back unless the user typed again.
+        setComposerText((cur) => (cur ? cur : text));
+        setReplyTo((cur) => cur || savedReply);
+      }
+    }
+  };
+
+  const sendMessageNow = async () => {
+    if (!activeConversation || !identityKeys) return;
 
     if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
       showToast("You're offline. Messages can't be sent right now.", 'error');
@@ -2970,6 +3026,9 @@ export function ChatWorkspace({
     const convId = activeConversation.id;
     const replyId = replyTo?.id || null;
     const clientId = crypto.randomUUID();
+    composerConsumedRef.current = true;
+    // The bubble is about to show, so the same text may be sent again on purpose from now on.
+    sendLockRef.current = null;
     setComposerText('');
     setReplyTo(null);
     setEmojiOpen(false);
@@ -3436,7 +3495,9 @@ export function ChatWorkspace({
           pinConfigured = st.hasPin;
           setHasChatLockPin(st.hasPin);
         } catch {
-          pinConfigured = false;
+          // Do not guess "no PIN" (that opened "Create PIN" and then failed as a wrong PIN).
+          showToast('Could not check your Chat Lock PIN. Check your connection and try again.', 'error');
+          return;
         }
       }
       setLockModalState({
@@ -4143,7 +4204,7 @@ export function ChatWorkspace({
                             >
                               <span className="flex items-center gap-3">
                                 <Sparkles className="w-4 h-4 text-[#21C063]" />
-                                <span>P2P Buddy (Miko)</span>
+                                <span>P2P Buddy</span>
                               </span>
                               <span className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
                                 {buddyPrefs.enabled ? 'ON' : 'OFF'}
@@ -4163,7 +4224,7 @@ export function ChatWorkspace({
                                 ) : (
                                   <EyeOff className="w-4 h-4 text-slate-400" />
                                 )}
-                                {buddyPrefs.hidden ? 'Show Miko' : 'Hide Miko'}
+                                {buddyPrefs.hidden ? 'Show Buddy' : 'Hide Buddy'}
                               </button>
                             )}
                           </>
@@ -6325,6 +6386,10 @@ export function ChatWorkspace({
                 : 'Confirm PIN to Lock Chat'
         }
         onSuccess={(pin) => void handleLockModalSuccess(pin)}
+        onPinExists={() => {
+          setHasChatLockPin(true);
+          setLockModalState((s) => ({ ...s, mode: 'verify' }));
+        }}
         onCancel={() => setLockModalState((s) => ({ ...s, open: false }))}
       />
 
@@ -6670,16 +6735,16 @@ export function ChatWorkspace({
         <button
           type="button"
           onClick={() => setBuddyHidden(false)}
-          title="Show P2P Buddy – Miko"
-          aria-label="Show P2P Buddy Miko"
+          title="Show P2P Buddy"
+          aria-label="Show P2P Buddy"
           className="fixed bottom-[max(4.85rem,calc(env(safe-area-inset-bottom)+4.3rem))] md:bottom-4 left-3 z-[41] flex items-center gap-1.5 px-2.5 py-1.5 rounded-full ios-glass-pill text-xs font-medium text-slate-700 dark:text-zinc-200 transition-shadow"
         >
           <img
             src="/buddy/avatar.jpg"
-            alt="Miko"
+            alt="P2P Buddy"
             className="w-5 h-5 rounded-full object-cover"
           />
-          <span>Show Miko</span>
+          <span>Show Buddy</span>
         </button>
       )}
     </div>

@@ -2,6 +2,25 @@ import React, { useEffect, useState } from 'react';
 import { Lock, X } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 
+// Turns typed digits into ASCII digits (Urdu/Arabic/Persian keyboards type ۱۲۳ / ١٢٣).
+export function normalizePinDigits(raw: string): string {
+  return raw
+    .normalize('NFKC')
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/\D/g, '')
+    .slice(0, 12);
+}
+
+// The PIN box is a text field shown as dots, so the browser does not fill it with the saved
+// account password. Earlier the saved password was filled in, its letters were removed, and the
+// leftover digits were checked as the PIN ("wrong PIN" even though the user typed nothing wrong).
+const MASK_SUPPORTED =
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('-webkit-text-security', 'disc');
+const pinInputProps = MASK_SUPPORTED
+  ? ({ type: 'text', style: { WebkitTextSecurity: 'disc' } as React.CSSProperties } as const)
+  : ({ type: 'password' } as const);
+
 interface ChatLockModalProps {
   open: boolean;
   mode: 'setup' | 'verify';
@@ -9,6 +28,8 @@ interface ChatLockModalProps {
   subtitle?: string;
   onSuccess: (pin: string) => void;
   onCancel: () => void;
+  /** Setup was opened, but the server says a PIN already exists: ask for that PIN instead. */
+  onPinExists?: () => void;
 }
 
 export function ChatLockModal({
@@ -18,6 +39,7 @@ export function ChatLockModal({
   subtitle,
   onSuccess,
   onCancel,
+  onPinExists,
 }: ChatLockModalProps) {
   const [pin, setPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
@@ -36,13 +58,14 @@ export function ChatLockModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = pin.trim();
+    if (submitting) return;
+    const cleaned = normalizePinDigits(pin);
     if (!/^\d{4,12}$/.test(cleaned)) {
       setError('Enter a 4 to 12 digit numeric PIN.');
       return;
     }
 
-    if (mode === 'setup' && cleaned !== confirmPin.trim()) {
+    if (mode === 'setup' && cleaned !== normalizePinDigits(confirmPin)) {
       setError('PINs do not match.');
       return;
     }
@@ -63,7 +86,14 @@ export function ChatLockModal({
       }
       onSuccess(cleaned);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Invalid PIN.');
+      const code = (err as { code?: string; payload?: { code?: string } } | null)?.code ||
+        (err as { payload?: { code?: string } } | null)?.payload?.code;
+      const msg = err instanceof Error ? err.message : 'Invalid PIN.';
+      if (mode === 'setup' && (code === 'PIN_EXISTS' || (err as { status?: number } | null)?.status === 409 || /already exists/i.test(msg)) && onPinExists) {
+        onPinExists();
+        return;
+      }
+      setError(msg);
     } finally {
       setSubmitting(false);
     }
@@ -118,13 +148,20 @@ export function ChatLockModal({
             </label>
             <input
               id="chat-lock-pin"
-              type="password"
+              {...pinInputProps}
+              name="chat-lock-pin-{mode}"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-form-type="other"
               inputMode="numeric"
-              pattern="\d*"
-              maxLength={12}
+              maxLength={24}
               autoFocus
               value={pin}
-              onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
+              onChange={(e) => setPin(normalizePinDigits(e.target.value))}
               placeholder="••••"
               className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-sm tracking-widest font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#00A884]"
             />
@@ -140,12 +177,19 @@ export function ChatLockModal({
               </label>
               <input
                 id="chat-lock-confirm"
-                type="password"
+                {...pinInputProps}
+                name="chat-lock-confirm-{mode}"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-form-type="other"
                 inputMode="numeric"
-                pattern="\d*"
-                maxLength={12}
+                maxLength={24}
                 value={confirmPin}
-                onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, ''))}
+                onChange={(e) => setConfirmPin(normalizePinDigits(e.target.value))}
                 placeholder="••••"
                 className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-sm tracking-widest font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#00A884]"
               />

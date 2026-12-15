@@ -11,7 +11,7 @@
  */
 import React, { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import * as THREE from 'three';
-import { isPerfLite, shouldYieldToScroll } from '../lib/perf.ts';
+import { isPerfLite, isWeakDevice, shouldYieldToScroll } from '../lib/perf.ts';
 import { loadMateAvatar, MATE_TARGET_HEIGHT, type MateAvatar } from '../lib/mate/mateAvatar.ts';
 import {
   bindMateClip,
@@ -303,12 +303,15 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
     let renderer: THREE.WebGLRenderer | null = null;
     const isSoftwareGl = detectSoftwareWebGL();
     const liteGl = isPerfLite();
+    // Weak phones (3–4 GB RAM, 4 cores): no antialiasing, 1x pixels, 30 fps. On a small buddy this
+    // looks the same but uses about half the GPU time, so chats and scrolling stay smooth.
+    const weakGl = liteGl || isWeakDevice();
 
     try {
       renderer = new THREE.WebGLRenderer({
         alpha: true,
         premultipliedAlpha: false,
-        antialias: !isSoftwareGl && !liteGl,
+        antialias: !isSoftwareGl && !weakGl,
         powerPreference: 'high-performance',
       });
     } catch {
@@ -318,7 +321,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.setClearColor(0x000000, 0);
     const maxDpr = window.innerWidth < 640 ? 1.25 : 1.5;
-    renderer.setPixelRatio(isSoftwareGl || liteGl ? 1 : Math.min(window.devicePixelRatio || 1, maxDpr));
+    renderer.setPixelRatio(isSoftwareGl || weakGl ? 1 : Math.min(window.devicePixelRatio || 1, maxDpr));
     renderer.domElement.style.cssText = 'width:100%;height:100%;display:block;pointer-events:none';
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
@@ -731,7 +734,8 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         return;
       }
       if (!isSoftwareGl && typeof ts === 'number') {
-        if (ts - lastFrameTs < (isPerfLite() ? 30 : 10)) {
+        // 30 fps on weak phones; at most ~70 fps elsewhere (no extra battery use on 120 Hz screens).
+        if (ts - lastFrameTs < (weakGl || isPerfLite() ? 30 : 14)) {
           frameId = requestAnimationFrame(tick);
           return;
         }

@@ -32,7 +32,7 @@ export function GlassAuthBackdrop({ decorations = true }: { decorations?: boolea
             <div className="lg-deco lg-deco-1">Hey! Call me when free 📞</div>
             <div className="lg-deco lg-deco-alt lg-deco-2">File received · 2.4 GB ✓✓</div>
             <div className="lg-deco lg-deco-alt lg-deco-3">Encrypted on device 🔒</div>
-            <div className="lg-deco lg-deco-4">Miko: Welcome back! ✨</div>
+            <div className="lg-deco lg-deco-4">Buddy: Welcome back! ✨</div>
           </>
         )}
       </div>

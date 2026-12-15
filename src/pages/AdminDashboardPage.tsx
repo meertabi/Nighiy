@@ -353,8 +353,8 @@ const SETTINGS_TOGGLE_GROUPS: { title: string; subtitle: string; items: ToggleGr
       },
       {
         key: 'p2pBuddyEnabled',
-        label: 'P2P Buddy – Miko (Beta)',
-        hint: 'Enable the interactive 3D animated Miko companion and Groq AI chat inside p2p chats for users.',
+        label: 'P2P Buddy (Beta)',
+        hint: 'Enable the interactive 3D animated buddies and Groq AI chat inside p2p chats for users.',
       },
       {
         key: 'mikoVoiceEnabled',
@@ -737,7 +737,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       );
       setSettingsForm(res.platformSettings);
       showToast(
-        nextVal ? 'P2P Buddy – Miko (Beta) turned ON.' : 'P2P Buddy – Miko (Beta) turned OFF.',
+        nextVal ? 'P2P Buddy (Beta) turned ON.' : 'P2P Buddy (Beta) turned OFF.',
         'success'
       );
       await loadAll();
@@ -1274,12 +1274,12 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               <div className="flex items-center gap-3 min-w-0">
                 <img
                   src="/buddy/avatar.jpg"
-                  alt="Miko"
+                  alt="P2P Buddy"
                   className="w-11 h-11 object-cover shrink-0 rounded-xl bg-slate-50 dark:bg-[#202C33]"
                 />
                 <div className="min-w-0 space-y-0.5">
                   <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                    P2P Buddy – Miko
+                    P2P Buddy
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     Beta feature · Live 3D companion &amp; AI chat inside p2p chats
@@ -1293,7 +1293,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 <AdminSwitch
                   checked={Boolean(settingsForm.p2pBuddyEnabled)}
                   disabled={savingQuickBuddy}
-                  ariaLabel="Toggle P2P Buddy Miko Beta"
+                  ariaLabel="Toggle P2P Buddy Beta"
                   onChange={handleToggleQuickBuddy}
                 />
               </div>

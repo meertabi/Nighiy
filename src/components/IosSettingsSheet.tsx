@@ -352,7 +352,7 @@ export function IosSettingsSheet({
                 </div>
               )}
 
-              {/* P2P Buddy – Miko */}
+              {/* P2P Buddy */}
               {buddyFeatureEnabled && matches('buddy miko 3d companion mate sound activity model redeem code nezuko unlock') && (
                 <div className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.05] dark:border-white/[0.08] divide-y divide-black/[0.06] dark:divide-white/[0.07] overflow-hidden">
                   <button
@@ -362,7 +362,7 @@ export function IosSettingsSheet({
                   >
                     <span className="flex items-center gap-3 text-[15px]">
                       <Sparkles className="w-4 h-4 text-[#21C063]" />
-                      P2P Buddy – Miko
+                      P2P Buddy
                     </span>
                     <span
                       className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${
@@ -388,7 +388,7 @@ export function IosSettingsSheet({
                           ) : (
                             <EyeOff className="w-4 h-4 text-slate-400" />
                           )}
-                          {buddyPrefs.hidden ? 'Show Miko on screen' : 'Hide Miko on screen'}
+                          {buddyPrefs.hidden ? 'Show Buddy on screen' : 'Hide Buddy on screen'}
                         </span>
                         <span className="text-xs text-slate-500 dark:text-zinc-400">
                           {buddyPrefs.hidden ? 'Hidden' : 'Visible'}

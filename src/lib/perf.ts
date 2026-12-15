@@ -83,6 +83,15 @@ export function isPerfLite(): boolean {
   return staticClass === 'potato';
 }
 
+/**
+ * True on weak or potato hardware (for example 3–4 GB RAM phones a few years old). Used by heavy
+ * parts like the 3D buddy to run at 30 fps without antialiasing. It never changes the look of
+ * the UI (that is only isPerfLite / Liquid Glass).
+ */
+export function isWeakDevice(): boolean {
+  return staticClass === 'potato' || staticClass === 'weak';
+}
+
 /** True when Liquid Glass "Auto" should stay off on this device. */
 export function isWeakForGlass(): boolean {
   return staticClass === 'potato' || staticClass === 'weak';

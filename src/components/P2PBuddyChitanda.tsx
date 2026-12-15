@@ -144,6 +144,22 @@ function getTimePeriod(): 'morning' | 'day' | 'night' {
   return 'night';
 }
 
+/** Top edge of the bottom tab bar (phone layout), cached for 500 ms. null = no bottom tab bar. */
+let dockTopCache = { at: 0, top: null as number | null };
+function getBottomDockTop(vh: number): number | null {
+  const now = Date.now();
+  if (now - dockTopCache.at < 500) return dockTopCache.top;
+  let top: number | null = null;
+  const el = document.querySelector('[role="tablist"][aria-label="Primary navigation"]');
+  if (el) {
+    const r = el.getBoundingClientRect();
+    // Only a horizontal bar at the bottom (not the desktop side bar).
+    if (r.width > r.height * 2 && r.height >= 30 && r.top > vh * 0.6 && r.top < vh) top = r.top;
+  }
+  dockTopCache = { at: now, top };
+  return top;
+}
+
 function getViewportBounds(spriteW: number, spriteH: number) {
   const vv = window.visualViewport;
   const vw = vv ? vv.width : window.innerWidth;
@@ -153,7 +169,11 @@ function getViewportBounds(spriteW: number, spriteH: number) {
   const minX = offsetLeft + 4;
   const maxX = Math.max(minX + 8, offsetLeft + vw - spriteW - 4);
   const minY = offsetTop + 56;
-  const maxY = Math.max(minY + 12, offsetTop + vh - spriteH - 12);
+  let maxY = Math.max(minY + 12, offsetTop + vh - spriteH - 12);
+  // The floor is the top of the bottom tab bar: she never stands on the Translate/Calls/Chats/You
+  // buttons (she can still sit ON the bar as a perch).
+  const dockTop = getBottomDockTop(window.innerHeight);
+  if (dockTop !== null) maxY = Math.max(minY + 12, Math.min(maxY, dockTop - spriteH * 0.95 - 2));
   return { vw, vh, offsetLeft, offsetTop, minX, maxX, minY, maxY };
 }
 
@@ -246,6 +266,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   const emotePlaylistRef = useRef<string[]>([]);
   const [wheel, setWheel] = useState<{ x: number; y: number; items: { id: string; label: string }[] } | null>(null);
   const wheelOpenRef = useRef(false);
+  /** Until when an animation the user picked is playing (she is never moved aside during it). */
+  const userEmoteUntilRef = useRef(0);
   wheelOpenRef.current = Boolean(wheel);
   const wheelRef = useRef<EmoteWheelHandle | null>(null);
   // Seated animation picked from the wheel: played once the buddy sits on the perch it walks to.
@@ -492,6 +514,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       const minMs = fromUser ? 5000 : 3600;
       const clipMs = Math.max(400, meta.duration * 1000);
       const durMs = Math.min(fromUser ? 24000 : 16000, clipMs * Math.max(1, Math.ceil(minMs / clipMs)));
+      if (fromUser) userEmoteUntilRef.current = now + durMs + 1500;
       const bounds = getViewportBounds(s.spriteW, s.spriteH);
       if (meta.seated) {
         if (s.behavior === 'ledgeSit') {
@@ -545,7 +568,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       aiAbortRef.current = ctrl;
 
       try {
-        const res = await apiRequest<{ line: string; emotion: BuddyEmotion }>('/buddy/react', {
+        const res = await apiRequest<{ line: string; emotion: BuddyEmotion; unavailable?: boolean }>('/buddy/react', {
           method: 'POST',
           signal: ctrl.signal,
           body: JSON.stringify({
@@ -554,6 +577,10 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
             petCount: petCountSnapshot ?? prefsRef.current.petCount,
           }),
         });
+        if (res?.unavailable) {
+          aiCooldownUntilRef.current = Date.now() + 10 * 60_000;
+          return;
+        }
         if (!res?.line) return;
         const emotion = res.emotion || 'love';
         const vis = mapEmotionToVisual(emotion);
@@ -573,6 +600,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         const msg = err instanceof Error ? err.message.toLowerCase() : '';
         if (msg.includes('quota') || msg.includes('resting') || msg.includes('429') || msg.includes('too many')) {
           aiCooldownUntilRef.current = Date.now() + 90_000;
+        } else if (msg.includes('turned off') || msg.includes('403')) {
+          aiCooldownUntilRef.current = Date.now() + 10 * 60_000;
         }
       }
     },
@@ -949,6 +978,53 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     let lastTs = performance.now();
     let sleepTick = 0;
     let disposed = false;
+    let lastAvoidCheckAt = 0;
+
+    /**
+     * True when the buddy's body at (x, y) would cover a button, link, input or tab of the page
+     * (e.g. Pause/Stop on the Translate page). Samples 3×3 points of the body with
+     * elementsFromPoint (skips the buddy itself). Cheap: only runs about once a second at rest.
+     */
+    const AVOID_SELECTOR =
+      'button, a[href], input, select, textarea, label, summary, [role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="link"], [contenteditable="true"]';
+    const coversControl = (x: number, y: number): boolean => {
+      const s = simRef.current;
+      const top = y + Math.max(0.12, Math.min(0.5, sitTopRatioRef.current)) * s.spriteH;
+      const bottom = y + s.spriteH * 0.92;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      for (const fy of [0, 0.5, 1]) {
+        for (const fx of [0.28, 0.5, 0.72]) {
+          const px = x + s.spriteW * fx;
+          const py = top + (bottom - top) * fy;
+          if (px < 1 || py < 1 || px > vw - 1 || py > vh - 1) continue;
+          const stack = document.elementsFromPoint(px, py);
+          for (const el of stack) {
+            if (containerRef.current && containerRef.current.contains(el)) continue;
+            if ((el as HTMLElement).closest?.('[data-buddy-ui="true"]')) break;
+            if ((el as HTMLElement).closest?.(AVOID_SELECTOR)) return true;
+            break; // only the top-most page element counts
+          }
+        }
+      }
+      return false;
+    };
+
+    /** Nearest spot (same height first, then a bit higher/lower) where no control is covered. */
+    const findFreeSpot = (b: ReturnType<typeof getViewportBounds>): { x: number; y: number } | null => {
+      const s = simRef.current;
+      const dxs = [40, -40, 80, -80, 120, -120, 170, -170, 230, -230, 300, -300];
+      const dys = [0, -70, 70, -140, -210];
+      for (const dy of dys) {
+        const y = Math.max(b.minY, Math.min(b.maxY, s.y + dy));
+        for (const dx of dxs) {
+          const x = Math.max(b.minX, Math.min(b.maxX, s.x + dx));
+          if (Math.abs(x - s.x) < 20 && Math.abs(y - s.y) < 20) continue;
+          if (!coversControl(x, y)) return { x, y };
+        }
+      }
+      return null;
+    };
 
     /** Walk to a visible perch and sit there (optionally to nap). False = no perch on screen. */
     const goToPerch = (sleep: boolean): boolean => {
@@ -1052,15 +1128,22 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       if (roll < wanderBias) {
         const maxDx = Math.min(280, (bounds.maxX - bounds.minX) * 0.7);
         const maxDy = Math.min(180, (bounds.maxY - bounds.minY) * 0.55);
-        s.targetX = Math.max(bounds.minX, Math.min(bounds.maxX, s.x + (Math.random() * 2 - 1) * maxDx));
-        s.targetY = Math.max(bounds.minY, Math.min(bounds.maxY, s.y + (Math.random() * 2 - 1) * maxDy));
+        // Prefer a spot where she does not stand on a button (up to 6 tries).
+        for (let i = 0; i < 6; i++) {
+          s.targetX = Math.max(bounds.minX, Math.min(bounds.maxX, s.x + (Math.random() * 2 - 1) * maxDx));
+          s.targetY = Math.max(bounds.minY, Math.min(bounds.maxY, s.y + (Math.random() * 2 - 1) * maxDy));
+          if (!coversControl(s.targetX, s.targetY)) break;
+        }
         setBehaviorState('walk', 3000 + Math.random() * 2600);
       } else if (roll < wanderBias + 0.1) {
         s.targetX =
           s.x > (bounds.minX + bounds.maxX) / 2
             ? bounds.minX + Math.random() * 80
             : bounds.maxX - Math.random() * 80;
-        s.targetY = Math.max(bounds.minY, Math.min(bounds.maxY, bounds.maxY - Math.random() * 140));
+        for (let i = 0; i < 6; i++) {
+          s.targetY = Math.max(bounds.minY, Math.min(bounds.maxY, bounds.maxY - Math.random() * 140));
+          if (!coversControl(s.targetX, s.targetY)) break;
+        }
         setBehaviorState('walk', 3200 + Math.random() * 1600);
       } else if (roll < 0.56) {
         s.peekSide = Math.random() < 0.5 ? 'left' : 'right';
@@ -1246,6 +1329,44 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
               );
               s.targetY = Math.max(bounds.minY, Math.min(bounds.maxY, s.pointerY - s.spriteH * 0.5));
               setBehaviorState('walk', 2400);
+            }
+          }
+        }
+
+        // Never rest on top of a button / input (e.g. Translate page Pause/Stop): step aside.
+        // Not right after the user dragged or tapped her, and never on the chat box perch
+        // (sitting on the message box is the designed spot).
+        if (
+          !s.falling &&
+          now - lastAvoidCheckAt > 600 &&
+          now - s.lastInteractionAt > 5000 &&
+          !miniGameRef.current.active &&
+          !wheelOpenRef.current &&
+          now >= userEmoteUntilRef.current &&
+          (s.behavior === 'idle' ||
+            s.behavior === 'sit' ||
+            s.behavior === 'sleep' ||
+            s.behavior === 'yawn' ||
+            s.behavior === 'curious' ||
+            (s.behavior === 'edgePeek' && Math.abs(s.targetX - s.x) < 10 && Math.abs(s.targetY - s.y) < 10) ||
+            s.behavior === 'wave' ||
+            s.behavior === 'excited' ||
+            s.behavior === 'emotion' ||
+            (s.behavior === 'emote' && !(s.emoteMove > 0)) ||
+            // The chat box and the tab bar are designed seats (legs hang over their edge).
+            (s.behavior === 'ledgeSit' && s.perchKind !== 'composer' && s.perchKind !== 'dock'))
+        ) {
+          lastAvoidCheckAt = now;
+          if (coversControl(s.x, s.y)) {
+            if (s.behavior === 'ledgeSit') {
+              leavePerch();
+            } else {
+              const spot = findFreeSpot(bounds);
+              if (spot) {
+                s.targetX = spot.x;
+                s.targetY = spot.y;
+                setBehaviorState('walk', 2600);
+              }
             }
           }
         }
@@ -1979,7 +2100,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
 
       {miniGame.active && (
         <div className="pointer-events-none fixed top-16 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-xl bg-white/95 dark:bg-[#202C33]/95 border border-slate-200 dark:border-slate-700 shadow-lg text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-3 tabular-nums">
-          <span>Catch Miko</span>
+          <span>Catch Buddy</span>
           <span className="text-[#00A884]">Score: {miniGame.score}</span>
           <span className="text-slate-500 dark:text-slate-400">{miniGame.secondsLeft}s</span>
         </div>
@@ -2065,7 +2186,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
           role="button"
           data-no-tab-swipe="true"
           tabIndex={0}
-          aria-label="Miko — tap, pet her head, drag her around, or long-press (triple-click on PC) for animations"
+          aria-label="Buddy — tap, pet, drag around, or long-press (triple-click on PC) for animations"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMoveOnBuddy}
           onPointerUp={finishPointerInteraction}

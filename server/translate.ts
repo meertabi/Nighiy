@@ -5,6 +5,7 @@ import express, { type Request, type Response } from 'express';
 import multer from 'multer';
 import { GoogleGenAI } from '@google/genai';
 import { DATA_DIR, db } from './db.ts';
+import { jobFetch, jobSleep, raceJobAbort, runWithJobSignal, currentJobSignal } from './jobSignal.ts';
 import {
   appendSetCookie,
   hashSecretSha256,
@@ -40,7 +41,17 @@ import {
   removeTranslateCodeFromCloudBg,
   removeTranslateJobFromCloud,
   syncTranslateDataFromCloud,
+  setCloudJobStopSignal,
+  readCloudJobStopSignal,
+  clearCloudJobStopSignal,
 } from './cloudSync.ts';
+import { isCloudSqlConfigured } from '../src/db/index.ts';
+import {
+  buildBookBrainPrompt,
+  parseBookBrainResponse,
+  buildCoreGlossaryBlock,
+  buildSceneCastBlock,
+} from './bookBrain.ts';
 import {
   buildSampleJapaneseNovelEpub,
   exportTranslatedEpub,
@@ -237,6 +248,12 @@ export interface BookCharacter {
   translatedName: string;
   role: string;
   speechStyle: string;
+  // Book Brain fields (optional; older checkpoints do not have them)
+  gender?: 'f' | 'm' | 'u';
+  aliases?: string[];
+  voice?: string;
+  addressing?: string;
+  mentions?: number;
 }
 
 export interface BookGlossaryEntry {
@@ -251,6 +268,8 @@ export interface BookContext {
   characters: BookCharacter[];
   glossary: BookGlossaryEntry[];
   styleGuidelines: string;
+  brainVersion?: number;
+  narration?: string;
 }
 
 interface CheckpointFile {
@@ -855,8 +874,31 @@ function serializeJobSummary(row: TranslateJobRow, checkpoint?: CheckpointFile |
 
 const activeJobControllers = new Map<
   string,
-  { paused: boolean; cancelled: boolean; running: boolean; checkpoint?: CheckpointFile }
+  {
+    paused: boolean;
+    cancelled: boolean;
+    running: boolean;
+    checkpoint?: CheckpointFile;
+    /** Aborted by Pause / Stop: cancels in-flight provider requests and retry waits at once. */
+    abort?: AbortController;
+    /** Settles when this run has fully wound down. */
+    done?: Promise<void>;
+  }
 >();
+
+/** Pause / Stop: flag the run and abort whatever it is waiting for right now. */
+function stopActiveJob(jobId: string, kind: 'pause' | 'cancel'): boolean {
+  const ctrl = activeJobControllers.get(jobId);
+  if (!ctrl) return false;
+  if (kind === 'cancel') ctrl.cancelled = true;
+  else ctrl.paused = true;
+  try {
+    ctrl.abort?.abort(new Error(kind === 'cancel' ? 'JOB_CANCELLED' : 'JOB_PAUSED'));
+  } catch {
+    // already aborted
+  }
+  return true;
+}
 
 function getHonorificInstructions(targetLanguage: SupportedLanguage): string {
   switch (targetLanguage) {
@@ -905,7 +947,8 @@ function getHonorificInstructions(targetLanguage: SupportedLanguage): string {
 }
 
 function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  // Ends at once (with JOB_PAUSED / JOB_CANCELLED) when the running job is paused or stopped.
+  return jobSleep(ms);
 }
 
 function isTransientAiError(err: unknown): boolean {
@@ -953,12 +996,16 @@ async function callGemini(params: {
       if (params.responseMimeType) {
         config.responseMimeType = params.responseMimeType;
       }
+      const jobSignal = currentJobSignal();
+      if (jobSignal) config.abortSignal = jobSignal;
       // Note: Do NOT pass temperature/topP/topK/candidateCount to gemini-4-hydrogen
-      const response = await ai.models.generateContent({
-        model,
-        contents: params.prompt,
-        config,
-      });
+      const response = await raceJobAbort(
+        ai.models.generateContent({
+          model,
+          contents: params.prompt,
+          config,
+        })
+      );
 
       const text = response.text;
       if (!text || !text.trim()) {
@@ -1021,7 +1068,7 @@ async function discoverSpitzeGroqModels(apiKey: string): Promise<string[]> {
     return spitzeModelsCache.models;
   }
   try {
-    const res = await fetch(GROQ_TRANSLATE_MODELS_URL, {
+    const res = await jobFetch(GROQ_TRANSLATE_MODELS_URL, {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
     if (!res.ok) return [];
@@ -1105,7 +1152,7 @@ async function callGroqTranslate(params: {
           body.reasoning_effort = 'low';
         }
 
-        const res = await fetch(GROQ_TRANSLATE_CHAT_URL, {
+        const res = await jobFetch(GROQ_TRANSLATE_CHAT_URL, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${apiKey}`,
@@ -1216,7 +1263,7 @@ async function discoverBunnyDeepSeekModels(apiKey: string): Promise<string[]> {
     return bunnyModelsCache.models;
   }
   try {
-    const res = await fetch(A2AGENT_MODELS_URL, {
+    const res = await jobFetch(A2AGENT_MODELS_URL, {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
     if (!res.ok) return [];
@@ -1305,7 +1352,7 @@ async function callA2AgentDeepSeek(params: {
           body.response_format = { type: 'json_object' };
         }
 
-        const res = await fetch(A2AGENT_CHAT_URL, {
+        const res = await jobFetch(A2AGENT_CHAT_URL, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${apiKey}`,
@@ -1834,7 +1881,7 @@ async function callPoolEngineStreamingOnce(
       ],
     };
 
-    const res = await fetch(endpointUrl, {
+    const res = await jobFetch(endpointUrl, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -2150,7 +2197,7 @@ async function callDeepL(params: {
         payload.context = params.context.trim().slice(0, 1200);
       }
 
-      const response = await fetch(endpoint, {
+      const response = await jobFetch(endpoint, {
         method: 'POST',
         headers: {
           Authorization: `DeepL-Auth-Key ${apiKey}`,
@@ -2362,6 +2409,74 @@ async function generateBookContextPass1(params: {
   };
 }
 
+/**
+ * Book Brain pass (see server/bookBrain.ts): one analysis request over a dossier of the whole book.
+ * Returns null when it fails, so the caller falls back to the classic opening-excerpt pass.
+ */
+async function generateBookBrainContext(params: {
+  tier: EngineTier;
+  title: string;
+  author: string;
+  sourceLanguage: string;
+  targetLanguage: SupportedLanguage;
+  chapters: EpubChapter[];
+  controller: { paused: boolean; cancelled: boolean };
+}): Promise<BookContext | null> {
+  if (params.tier === 'lite_max') return null;
+  const isJson = isJsonPipelineTier(params.tier);
+  const firstSize: 'small' | 'medium' | 'large' =
+    params.tier === 'spitze' ? 'small' : params.tier === 'pro' || params.tier === 'lite_pro' || params.tier === 'bunny' ? 'large' : 'medium';
+  const sizes: ('small' | 'medium' | 'large')[] = firstSize === 'small' ? ['small'] : [firstSize, 'small'];
+  for (const size of sizes) {
+    try {
+      const { system, user } = buildBookBrainPrompt({
+        chapters: params.chapters,
+        title: params.title,
+        author: params.author,
+        sourceLanguage: params.sourceLanguage,
+        targetLanguage: params.targetLanguage,
+        size,
+      });
+      let raw: string;
+      if (isJson) {
+        const runtime = getJsonRuntime(params.tier);
+        raw = await callKiraWithRetry({
+          controller: params.controller,
+          maxRetries: Math.min(2, runtime.maxRetries),
+          execute: async () => {
+            const text = await runtime.callOnce({ systemPrompt: system, userPrompt: user, controller: params.controller });
+            if (!text || text.indexOf('{') < 0) throw new Error('Invalid Book Brain JSON');
+            return text;
+          },
+        });
+      } else {
+        raw = await callLlmEngine({
+          tier: params.tier as 'pro' | 'lite_pro' | 'spitze' | 'bunny',
+          systemInstruction: system,
+          prompt: user,
+          responseMimeType: 'application/json',
+          controller: params.controller,
+        });
+      }
+      const ctx = parseBookBrainResponse(raw, params.title, params.chapters);
+      console.log(
+        `[translate] Book Brain (${size}) ready: ${ctx.characters.length} characters, ${ctx.glossary.length} terms`
+      );
+      return ctx as BookContext;
+    } catch (err) {
+      if (
+        err instanceof KiraFatalConfigError ||
+        err instanceof CustomEngineFatalError ||
+        (err instanceof Error && (err.message === 'JOB_PAUSED' || err.message === 'JOB_CANCELLED'))
+      ) {
+        throw err;
+      }
+      console.warn(`[translate] Book Brain (${size}) failed:`, err instanceof Error ? err.message : err);
+    }
+  }
+  return null;
+}
+
 async function enrichGlossaryForChapter(params: {
   tier: EngineTier;
   targetLanguage: SupportedLanguage;
@@ -2521,15 +2636,29 @@ async function translateBatchSegments(params: {
         ].join('\n')
       : '';
 
+  const brainBlock = params.bookContext.brainVersion
+    ? [
+        buildCoreGlossaryBlock(params.bookContext),
+        buildSceneCastBlock(
+          params.bookContext,
+          [...params.continuitySegments.map((c) => c.source), ...params.batchSegments.map((s) => s.sourceHtml)].join('\n')
+        ),
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
   const glossarySnapshot = {
     translatedTitle: params.bookContext.translatedTitle,
     characters: params.bookContext.characters.slice(0, 30),
     glossary: params.bookContext.glossary.slice(0, 40),
     styleGuidelines: params.bookContext.styleGuidelines,
   };
+  const contextBlock = brainBlock
+    ? `BOOK CONTEXT & GLOSSARY:\n${brainBlock}`
+    : `BOOK CONTEXT & GLOSSARY:\n${JSON.stringify(glossarySnapshot)}`;
 
   const prompt = [
-    `BOOK CONTEXT & GLOSSARY:\n${JSON.stringify(glossarySnapshot)}`,
+    contextBlock,
     `CHAPTER: ${params.chapterTitle}`,
     continuityBlock,
     `TRANSLATE THESE ${params.batchSegments.length} PARAGRAPHS INTO ${params.targetLanguage}:`,
@@ -2566,7 +2695,7 @@ async function translateBatchSegments(params: {
         tier: params.tier as 'pro' | 'lite_pro' | 'spitze' | 'bunny',
         systemInstruction,
         prompt: [
-          `BOOK CONTEXT:\n${JSON.stringify(glossarySnapshot)}`,
+          contextBlock,
           `CHAPTER: ${params.chapterTitle}`,
           `TRANSLATE THIS SINGLE PARAGRAPH INTO ${params.targetLanguage} AS [[${seg.localIdx}]]...[[/${seg.localIdx}]]:`,
           `[[${seg.localIdx}]]${seg.sourceHtml}[[/${seg.localIdx}]]`,
@@ -2606,6 +2735,14 @@ function persistJobProgressToDb(jobId: string, checkpoint: CheckpointFile, extra
   errorMessage: string | null;
   engineTier: EngineTier;
 }>): TranslateJobRow {
+  // A batch that finishes just after Pause / Stop must not flip the job back to "running".
+  if (extra?.status === 'running') {
+    const c = activeJobControllers.get(jobId);
+    if (c && (c.paused || c.cancelled)) {
+      const st = c.cancelled ? 'cancelled' : 'paused';
+      extra = { ...extra, status: st, phase: st };
+    }
+  }
   const totalChapters = checkpoint.chapters.length;
   let completedChapters = 0;
   let totalParagraphs = 0;
@@ -2677,7 +2814,14 @@ function buildKiraUserPrompt(params: {
   targetLanguage: SupportedLanguage;
   continuity: { source: string; translated: string }[];
   items: { id: string; text: string }[];
+  bookContext?: BookContext;
 }): string {
+  const scene = params.bookContext
+    ? buildSceneCastBlock(
+        params.bookContext,
+        [...params.continuity.slice(-3).map((c) => c.source), ...params.items.map((i) => i.text)].join('\n')
+      )
+    : '';
   const prevLines =
     params.continuity.length > 0
       ? params.continuity
@@ -2687,6 +2831,7 @@ function buildKiraUserPrompt(params: {
       : 'none';
 
   return [
+    ...(scene ? [scene, ''] : []),
     'Previous context (DO NOT translate, for continuity only):',
     prevLines,
     '',
@@ -2867,7 +3012,9 @@ async function runJsonBatchTranslation(params: {
   runtime: JsonEngineRuntime;
 }): Promise<void> {
   const { jobId, row, checkpoint, sourceLanguage, targetLanguage, controller, runtime } = params;
-  const glossaryText = buildKiraGlossaryBlock(checkpoint.bookContext);
+  const glossaryText = checkpoint.bookContext.brainVersion
+    ? buildCoreGlossaryBlock(checkpoint.bookContext)
+    : buildKiraGlossaryBlock(checkpoint.bookContext);
   const systemPrompt = runtime.buildSystemPrompt(sourceLanguage, targetLanguage, glossaryText);
 
   type SegPointer = { chIdx: number; segIdx: number };
@@ -2964,6 +3111,7 @@ async function runJsonBatchTranslation(params: {
             targetLanguage,
             continuity,
             items: [{ id: item.id, text: item.sourceText }],
+            bookContext: checkpoint.bookContext,
           });
           const userPrompt = extraDirective ? `${extraDirective}\n\n${basePrompt}` : basePrompt;
           const raw = await runtime.callOnce({
@@ -3090,6 +3238,7 @@ async function runJsonBatchTranslation(params: {
                 targetLanguage,
                 continuity,
                 items: batchItems.map((it) => ({ id: it.id, text: it.sourceText })),
+                bookContext: checkpoint.bookContext,
               });
               const raw = await runtime.callOnce({
                 systemPrompt,
@@ -3263,18 +3412,62 @@ export async function runKiraBookTranslation(params: {
 
 async function runWithAutoResume(jobId: string): Promise<void> {
   const existingCtrl = activeJobControllers.get(jobId);
-  if (existingCtrl?.running) return;
+  if (existingCtrl?.running) {
+    // Resume pressed while the paused run is still winding down: wait for it (normally a few ms
+    // because Pause aborts the in-flight requests), then start a fresh run.
+    if (!(existingCtrl.paused || existingCtrl.cancelled) || !existingCtrl.done) return;
+    await Promise.race([existingCtrl.done.catch(() => {}), new Promise((r) => setTimeout(r, 15_000))]);
+    if (activeJobControllers.get(jobId)?.running) return;
+  }
 
   void refreshEngineConfigFromCloud().catch(() => {});
   void refreshAdminSecretsFromCloud().catch(() => {});
 
-  const controller: { paused: boolean; cancelled: boolean; running: boolean; checkpoint?: CheckpointFile } = {
+  const controller: {
+    paused: boolean;
+    cancelled: boolean;
+    running: boolean;
+    checkpoint?: CheckpointFile;
+    abort: AbortController;
+    done?: Promise<void>;
+  } = {
     paused: false,
     cancelled: false,
     running: true,
+    abort: new AbortController(),
   };
   activeJobControllers.set(jobId, controller);
+  // Cross-instance Pause/Stop: when the button was pressed on another server instance, that
+  // instance writes a signal to Cloud SQL; check it every 3 s while this run is alive.
+  const runStartedAt = Date.now();
+  let stopPollBusy = false;
+  const stopPoll = isCloudSqlConfigured()
+    ? setInterval(() => {
+        if (stopPollBusy || !controller.running || controller.paused || controller.cancelled) return;
+        stopPollBusy = true;
+        void readCloudJobStopSignal(jobId)
+          .then((sig) => {
+            if (sig && sig.at > runStartedAt && controller.running) {
+              console.log(`[translate] job ${jobId}: ${sig.kind} signal from another instance`);
+              stopActiveJob(jobId, sig.kind);
+            }
+          })
+          .finally(() => {
+            stopPollBusy = false;
+          });
+      }, 3000)
+    : null;
+  const done = runWithJobSignal(controller.abort.signal, () => runTranslationJob(jobId, controller)).finally(() => {
+    if (stopPoll) clearInterval(stopPoll);
+  });
+  controller.done = done;
+  return done;
+}
 
+async function runTranslationJob(
+  jobId: string,
+  controller: { paused: boolean; cancelled: boolean; running: boolean; checkpoint?: CheckpointFile }
+): Promise<void> {
   try {
     const row = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(jobId) as unknown as TranslateJobRow | undefined;
     if (!row || row.status === 'completed') return;
@@ -3340,15 +3533,26 @@ async function runWithAutoResume(jobId: string): Promise<void> {
         .join('\n')
         .slice(0, 5500);
 
-      checkpoint.bookContext = await generateBookContextPass1({
+      const brain = await generateBookBrainContext({
         tier,
         title: row.title,
         author: row.author,
         sourceLanguage,
         targetLanguage,
-        sampleExcerpt,
+        chapters: checkpoint.chapters,
         controller,
       });
+      checkpoint.bookContext =
+        brain ||
+        (await generateBookContextPass1({
+          tier,
+          title: row.title,
+          author: row.author,
+          sourceLanguage,
+          targetLanguage,
+          sampleExcerpt,
+          controller,
+        }));
       checkpoint.contextReady = true;
       writeCheckpointAtomic(jobId, checkpoint);
       maybeSyncCheckpointToCloud(jobId, checkpoint, true);
@@ -3686,7 +3890,10 @@ async function runWithAutoResume(jobId: string): Promise<void> {
     }
   } catch (err) {
     const checkpoint = readCheckpoint(jobId);
-    const msg = err instanceof Error ? err.message : 'Translation interrupted.';
+    const rawMsg = err instanceof Error ? err.message : 'Translation interrupted.';
+    // Pause / Stop abort in-flight requests, so the error can be any abort/network error: the
+    // user's choice decides the outcome.
+    const msg = controller.cancelled ? 'JOB_CANCELLED' : controller.paused ? 'JOB_PAUSED' : rawMsg;
 
     if (msg === 'JOB_PAUSED' || msg === 'JOB_CANCELLED' || msg === 'ACCESS_EXPIRED') {
       const nextStatus = msg === 'JOB_CANCELLED' ? 'cancelled' : 'paused';
@@ -3738,9 +3945,10 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       broadcastJobEvent(jobId, 'paused', serializeJobSummary(errRow, checkpoint));
     }
   } finally {
+    controller.running = false;
     releaseKiraJob(controller);
     releaseNovaJob(controller);
-    activeJobControllers.delete(jobId);
+    if (activeJobControllers.get(jobId) === controller) activeJobControllers.delete(jobId);
     lastJobMetaCloudSyncAt.delete(jobId);
     lastCheckpointCloudSyncAt.delete(jobId);
   }
@@ -4741,6 +4949,7 @@ export function createTranslateRouter(): express.Router {
     ).run(nextOwnerUserId, selectedMode, targetLang, sourceLang, access.tier, new Date().toISOString(), owned.row.id);
 
     await persistTranslateJobToCloud(owned.row.id).catch(() => {});
+    void clearCloudJobStopSignal(owned.row.id);
 
     const updated = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(owned.row.id) as unknown as TranslateJobRow;
     const checkpoint = await readCheckpointWithCloudHydration(owned.row.id);
@@ -4755,19 +4964,23 @@ export function createTranslateRouter(): express.Router {
       res.status(404).json({ error: 'Translation job not found.' });
       return;
     }
-    const ctrl = activeJobControllers.get(owned.row.id);
-    if (ctrl) {
-      ctrl.paused = true;
-    } else if (owned.row.status === 'running') {
-      db.prepare("UPDATE translate_jobs SET status = 'paused', phase = 'paused', updated_at = ? WHERE id = ?").run(
-        new Date().toISOString(),
-        owned.row.id
-      );
+    const hadRun = stopActiveJob(owned.row.id, 'pause');
+    if (!hadRun && owned.row.status === 'running') {
+      // The run may be on another server instance: tell it through Cloud SQL.
+      await setCloudJobStopSignal(owned.row.id, 'pause').catch(() => {});
+    }
+    if (hadRun || owned.row.status === 'running') {
+      // Shown as paused right away; the run saves its checkpoint in the background.
+      db.prepare(
+        "UPDATE translate_jobs SET status = 'paused', phase = 'paused', updated_at = ? WHERE id = ? AND status = 'running'"
+      ).run(new Date().toISOString(), owned.row.id);
       persistTranslateJobToCloudBg(owned.row.id);
     }
     const updated = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(owned.row.id) as unknown as TranslateJobRow;
     const checkpoint = await readCheckpointWithCloudHydration(owned.row.id);
-    res.json({ job: serializeJobSummary(updated, checkpoint) });
+    const summary = serializeJobSummary(updated, checkpoint);
+    if (summary.status === 'paused') broadcastJobEvent(owned.row.id, 'paused', summary);
+    res.json({ job: summary });
   });
 
   router.post('/jobs/:jobId/cancel', async (req, res) => {
@@ -4776,19 +4989,22 @@ export function createTranslateRouter(): express.Router {
       res.status(404).json({ error: 'Translation job not found.' });
       return;
     }
-    const ctrl = activeJobControllers.get(owned.row.id);
-    if (ctrl) {
-      ctrl.cancelled = true;
-    } else if (owned.row.status === 'running') {
-      db.prepare("UPDATE translate_jobs SET status = 'cancelled', phase = 'cancelled', updated_at = ? WHERE id = ?").run(
-        new Date().toISOString(),
-        owned.row.id
-      );
+    const hadRun = stopActiveJob(owned.row.id, 'cancel');
+    if (!hadRun && owned.row.status === 'running') {
+      await setCloudJobStopSignal(owned.row.id, 'cancel').catch(() => {});
+    }
+    // Stop also works on a paused job (before, Stop on a paused job did nothing).
+    if (hadRun || owned.row.status === 'running' || owned.row.status === 'paused') {
+      db.prepare(
+        "UPDATE translate_jobs SET status = 'cancelled', phase = 'cancelled', updated_at = ? WHERE id = ? AND status IN ('running', 'paused')"
+      ).run(new Date().toISOString(), owned.row.id);
       persistTranslateJobToCloudBg(owned.row.id);
     }
     const updated = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(owned.row.id) as unknown as TranslateJobRow;
     const checkpoint = await readCheckpointWithCloudHydration(owned.row.id);
-    res.json({ job: serializeJobSummary(updated, checkpoint) });
+    const summary = serializeJobSummary(updated, checkpoint);
+    broadcastJobEvent(owned.row.id, 'cancelled', summary);
+    res.json({ job: summary });
   });
 
   router.delete('/jobs/:jobId', async (req, res) => {
@@ -4797,8 +5013,7 @@ export function createTranslateRouter(): express.Router {
       res.status(404).json({ error: 'Translation job not found.' });
       return;
     }
-    const ctrl = activeJobControllers.get(owned.row.id);
-    if (ctrl) ctrl.cancelled = true;
+    stopActiveJob(owned.row.id, 'cancel');
 
     if (owned.row.b2_file_id && owned.row.b2_file_name) {
       await deleteFileVersionFromB2(owned.row.b2_file_id, owned.row.b2_file_name).catch(() => {});

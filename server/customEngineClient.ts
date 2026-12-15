@@ -10,6 +10,7 @@ import {
   getCustomEngine,
 } from './customEngines.ts';
 import { cleanProviderErrorText, looksLikeEdgeBlock } from './ownKeyRelay.ts';
+import { jobSleep, withJobAbort } from './jobSignal.ts';
 import { egressFetch, hostOfUrl, isEgressRelayConfigured, isHostEdgeBlocked, markHostEdgeBlocked } from './egressRelay.ts';
 
 export class CustomEngineFatalError extends Error {
@@ -101,7 +102,8 @@ export function clearEngineTransientCaches(engineId: string): void {
 }
 
 function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  // Ends at once when the translation job that made this request is paused or stopped.
+  return jobSleep(ms);
 }
 
 export function stripThinkingTags(text: string): string {
@@ -537,7 +539,7 @@ async function callOpenAiCompatible(params: {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: connectAbort.signal,
+      signal: withJobAbort(connectAbort.signal),
     });
   } finally {
     clearTimeout(connectTimeout);
@@ -698,7 +700,7 @@ async function callAnthropic(params: {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: connectAbort.signal,
+      signal: withJobAbort(connectAbort.signal),
     });
   } finally {
     clearTimeout(connectTimeout);
@@ -815,7 +817,7 @@ async function callGeminiCustom(params: {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: connectAbort.signal,
+      signal: withJobAbort(connectAbort.signal),
     });
   } finally {
     clearTimeout(connectTimeout);

@@ -233,7 +233,7 @@ export function IosYouTab({
                 >
                   <span className="flex items-center gap-3 text-[15px] font-medium text-slate-900 dark:text-white">
                     <Sparkles className="w-4 h-4 text-[#21C063]" />
-                    P2P Buddy – Miko
+                    P2P Buddy
                   </span>
                   <span
                     className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${

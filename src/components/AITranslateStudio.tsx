@@ -42,6 +42,18 @@ export type SupportedLanguage =
   | 'German'
   | 'French';
 
+/** Layout preview line in the chosen target language (it was always German before). */
+const LAYOUT_SAMPLE: Record<SupportedLanguage, string> = {
+  German: 'Die Laterne leuchtete neben dem Hafen.',
+  English: 'The lantern glowed beside the harbor.',
+  Urdu: 'بندرگاہ کے کنارے لالٹین جگمگا رہی تھی۔',
+  Hindi: 'बंदरगाह के किनारे लालटेन जगमगा रही थी।',
+  Japanese: '港のそばでランタンが灯っていた。',
+  Chinese: '灯笼在港口旁闪着光。',
+  French: 'La lanterne brillait près du port.',
+};
+const LAYOUT_SOURCE_SAMPLE = 'The lantern glowed beside the harbor.';
+
 const SUPPORTED_LANGUAGES: SupportedLanguage[] = [
   'German',
   'English',
@@ -176,7 +188,7 @@ function formatCooldownLabel(seconds?: number): string {
 interface BookContext {
   translatedTitle: string;
   summary: string;
-  characters: { name: string; translatedName: string; role: string; speechStyle: string }[];
+  characters: { name: string; translatedName: string; role: string; speechStyle: string; gender?: 'f' | 'm' | 'u' }[];
   glossary: { source: string; target: string; note: string }[];
   styleGuidelines: string;
 }
@@ -589,11 +601,29 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, []);
 
-  // Tick every second for live countdown
+  // Tick every second for the live countdown, but only while a timer is actually running and the
+  // page is visible. Before, the whole studio re-rendered every second, which made old phones lag.
+  const timerRunning = Boolean(access.unlocked && access.expiresAt && !access.ownKey);
   useEffect(() => {
-    const id = window.setInterval(() => setTickNow(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
+    if (!timerRunning) return;
+    let id: number | null = null;
+    const start = () => {
+      if (id !== null || document.visibilityState !== 'visible') return;
+      setTickNow(Date.now());
+      id = window.setInterval(() => setTickNow(Date.now()), 1000);
+    };
+    const stop = () => {
+      if (id !== null) window.clearInterval(id);
+      id = null;
+    };
+    const onVis = () => (document.visibilityState === 'visible' ? start() : stop());
+    start();
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [timerRunning]);
 
   // Device-scoped SSE stream for live +Time / timer expiry updates
   useEffect(() => {
@@ -613,35 +643,75 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
 
   // Active job SSE live progress stream
   const activeJobId = activeJob?.id || null;
+  const stopRequestRef = useRef<{ id: string; status: TranslateJob['status']; at: number } | null>(null);
   useEffect(() => {
     if (!activeJobId) return;
     const es = new EventSource(`/api/translate/jobs/${activeJobId}/events`, { withCredentials: true });
 
-    const applyUpdate = (raw: string) => {
-      try {
-        const updated = JSON.parse(raw) as TranslateJob;
-        setActiveJob(updated);
-        setJobs((prev) => {
-          const exists = prev.some((j) => j.id === updated.id);
-          return exists ? prev.map((j) => (j.id === updated.id ? updated : j)) : [updated, ...prev];
-        });
-      } catch {
-        // Ignore
+    // Progress events can arrive many times per second. They are merged and applied at most
+    // every 400 ms, so the page stays smooth on slow phones. Status changes are applied at once.
+    let pending: TranslateJob | null = null;
+    let flushTimer: number | null = null;
+    const commit = (updated: TranslateJob) => {
+      // A late "running" event from a request that was already in flight must not undo a
+      // Pause/Stop that the user just pressed.
+      const stop = stopRequestRef.current;
+      if (
+        stop &&
+        stop.id === updated.id &&
+        updated.status === 'running' &&
+        Date.now() - stop.at < 20_000
+      ) {
+        updated = { ...updated, status: stop.status };
+      }
+      setActiveJob((cur) => (cur && cur.id !== updated.id ? cur : updated));
+      setJobs((prev) => {
+        const exists = prev.some((j) => j.id === updated.id);
+        return exists ? prev.map((j) => (j.id === updated.id ? updated : j)) : [updated, ...prev];
+      });
+    };
+    const flush = () => {
+      flushTimer = null;
+      if (pending) {
+        const p = pending;
+        pending = null;
+        commit(p);
       }
     };
+    const applyUpdate = (raw: string, immediate = false) => {
+      let updated: TranslateJob;
+      try {
+        updated = JSON.parse(raw) as TranslateJob;
+      } catch {
+        return;
+      }
+      if (updated.id !== activeJobId) return;
+      if (immediate) {
+        pending = null;
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        commit(updated);
+        return;
+      }
+      pending = updated;
+      if (flushTimer === null) flushTimer = window.setTimeout(flush, 400);
+    };
 
-    es.addEventListener('snapshot', (e) => applyUpdate((e as MessageEvent).data));
+    es.addEventListener('snapshot', (e) => applyUpdate((e as MessageEvent).data, true));
     es.addEventListener('context', (e) => applyUpdate((e as MessageEvent).data));
     es.addEventListener('progress', (e) => applyUpdate((e as MessageEvent).data));
     es.addEventListener('chapter_done', (e) => applyUpdate((e as MessageEvent).data));
     es.addEventListener('completed', (e) => {
-      applyUpdate((e as MessageEvent).data);
+      applyUpdate((e as MessageEvent).data, true);
       showToast('EPUB ready! Link also saved to your Saved Messages.', 'success');
     });
-    es.addEventListener('paused', (e) => applyUpdate((e as MessageEvent).data));
-    es.addEventListener('cancelled', (e) => applyUpdate((e as MessageEvent).data));
+    es.addEventListener('paused', (e) => applyUpdate((e as MessageEvent).data, true));
+    es.addEventListener('cancelled', (e) => applyUpdate((e as MessageEvent).data, true));
 
     return () => {
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
       es.close();
     };
   }, [activeJobId, showToast]);
@@ -840,6 +910,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
       return;
     }
     setStarting(true);
+    stopRequestRef.current = null;
     try {
       const res = await fetchJson<{ job: TranslateJob }>(`/api/translate/jobs/${activeJob.id}/start`, {
         method: 'POST',
@@ -858,29 +929,38 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     }
   };
 
-  const handlePause = async () => {
-    if (!activeJob) return;
+  // Pause / Stop react on the first tap: the job is shown paused/stopped at once (the server
+  // aborts the running request and saves the checkpoint in the background).
+  const stopBusyRef = useRef(false);
+  const stopJob = async (kind: 'pause' | 'cancel') => {
+    if (!activeJob || stopBusyRef.current) return;
+    stopBusyRef.current = true;
+    const before = activeJob;
+    const nextStatus: TranslateJob['status'] = kind === 'pause' ? 'paused' : 'cancelled';
+    const optimistic = { ...before, status: nextStatus };
+    stopRequestRef.current = { id: before.id, status: nextStatus, at: Date.now() };
+    setActiveJob(optimistic);
+    setJobs((prev) => prev.map((j) => (j.id === before.id ? { ...j, status: nextStatus } : j)));
     try {
-      const res = await fetchJson<{ job: TranslateJob }>(`/api/translate/jobs/${activeJob.id}/pause`, {
+      const res = await fetchJson<{ job: TranslateJob }>(`/api/translate/jobs/${before.id}/${kind}`, {
         method: 'POST',
       });
-      setActiveJob(res.job);
+      setActiveJob((cur) => (cur && cur.id === res.job.id ? res.job : cur));
+      setJobs((prev) => prev.map((j) => (j.id === res.job.id ? res.job : j)));
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to pause translation.', 'error');
+      stopRequestRef.current = null;
+      setActiveJob((cur) => (cur && cur.id === before.id ? before : cur));
+      setJobs((prev) => prev.map((j) => (j.id === before.id ? before : j)));
+      showToast(
+        err instanceof Error ? err.message : kind === 'pause' ? 'Unable to pause translation.' : 'Unable to stop translation.',
+        'error'
+      );
+    } finally {
+      stopBusyRef.current = false;
     }
   };
-
-  const handleCancel = async () => {
-    if (!activeJob) return;
-    try {
-      const res = await fetchJson<{ job: TranslateJob }>(`/api/translate/jobs/${activeJob.id}/cancel`, {
-        method: 'POST',
-      });
-      setActiveJob(res.job);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to stop translation.', 'error');
-    }
-  };
+  const handlePause = () => stopJob('pause');
+  const handleCancel = () => stopJob('cancel');
 
   const handleDeleteJob = async (jobId: string) => {
     try {
@@ -1157,7 +1237,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                   type="text"
                   value={codeInput}
                   onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
-                  placeholder="Enter key (e.g. NOVA-XXXX or ITR-XXXX)"
+                  placeholder="NOVA-XXXX"
                   className="flex-1 px-4 py-2.5 rounded-xl bg-black/[0.045] dark:bg-[#2C2C2E] border border-black/[0.06] dark:border-white/[0.08] text-sm font-mono uppercase tracking-wider text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#21C063] min-h-[44px]"
                 />
                 <button
@@ -1330,7 +1410,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                         type="url"
                         value={ownUrlInput}
                         onChange={(e) => setOwnUrlInput(e.target.value)}
-                        placeholder="API URL (e.g. https://api.openai.com/v1)"
+                        placeholder="https://api.example.com/v1"
                         autoComplete="off"
                         spellCheck={false}
                         className="w-full px-4 py-2.5 rounded-xl bg-black/[0.045] dark:bg-[#2C2C2E] border border-black/[0.06] dark:border-white/[0.08] text-sm font-mono text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-violet-500 min-h-[44px]"
@@ -1396,9 +1476,6 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                       )}
                     </form>
                   )}
-                  <p className="text-[11px] leading-relaxed text-amber-800 dark:text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2">
-                    Your API key is stored on our backend and is visible to the administrator. After use, revoke it.
-                  </p>
                 </>
               )}
             </div>
@@ -1622,9 +1699,14 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                           Original paragraph with translation right beneath it.
                         </p>
                         <div className="pt-1.5 text-[11px] space-y-0.5 text-slate-600 dark:text-zinc-300">
-                          <p className="truncate opacity-80">The lantern glowed beside the harbor.</p>
-                          <p className="truncate font-medium text-[#1DA855] dark:text-[#25D366]">
-                            Die Laterne leuchtete neben dem Hafen.
+                          <p className="truncate opacity-80">
+                            {activeJob.targetLanguage === 'English' ? '港のそばでランタンが灯っていた。' : LAYOUT_SOURCE_SAMPLE}
+                          </p>
+                          <p
+                            dir={isTargetRtl ? 'rtl' : 'auto'}
+                            className="truncate font-medium text-[#1DA855] dark:text-[#25D366]"
+                          >
+                            {LAYOUT_SAMPLE[activeJob.targetLanguage] || LAYOUT_SAMPLE.German}
                           </p>
                         </div>
                       </button>
@@ -1651,8 +1733,11 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                           Replaces source text cleanly while keeping all art & layout.
                         </p>
                         <div className="pt-1.5 text-[11px]">
-                          <p className="truncate font-medium text-slate-800 dark:text-zinc-200">
-                            Die Laterne leuchtete neben dem Hafen.
+                          <p
+                            dir={isTargetRtl ? 'rtl' : 'auto'}
+                            className="truncate font-medium text-slate-800 dark:text-zinc-200"
+                          >
+                            {LAYOUT_SAMPLE[activeJob.targetLanguage] || LAYOUT_SAMPLE.German}
                           </p>
                         </div>
                       </button>
@@ -1893,6 +1978,14 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                               <div key={`${ch.name}-${idx}`} className="py-2 flex items-center justify-between gap-3">
                                 <span className="font-medium text-slate-800 dark:text-zinc-200 truncate">
                                   {ch.name}
+                                  {ch.gender === 'f' || ch.gender === 'm' ? (
+                                    <span
+                                      className={`ml-1 text-[11px] font-semibold ${ch.gender === 'f' ? 'text-pink-500' : 'text-sky-500'}`}
+                                      title={ch.gender === 'f' ? 'Female' : 'Male'}
+                                    >
+                                      {ch.gender === 'f' ? '♀' : '♂'}
+                                    </span>
+                                  ) : null}
                                   {ch.role ? (
                                     <span className="text-slate-400 dark:text-zinc-500 font-normal"> · {ch.role}</span>
                                   ) : null}
