@@ -636,12 +636,27 @@ export async function loadMateAvatar(url: string): Promise<MateAvatar> {
         ['footR', ['shinR']],
       ];
       let flat = false;
+      // Control bones a limb used to hang from (e.g. Blender "forearmIK.L" holding "hand.L").
+      const leftBehind: Array<[THREE.Object3D, THREE.Object3D]> = [];
       for (const [slot, parents] of parentOf) {
         const b = H(slot);
         const par = parents.map(H).find((x): x is THREE.Object3D => Boolean(x));
         if (b && par && !isAncestor(par, b) && !isAncestor(b, par)) {
+          const old = b.parent;
           par.attach(b);
           flat = true;
+          if (old && boneSet.has(old)) leftBehind.push([old, par]);
+        }
+      }
+      // Such a control bone often also skins part of the mesh (sleeve cuff at the wrist). It is not
+      // animated by the humanoid clips, so it must follow the limb or those vertices stay behind as
+      // long spikes. Only bones that no longer hold any humanoid bone are moved.
+      {
+        const humansNow = Array.from(slotNode.values());
+        for (const [old, par] of leftBehind) {
+          if (humansNow.includes(old) || humansNow.some((h) => isAncestor(old, h))) continue;
+          if (isAncestor(par, old)) continue;
+          par.attach(old);
         }
       }
       if (flat) {
@@ -706,9 +721,13 @@ export async function loadMateAvatar(url: string): Promise<MateAvatar> {
     const la = node('upperArmL');
     const ra = node('upperArmR');
     if (la && ra) {
-      const lx = la.getWorldPosition(new THREE.Vector3()).x;
-      const rx = ra.getWorldPosition(new THREE.Vector3()).x;
-      if (lx < rx) modelScene.rotation.y += Math.PI;
+      const lp = la.getWorldPosition(new THREE.Vector3());
+      const rp = ra.getWorldPosition(new THREE.Vector3());
+      const dx = lp.x - rp.x;
+      const dz = lp.z - rp.z;
+      // Model saved facing sideways (shoulders along Z): turn it so the left arm points to +X.
+      if (Math.abs(dz) > Math.abs(dx)) modelScene.rotation.y += Math.atan2(dz, dx);
+      else if (lp.x < rp.x) modelScene.rotation.y += Math.PI;
       holder.updateMatrixWorld(true);
     }
 

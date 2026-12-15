@@ -115,6 +115,30 @@ function detectRigifySpine(bones: RigBoneInput[]): Partial<Record<RigSlot, strin
   };
 }
 
+/**
+ * Blender metarig names without the DEF- prefix (e.g. Sketchfab exports: "spine_209",
+ * "spine.001_166" … "spine.006_75"): "spine" is the hips and "spine.006" (or .005) is the head,
+ * so there is no bone called "head" or "neck". Only used when no head was found otherwise.
+ */
+function detectMetarigSpine(bones: RigBoneInput[]): Partial<Record<RigSlot, string>> | null {
+  const byName = new Map<string, string>();
+  bones.forEach((b) => {
+    const k = b.rawName.toLowerCase().replace(/^def-/, '').replace(/_\d+$/, '');
+    if (!byName.has(k)) byName.set(k, b.rawName);
+  });
+  const g = (k: string) => byName.get(k);
+  const head = g('spine.006') || g('spine.005');
+  if (!g('spine') || !g('spine.001') || !g('spine.004') || !head) return null;
+  return {
+    hip: g('spine'),
+    spineLow: g('spine.001'),
+    spineMid: g('spine.002'),
+    chest: g('spine.003'),
+    neck: g('spine.004'),
+    head,
+  };
+}
+
 export function detectHumanoidRig(bones: RigBoneInput[]): DetectedRig | null {
   const used = new Set<string>();
   const slots: Partial<Record<RigSlot, string>> = {};
@@ -156,6 +180,15 @@ export function detectHumanoidRig(bones: RigBoneInput[]): DetectedRig | null {
     slots[`thigh${side}`] = pick(bones, M.thigh, side, used);
     slots[`shin${side}`] = pick(bones, M.shin, side, used);
     slots[`foot${side}`] = pick(bones, M.foot, side, used);
+  }
+
+  if (!slots.head) {
+    const meta = detectMetarigSpine(bones);
+    if (meta) {
+      (['hip', 'spineLow', 'spineMid', 'chest', 'neck', 'head'] as RigSlot[]).forEach((k) => {
+        if (meta[k]) slots[k] = meta[k];
+      });
+    }
   }
 
   const required: RigSlot[] = ['hip', 'head', 'upperArmL', 'upperArmR', 'forearmL', 'forearmR', 'thighL', 'thighR', 'shinL', 'shinR'];
