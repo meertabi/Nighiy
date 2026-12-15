@@ -4,6 +4,7 @@ import { db } from './db.ts';
 import { persistPlatformSettingKeyToCloudBg } from './cloudSync.ts';
 import { getDefaultTranslationPrompt, getDefaultGlossaryPrompt } from './translateEngineConfig.ts';
 import { EDGE_BLOCK_HINT, cleanProviderErrorText, looksLikeEdgeBlock } from './ownKeyRelay.ts';
+import { egressFetch, hostOfUrl, isEgressRelayConfigured, markHostEdgeBlocked } from './egressRelay.ts';
 
 export type CustomProviderType = 'openai_compatible' | 'anthropic' | 'gemini';
 
@@ -454,6 +455,11 @@ export async function discoverModelsForProvider(params: {
     const errText = await resp.text().catch(() => '');
     const contentType = resp.headers.get('content-type') || '';
     if (looksLikeEdgeBlock(resp.status, errText, contentType)) {
+      // Admin engines: providers that block our server are retried through the outbound relay.
+      if (!params.fetchImpl && isEgressRelayConfigured()) {
+        markHostEdgeBlocked(hostOfUrl(modelsUrl));
+        return discoverModelsForProvider({ ...params, fetchImpl: (u, i) => egressFetch(u, i), timeoutMs: 30_000 });
+      }
       throw new ModelDiscoveryError(`${EDGE_BLOCK_HINT} (HTTP ${resp.status}).`, {
         edgeBlocked: true,
         status: resp.status,

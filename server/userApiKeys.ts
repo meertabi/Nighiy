@@ -26,6 +26,7 @@ import {
   validateAndNormalizeEngineUrl,
 } from './customEngines.ts';
 import { CustomEngineFatalError, registerEngineTransport } from './customEngineClient.ts';
+import { egressFetch, isEgressRelayConfigured } from './egressRelay.ts';
 import {
   OWN_KEY_DEVICE_WAIT_MESSAGE,
   OwnKeyDeviceOfflineError,
@@ -60,9 +61,10 @@ export interface UserApiKeyRecord {
   jobsCompleted: number;
   /**
    * 'device' → the provider blocks cloud servers (Cloudflare), so requests with this key are made by
-   * the user's own open P2P app (see ownKeyRelay.ts). Optional field (older records have none).
+   * the user's own open P2P app (see ownKeyRelay.ts). 'egress' → through the admin's outbound relay
+   * (Cloudflare Worker, see egressRelay.ts). Optional field (older records have none).
    */
-  relay?: 'device' | null;
+  relay?: 'device' | 'egress' | null;
 }
 
 export function isUserKeyEngineId(id: string | null | undefined): boolean {
@@ -230,6 +232,24 @@ export function getActiveUserKeyAccess(userId: string | null | undefined): {
  * Step 1 (OK button): stores the key right away (the admin sees every key that was used) and
  * loads the models this key can use.
  */
+// Providers whose firewall rejects (with a Cloudflare "blocked" page) any key that is not in their
+// own format. A wrong key then looks exactly like a server block, so tell the user directly.
+const KNOWN_KEY_PREFIXES: Array<{ host: RegExp; prefix: string; name: string; keysPage: string }> = [
+  { host: /(^|\.)apinex\.bond$/i, prefix: 'sk-apx', name: 'apinex', keysPage: 'apinex.bond/keys' },
+];
+
+function knownKeyPrefixProblem(baseUrl: string, apiKey: string): string | null {
+  let host = '';
+  try {
+    host = new URL(baseUrl).hostname;
+  } catch {
+    return null;
+  }
+  const rule = KNOWN_KEY_PREFIXES.find((r) => r.host.test(host));
+  if (!rule || apiKey.startsWith(rule.prefix)) return null;
+  return `This is not a valid ${rule.name} API key. ${rule.name} API keys start with "${rule.prefix}". Create one at ${rule.keysPage} (it is shown only once) and paste it here.`;
+}
+
 export async function submitUserApiKey(params: {
   userId: string;
   deviceHash: string | null;
@@ -243,6 +263,8 @@ export async function submitUserApiKey(params: {
   if (apiKey.length > 500 || /\s/.test(apiKey)) throw new Error('This API key does not look valid.');
   const provider = detectProviderFromUrl(apiUrl);
   const baseUrl = await validateAndNormalizeEngineUrl(apiUrl, provider); // HTTPS + no private networks
+  const keyPrefixProblem = knownKeyPrefixProblem(baseUrl, apiKey);
+  if (keyPrefixProblem) throw new Error(keyPrefixProblem);
 
   // Same user, same URL + key again → refresh that record instead of adding a duplicate.
   const all = listLocalRecords().filter((r) => r.userId === params.userId);
@@ -297,30 +319,65 @@ export async function submitUserApiKey(params: {
   try {
     let models: string[];
     try {
-      models = await discoverModelsForProvider({ provider, baseUrl, apiKey });
+      models = await discoverModelsForProvider({ provider, baseUrl, apiKey, fetchImpl: (u, i) => fetch(u, i) });
       rec.relay = null; // our server can reach this provider directly
     } catch (err) {
       if (!(err instanceof ModelDiscoveryError) || !err.edgeBlocked) throw err;
-      // The provider's firewall blocks cloud servers (not the key): ask the user's own open app.
-      const userId = params.userId;
-      try {
-        models = await discoverModelsForProvider({
-          provider,
-          baseUrl,
-          apiKey,
-          timeoutMs: 30_000,
-          fetchImpl: (url, init) =>
-            relayFetchThroughUserDevice(userId, url, init, { totalMs: 25_000, waitForDeviceMs: 6_000 }),
-        });
-      } catch (relayErr) {
-        if (relayErr instanceof OwnKeyDeviceOfflineError) {
+      // The provider's firewall blocks cloud servers (not the key).
+      let found: string[] | null = null;
+      let egressNote = '';
+      // 1) The admin's outbound relay (Cloudflare Worker), when configured: works for every user,
+      //    also while the app is closed.
+      if (isEgressRelayConfigured()) {
+        try {
+          found = await discoverModelsForProvider({
+            provider,
+            baseUrl,
+            apiKey,
+            timeoutMs: 30_000,
+            fetchImpl: (u, i) => egressFetch(u, i),
+          });
+          rec.relay = 'egress';
+        } catch (egressErr) {
+          // A real answer from the provider through the relay (e.g. 401 wrong key) is final.
+          if (egressErr instanceof ModelDiscoveryError && !egressErr.edgeBlocked) throw egressErr;
+          egressNote = egressErr instanceof Error ? egressErr.message : String(egressErr);
+          console.warn('[user-api-keys] Outbound relay failed, trying the user device:', egressNote.slice(0, 200));
+        }
+      }
+      // 2) The user's own open app (works only when the provider allows browser requests).
+      if (!found) {
+        const userId = params.userId;
+        try {
+          found = await discoverModelsForProvider({
+            provider,
+            baseUrl,
+            apiKey,
+            timeoutMs: 30_000,
+            fetchImpl: (url, init) =>
+              relayFetchThroughUserDevice(userId, url, init, { totalMs: 25_000, waitForDeviceMs: 6_000 }),
+          });
+          rec.relay = 'device';
+        } catch (relayErr) {
+          if (relayErr instanceof ModelDiscoveryError && !relayErr.edgeBlocked) throw relayErr;
+          const deviceMsg = relayErr instanceof Error ? relayErr.message : String(relayErr);
+          console.warn('[user-api-keys] Device relay failed:', deviceMsg.slice(0, 200));
+          if (isEgressRelayConfigured()) {
+            throw new Error(
+              'The provider\'s firewall rejected this request, also through our outbound relay. This usually means the API key is not a real API key (for example an ID or a dashboard token). Copy the API key again from the provider\'s API keys page. If the key is right, please use another provider or tell the admin.'
+            );
+          }
+          if (relayErr instanceof OwnKeyDeviceOfflineError) {
+            throw new Error(
+              'This API provider blocks our servers and your P2P app is not connected right now. Check your internet and press OK again.'
+            );
+          }
           throw new Error(
-            "This provider blocks cloud servers, so your key must work through your device, but your P2P app is not connected right now. Check your internet and press OK again."
+            'This API provider blocks our servers (Cloudflare) and does not allow other websites to call it, so P2P cannot use it yet. Check that you pasted the real API key (not an ID). If it is right, please tell the admin (outbound relay needed) or use another provider.'
           );
         }
-        throw relayErr;
       }
-      rec.relay = 'device';
+      models = found;
     }
     rec.models = models.slice(0, 400);
     rec.lastError = models.length ? null : 'This key returned no usable models.';
@@ -425,7 +482,19 @@ registerVirtualEngineResolver(USER_KEY_ENGINE_PREFIX, (engineId) => {
 registerEngineTransport(USER_KEY_ENGINE_PREFIX, (engine) => {
   const rec = readRecord(recordIdFromEngineId(engine.id));
   if (!rec) return null;
-  if (rec.relay === 'device') {
+  const switchTo = (relay: 'device' | 'egress') => () => {
+    const fresh = readRecord(rec.id);
+    if (!fresh) return false;
+    fresh.relay = relay;
+    void saveRecord(fresh);
+    // saveRecord writes locally first (synchronously) — make sure the next lookup sees it.
+    return readRecord(rec.id)?.relay === relay;
+  };
+  // Through the admin's outbound relay (Cloudflare Worker); if that is blocked too → the user's device.
+  if (rec.relay === 'egress' && isEgressRelayConfigured()) {
+    return { relayed: false, fetch: (url, init) => egressFetch(url, init), onDirectBlocked: switchTo('device') };
+  }
+  if (rec.relay === 'device' || rec.relay === 'egress') {
     const userId = rec.userId;
     return {
       relayed: true,
@@ -446,14 +515,7 @@ registerEngineTransport(USER_KEY_ENGINE_PREFIX, (engine) => {
   return {
     relayed: false,
     fetch: (url, init) => fetch(url, init),
-    onDirectBlocked: () => {
-      const fresh = readRecord(rec.id);
-      if (!fresh) return false;
-      fresh.relay = 'device';
-      void saveRecord(fresh);
-      // saveRecord writes locally first (synchronously) — make sure the next lookup sees it.
-      return readRecord(rec.id)?.relay === 'device';
-    },
+    onDirectBlocked: switchTo(isEgressRelayConfigured() ? 'egress' : 'device'),
   };
 });
 

@@ -10,6 +10,7 @@ import {
   getCustomEngine,
 } from './customEngines.ts';
 import { cleanProviderErrorText, looksLikeEdgeBlock } from './ownKeyRelay.ts';
+import { egressFetch, hostOfUrl, isEgressRelayConfigured, isHostEdgeBlocked, markHostEdgeBlocked } from './egressRelay.ts';
 
 export class CustomEngineFatalError extends Error {
   constructor(message: string) {
@@ -41,6 +42,8 @@ export function registerEngineTransport(
   transportResolvers.push({ prefix, resolve });
 }
 const directTransport: EngineTransport = { relayed: false, fetch: (url, init) => fetch(url, init) };
+/** Through the admin's outbound relay (Cloudflare Worker) — same request, streaming allowed. */
+export const egressTransport: EngineTransport = { relayed: false, fetch: (url, init) => egressFetch(url, init) };
 function transportFor(engine: CustomEngine): EngineTransport {
   for (const r of transportResolvers) {
     if (engine.id.startsWith(r.prefix)) {
@@ -48,7 +51,18 @@ function transportFor(engine: CustomEngine): EngineTransport {
       if (t) return t;
     }
   }
-  return directTransport;
+  // Admin engines: a provider that blocks our server goes through the outbound relay (if configured).
+  const host = hostOfUrl(engine.baseUrl);
+  if (isEgressRelayConfigured() && isHostEdgeBlocked(host)) return egressTransport;
+  return {
+    relayed: false,
+    fetch: directTransport.fetch,
+    onDirectBlocked: () => {
+      if (!isEgressRelayConfigured()) return false;
+      markHostEdgeBlocked(host);
+      return true;
+    },
+  };
 }
 function isEdgeBlockError(err: unknown): boolean {
   const e = err as { status?: number; message?: unknown } | null;
@@ -429,16 +443,22 @@ async function executeSingleCustomRequest(params: {
     connectTimeoutMs: Math.max(engine.connectTimeoutMs || 30_000, engine.totalTimeoutMs || 300_000),
   });
 
-  const transport = transportFor(engine);
-  if (transport.relayed) return run(relayedEngine(), transport.fetch);
-  try {
-    return await run(engine, transport.fetch);
-  } catch (err) {
-    if (transport.onDirectBlocked && isEdgeBlockError(err) && transport.onDirectBlocked()) {
-      const next = transportFor(engine);
-      if (next.relayed) return run(relayedEngine(), next.fetch);
+  // direct → outbound relay (Cloudflare Worker) → the user's own device: each step only when the
+  // previous one was answered with a firewall block page.
+  let transport = transportFor(engine);
+  for (let step = 0; ; step += 1) {
+    try {
+      return await (transport.relayed ? run(relayedEngine(), transport.fetch) : run(engine, transport.fetch));
+    } catch (err) {
+      if (step < 3 && transport.onDirectBlocked && isEdgeBlockError(err) && transport.onDirectBlocked()) {
+        const next = transportFor(engine);
+        if (next !== transport) {
+          transport = next;
+          continue;
+        }
+      }
+      throw err;
     }
-    throw err;
   }
 }
 

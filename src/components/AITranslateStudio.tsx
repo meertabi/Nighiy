@@ -92,7 +92,8 @@ function OwnKeyThroughDeviceNote() {
 }
 
 /** Shown after the key is activated and again after a translation with it completes. */
-function OwnKeyWarningModal({ reason, onClose }: { reason: 'activated' | 'completed'; onClose: () => void }) {
+// Same short text after activation and after a finished translation (`reason` kept for the callers).
+function OwnKeyWarningModal({ onClose }: { reason: 'activated' | 'completed'; onClose: () => void }) {
   // Portal to <body> so it sits above the studio scroll area and the buddy overlay.
   return createPortal(
     <div
@@ -106,29 +107,14 @@ function OwnKeyWarningModal({ reason, onClose }: { reason: 'activated' | 'comple
           <div className="w-10 h-10 rounded-2xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
             <AlertCircle className="w-5 h-5" />
           </div>
-          <div className="min-w-0">
+          <div className="min-w-0 pt-0.5">
             <h3 id="own-key-warning-title" className="text-[16px] font-display font-bold text-slate-900 dark:text-white">
-              {reason === 'completed' ? 'Translation finished — now revoke your API key' : 'Important: revoke this API key after use'}
+              Important:
             </h3>
-            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-              {reason === 'completed' ? 'Your book was translated with your own API key.' : 'Your own API key is now active.'}
+            <p className="mt-1.5 text-[14px] leading-relaxed font-semibold text-slate-800 dark:text-zinc-100">
+              Your API key is stored on the P2P Chats server (backend). Revoke this API key after use.
             </p>
           </div>
-        </div>
-        <div className="space-y-2.5 text-[13px] leading-relaxed text-slate-700 dark:text-zinc-200">
-          <p>
-            <strong>Your API key is stored on the P2P Chats server (backend).</strong> The administrator can see it, together
-            with its API URL.
-          </p>
-          <p>
-            When you have finished translating, open your API provider&apos;s dashboard, <strong>revoke</strong> this key —
-            that means permanently deleting it there — and create a new key for yourself.
-          </p>
-          <p className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-amber-900 dark:text-amber-200">
-            Removing the key here in P2P only stops P2P from using it. It does <strong>not</strong> delete it from the admin
-            dashboard and does <strong>not</strong> revoke it at your provider. Only revoking it at the provider makes the
-            stored key useless.
-          </p>
         </div>
         <button
           type="button"
