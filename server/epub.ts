@@ -1,7 +1,10 @@
 import path from 'node:path';
 import JSZip from 'jszip';
 
-export const MAX_EPUB_BYTES = 50 * 1024 * 1024; // 50 MB
+// Cloud Run rejects request bodies over 32 MiB (HTTP 413 from Google's front end), so a bigger
+// EPUB can never reach the server. Keep the app limit just under it (multipart overhead included).
+export const MAX_EPUB_MB = 32;
+export const MAX_EPUB_BYTES = MAX_EPUB_MB * 1000 * 1000;
 
 export const SUPPORTED_LANGUAGES = [
   'English',
@@ -522,7 +525,7 @@ export async function parseEpubBuffer(buffer: Buffer): Promise<ParsedEpubPackage
     throw new Error('Uploaded file is empty or too small to be a valid EPUB archive.');
   }
   if (buffer.length > MAX_EPUB_BYTES) {
-    throw new Error('EPUB file exceeds the 50 MB maximum size limit.');
+    throw new Error(`EPUB file exceeds the ${MAX_EPUB_MB} MB maximum size limit.`);
   }
   if (buffer[0] !== 0x50 || buffer[1] !== 0x4b) {
     throw new Error('Invalid file format. Only valid .epub archives are supported.');

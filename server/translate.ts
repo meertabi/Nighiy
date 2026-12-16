@@ -56,6 +56,7 @@ import {
   buildSampleJapaneseNovelEpub,
   exportTranslatedEpub,
   MAX_EPUB_BYTES,
+  MAX_EPUB_MB,
   parseEpubBuffer,
   sanitizeTranslatedInlineHtml,
   stripRubyFurigana,
@@ -4107,12 +4108,16 @@ const uploadEpubMiddleware = multer({
   fileFilter: (_req, file, cb) => {
     const nameLower = (file.originalname || '').toLowerCase();
     if (!nameLower.endsWith('.epub')) {
-      cb(new Error('Only .epub files are supported (max 50 MB).'));
+      cb(new Error(`Only .epub files are supported (max ${MAX_EPUB_MB} MB).`));
       return;
     }
     cb(null, true);
   },
 });
+
+/** New uploads whose small cloud copy (row + checkpoint) may still be in flight; see createJobFromEpubBuffer. */
+const pendingNewJobCloudSync = new Map<string, Promise<void>>();
+const NEW_JOB_CLOUD_WAIT_MS = 4_000;
 
 async function createJobFromEpubBuffer(params: {
   ownerHash: string;
@@ -4192,17 +4197,38 @@ async function createJobFromEpubBuffer(params: {
   const row = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(jobId) as unknown as TranslateJobRow;
 
   if (isCloudSqlActive()) {
-    await persistTranslateJobToCloud(jobId).catch((err) => {
-      console.warn('[cloudsql-sync] persist new translate job warning:', err instanceof Error ? err.message : err);
+    // Cloud copy of a new upload. Writing the whole EPUB as base64 into Cloud SQL took 35-115 s
+    // on production for 12-30 MB books and the upload request (and the user's spinner) waited for
+    // it. Now: step A (job row + checkpoint + cover, small) is awaited for at most a few seconds;
+    // step B (the original EPUB, big) always runs in the background after step A. Step B never
+    // touches checkpointJson, so it cannot overwrite newer progress written by a started job.
+    const stepA = (async () => {
+      await persistTranslateJobToCloud(jobId).catch((err) => {
+        console.warn('[cloudsql-sync] persist new translate job warning:', err instanceof Error ? err.message : err);
+      });
+      await persistTranslateJobFilesToCloud(jobId, {
+        checkpointJson: JSON.stringify(checkpoint),
+        coverBin: parsed.coverData || undefined,
+        coverMime: parsed.coverMime || undefined,
+      }).catch((err) => {
+        console.warn('[cloudsql-sync] persist new translate checkpoint warning:', err instanceof Error ? err.message : err);
+      });
+    })();
+    const tracked = stepA.finally(() => {
+      if (pendingNewJobCloudSync.get(jobId) === tracked) pendingNewJobCloudSync.delete(jobId);
     });
-    await persistTranslateJobFilesToCloud(jobId, {
-      originalEpub: params.buffer,
-      checkpointJson: JSON.stringify(checkpoint),
-      coverBin: parsed.coverData || undefined,
-      coverMime: parsed.coverMime || undefined,
-    }).catch((err) => {
-      console.warn('[cloudsql-sync] persist new translate files warning:', err instanceof Error ? err.message : err);
-    });
+    pendingNewJobCloudSync.set(jobId, tracked);
+    const originalEpub = params.buffer;
+    const t0 = Date.now();
+    void stepA
+      .then(() => persistTranslateJobFilesToCloud(jobId, { originalEpub }))
+      .then(() => {
+        console.log(`[cloudsql-sync] original EPUB for ${jobId} saved in background (${Math.round((Date.now() - t0) / 1000)} s)`);
+      })
+      .catch((err) => {
+        console.warn('[cloudsql-sync] persist new translate EPUB warning:', err instanceof Error ? err.message : err);
+      });
+    await Promise.race([stepA, new Promise<void>((resolve) => setTimeout(resolve, NEW_JOB_CLOUD_WAIT_MS))]);
   }
 
   return serializeJobSummary(row, checkpoint);
@@ -4593,7 +4619,7 @@ export function createTranslateRouter(): express.Router {
       if (err) {
         const msg =
           err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE'
-            ? 'File exceeds the 50 MB maximum EPUB limit.'
+            ? `File exceeds the ${MAX_EPUB_MB} MB maximum EPUB limit.`
             : err instanceof Error
               ? err.message
               : 'EPUB upload failed.';
@@ -4923,6 +4949,10 @@ export function createTranslateRouter(): express.Router {
     if (!owned) {
       res.status(404).json({ error: 'Translation job not found.' });
       return;
+    }
+    const pendingCloud = pendingNewJobCloudSync.get(owned.row.id);
+    if (pendingCloud) {
+      await Promise.race([pendingCloud, new Promise<void>((resolve) => setTimeout(resolve, 15_000))]);
     }
 
     const nextOwnerUserId = owned.row.owner_user_id || owned.userId || null;

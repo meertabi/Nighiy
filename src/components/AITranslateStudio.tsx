@@ -352,7 +352,54 @@ async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> 
   return (await res.json()) as T;
 }
 
-const MAX_EPUB_SIZE = 50 * 1024 * 1024;
+// Must match MAX_EPUB_BYTES on the server. Cloud Run refuses bodies over 32 MiB (HTTP 413).
+const MAX_EPUB_MB = 32;
+const MAX_EPUB_SIZE = MAX_EPUB_MB * 1000 * 1000;
+// Slow mobile uploads can take minutes; never leave the user with an endless spinner.
+const EPUB_UPLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** EPUB upload with real progress (XHR) and a hard timeout. Same auth headers as fetchJson. */
+function uploadEpubWithProgress(file: File, onProgress: (pct: number) => void): Promise<{ job: TranslateJob }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/translate/upload');
+    xhr.withCredentials = true;
+    xhr.timeout = EPUB_UPLOAD_TIMEOUT_MS;
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    const token = getAuthToken();
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) onProgress(Math.min(100, Math.round((e.loaded / e.total) * 100)));
+    };
+    xhr.upload.onload = () => onProgress(100);
+    xhr.onload = () => {
+      let data: { job?: TranslateJob; error?: string } | null = null;
+      try {
+        data = JSON.parse(xhr.responseText || 'null');
+      } catch {
+        data = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && data?.job) {
+        resolve({ job: data.job });
+        return;
+      }
+      let msg = data?.error || `Upload failed (${xhr.status || 'network'}). Please try again.`;
+      if (xhr.status === 413) msg = `This EPUB is too large. The maximum is ${MAX_EPUB_MB} MB.`;
+      if (xhr.status === 429) {
+        msg = data?.error || 'Too many requests. Please wait a moment and try again.';
+        notifyRateLimited(parseRetryAfterHeader(xhr.getResponseHeader('Retry-After')), msg);
+      }
+      reject(new Error(msg));
+    };
+    xhr.onerror = () => reject(new Error('Upload failed. Please check your internet connection and try again.'));
+    xhr.ontimeout = () =>
+      reject(new Error('Upload is taking too long. Please check your connection and try again.'));
+    xhr.onabort = () => reject(new Error('Upload cancelled.'));
+    const form = new FormData();
+    form.append('epub', file);
+    xhr.send(form);
+  });
+}
 
 interface AITranslateStudioProps {
   onScrollChange?: (scrolled: boolean) => void;
@@ -387,6 +434,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
   const [activeJob, setActiveJob] = useState<TranslateJob | null>(null);
   const [loadingJobs, setLoadingJobs] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [loadingSample, setLoadingSample] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -832,17 +880,13 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
       return;
     }
     if (file.size > MAX_EPUB_SIZE) {
-      showToast('EPUB file exceeds the 50 MB size limit.', 'error');
+      showToast(`EPUB file exceeds the ${MAX_EPUB_MB} MB size limit.`, 'error');
       return;
     }
     setUploading(true);
+    setUploadPct(0);
     try {
-      const form = new FormData();
-      form.append('epub', file);
-      const res = await fetchJson<{ job: TranslateJob }>('/api/translate/upload', {
-        method: 'POST',
-        body: form,
-      });
+      const res = await uploadEpubWithProgress(file, setUploadPct);
       setActiveJob(res.job);
       setJobs((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
       showToast(`Parsed "${res.job.title}" (${res.job.totalChapters} chapters).`, 'success');
@@ -850,6 +894,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
       showToast(err instanceof Error ? err.message : 'Failed to parse EPUB archive.', 'error');
     } finally {
       setUploading(false);
+      setUploadPct(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
@@ -1529,7 +1574,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                       Add EPUB Book
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-zinc-400">
-                      Drop a <span className="font-mono">.epub</span> up to 50 MB · Keeps covers, art & formatting
+                      Drop a <span className="font-mono">.epub</span> up to {MAX_EPUB_MB} MB · Keeps covers, art & formatting
                     </p>
                   </div>
                 </div>
@@ -1542,7 +1587,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                     className="px-4 py-2 rounded-full bg-[#21C063] hover:bg-[#1bb059] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px] active:scale-97 transition-all"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    {uploading ? 'Parsing...' : 'Select .epub'}
+                    {uploading ? (uploadPct !== null && uploadPct < 100 ? `Uploading ${uploadPct}%` : 'Parsing...') : 'Select .epub'}
                   </button>
 
                   <button
