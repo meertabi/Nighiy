@@ -18,11 +18,30 @@ import {
 } from './auth.ts';
 import { getPlatformConfig } from './config.ts';
 import {
+  cancelB2LargeFile,
   deleteFileVersionFromB2,
   downloadFileFromB2ById,
+  findB2FileByName,
+  finishB2LargeFile,
   isB2Configured,
+  listB2UnfinishedLargeFiles,
+  startB2LargeFile,
+  uploadB2LargeFilePart,
   uploadBufferToB2,
 } from './b2.ts';
+import {
+  decodeDevicePayload,
+  DEVICE_EPUB_MAX_BYTES,
+  DEVICE_EPUB_MAX_MB,
+  DEVICE_PART_BYTES,
+  DEVICE_PAYLOAD_MAX_BYTES,
+  DEVICE_WHOLE_MAX_BYTES,
+  DevicePayloadError,
+  deviceUploadPartLength,
+  deviceUploadTotalParts,
+  validateDeviceBook,
+  type DeviceOriginalInfo,
+} from './deviceEpub.ts';
 import { sendBufferWithoutLargeLength, streamFileWithoutLargeLength } from './httpLimits.ts';
 import { sendPushNotificationToUser } from './push.ts';
 import { rememberFactDirect } from './gbrain.ts';
@@ -282,6 +301,8 @@ interface CheckpointFile {
   chapters: EpubChapter[];
   bookContext: BookContext;
   contextReady: boolean;
+  /** Round 33: set when the book was parsed on the user's device; the original EPUB is uploaded to B2 by the device. */
+  deviceOriginal?: DeviceOriginalInfo;
 }
 
 export const TRANSLATE_DIR = path.resolve(DATA_DIR, 'translate');
@@ -860,6 +881,9 @@ function serializeJobSummary(row: TranslateJobRow, checkpoint?: CheckpointFile |
     },
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    deviceOriginal: checkpoint?.deviceOriginal
+      ? { size: checkpoint.deviceOriginal.size, sha256: checkpoint.deviceOriginal.sha256 }
+      : undefined,
     chapters: checkpoint
       ? checkpoint.chapters.map((c) => ({
           index: c.index,
@@ -3530,8 +3554,13 @@ async function runTranslationJob(
       throw new Error('No readable text paragraphs were found in this EPUB file. The archive may be image-only, DRM-protected, or empty.');
     }
 
+    // Every paragraph already has a result (e.g. the run only waited for the original EPUB from the
+    // user's device): no AI call is needed, so go straight to packaging even if access has expired.
+    const alreadyTranslated =
+      checkpoint.contextReady && checkpoint.chapters.every((ch) => ch.segments.every((s) => s.translatedHtml !== null));
+
     const activeAccess = getDeviceActiveAccess(row.owner_device_hash, row.owner_user_id);
-    if (!activeAccess.unlocked || !activeAccess.tier) {
+    if ((!activeAccess.unlocked || !activeAccess.tier) && !(alreadyTranslated && row.engine_tier)) {
       const updated = persistJobProgressToDb(jobId, checkpoint, {
         status: 'paused',
         phase: 'paused',
@@ -3542,7 +3571,7 @@ async function runTranslationJob(
       return;
     }
 
-    const tier: EngineTier = activeAccess.tier;
+    const tier: EngineTier = (activeAccess.tier || row.engine_tier) as EngineTier;
     const targetLanguage = (SUPPORTED_LANGUAGES.includes(row.target_language as SupportedLanguage)
       ? row.target_language
       : 'German') as SupportedLanguage;
@@ -3551,7 +3580,7 @@ async function runTranslationJob(
     const mode: TranslationMode = row.mode === 'only' ? 'only' : 'bilingual';
 
     // Pass 1: Book Context if not yet built
-    if (!checkpoint.contextReady) {
+    if (!checkpoint.contextReady && !alreadyTranslated) {
       const ctxRow = persistJobProgressToDb(jobId, checkpoint, {
         status: 'running',
         phase: 'context',
@@ -3600,7 +3629,9 @@ async function runTranslationJob(
     }
 
     // Pass 2: Strictly isolated JSON batch pipeline for 'poop' or custom engines
-    if (isJsonPipelineTier(tier)) {
+    if (alreadyTranslated) {
+      // Nothing left to translate.
+    } else if (isJsonPipelineTier(tier)) {
       const runtime = getJsonRuntime(tier);
       await runJsonBatchTranslation({
         jobId,
@@ -3765,10 +3796,24 @@ async function runTranslationJob(
     });
     broadcastJobEvent(jobId, 'progress', serializeJobSummary(packagingRow, checkpoint));
 
-    if (!fs.existsSync(origPath)) {
-      await hydrateTranslateJobFilesFromCloud(jobId, { includeOriginal: true });
+    let origBuf: Buffer;
+    if (checkpoint.deviceOriginal && !fs.existsSync(origPath)) {
+      // Round 33: the original EPUB comes from the user's device through Backblaze B2.
+      const fromDevice = await waitForDeviceOriginal(jobId, checkpoint, controller);
+      if (!fromDevice) return; // paused while waiting; status already saved
+      origBuf = fromDevice;
+      const resumedRow = persistJobProgressToDb(jobId, checkpoint, {
+        status: 'running',
+        phase: 'packaging',
+        errorMessage: null,
+      });
+      broadcastJobEvent(jobId, 'progress', serializeJobSummary(resumedRow, checkpoint));
+    } else {
+      if (!fs.existsSync(origPath)) {
+        await hydrateTranslateJobFilesFromCloud(jobId, { includeOriginal: true });
+      }
+      origBuf = fs.readFileSync(origPath);
     }
-    const origBuf = fs.readFileSync(origPath);
     const outEpubBuf = await exportTranslatedEpub({
       originalBuffer: origBuf,
       opfPath: checkpoint.opfPath,
@@ -3875,9 +3920,15 @@ async function runTranslationJob(
     await persistTranslateJobToCloud(jobId).catch((syncErr) => {
       console.warn('[cloudsql-sync] persist completed job warning:', syncErr instanceof Error ? syncErr.message : syncErr);
     });
+    // Device-flow books can be much bigger than 32 MB; their finished EPUB lives in B2, so the
+    // Cloud SQL copy is skipped when B2 has it (or when it is too big for a base64 row).
+    const doneB2Ready =
+      (db.prepare('SELECT b2_cloud_status FROM translate_jobs WHERE id = ?').get(jobId) as { b2_cloud_status?: string } | undefined)
+        ?.b2_cloud_status === 'ready';
+    const skipCloudSqlOutput = Boolean(checkpoint.deviceOriginal) && (doneB2Ready || outEpubBuf.length > MAX_EPUB_BYTES);
     await persistTranslateJobFilesToCloud(jobId, {
       checkpointJson: JSON.stringify(checkpoint),
-      outputEpub: outEpubBuf,
+      outputEpub: skipCloudSqlOutput ? undefined : outEpubBuf,
     }).catch((syncErr) => {
       console.warn('[cloudsql-sync] persist completed epub warning:', syncErr instanceof Error ? syncErr.message : syncErr);
     });
@@ -4018,6 +4069,9 @@ async function cleanupExpiredBackblazeFiles(): Promise<void> {
       if (fs.existsSync(outPath)) {
         fs.rmSync(outPath, { force: true });
       }
+      // Round 33: the original uploaded from the device expires together with the translation.
+      await deleteDeviceOriginalFromB2(item.id).catch(() => {});
+      writeDeviceOriginalMarker(item.id, null);
     }
   } catch (err) {
     console.warn('[translate-b2] Expiry sweep warning:', err instanceof Error ? err.message : err);
@@ -4061,11 +4115,19 @@ onOwnKeyDeviceOnline((userId) => {
 export async function resumeInterruptedTranslateJobsOnBoot(): Promise<void> {
   try {
     const runningRows = db
-      .prepare("SELECT id, owner_device_hash, owner_user_id FROM translate_jobs WHERE status = 'running'")
-      .all() as Array<{ id: string; owner_device_hash: string; owner_user_id: string | null }>;
+      .prepare("SELECT id, owner_device_hash, owner_user_id, phase FROM translate_jobs WHERE status = 'running'")
+      .all() as Array<{ id: string; owner_device_hash: string; owner_user_id: string | null; phase?: string }>;
 
     for (const r of runningRows) {
       const acc = getDeviceActiveAccess(r.owner_device_hash, r.owner_user_id);
+      if (r.phase === 'waiting_original' && !(acc.unlocked && acc.tier)) {
+        // Translation is finished; only the device upload is missing. Pause so the upload resumes it.
+        db.prepare(
+          "UPDATE translate_jobs SET status = 'paused', phase = 'waiting_original', error_message = ?, updated_at = ? WHERE id = ?"
+        ).run(DEVICE_ORIGINAL_WAIT_MESSAGE, new Date().toISOString(), r.id);
+        await persistTranslateJobToCloud(r.id).catch(() => {});
+        continue;
+      }
       if (acc.unlocked && acc.tier) {
         await hydrateTranslateJobFilesFromCloud(r.id, {
           includeOriginal: true,
@@ -4099,6 +4161,242 @@ setInterval(() => {
 // USER ROUTER (/api/translate/*)
 // ============================================================================
 
+// ============================================================================
+// Round 33: the book stays on the user's device. Only the parsed text is sent to the server; the
+// original EPUB is uploaded by the device to Backblaze B2 in parts while the translation runs and
+// is downloaded once, at the end, to build the translated EPUB.
+// ============================================================================
+
+const DEVICE_ORIGINAL_WAIT_MESSAGE =
+  'Waiting for the book upload from your device. Open p2p on the device where you added this book to finish.';
+/** How long a finished translation waits (running) for the device upload before it pauses. */
+const DEVICE_ORIGINAL_WAIT_MS = Math.max(60_000, Number(process.env.TRANSLATE_DEVICE_WAIT_MS) || 20 * 60 * 1000);
+
+function isDeviceUploadEnabled(): boolean {
+  return isB2Configured() && (process.env.TRANSLATE_DEVICE_UPLOAD || '').trim().toLowerCase() !== 'off';
+}
+
+/** Fixed B2 name per job: any server instance can find the upload without shared state. */
+function deviceOriginalB2Name(jobId: string): string {
+  return `epubs/_orig/${path.basename(jobId)}/original.epub`;
+}
+
+function signDeviceUpload(jobId: string, fileId: string): string {
+  return crypto
+    .createHmac('sha256', getDownloadSigningSecret())
+    .update(`translate-orig:${jobId}:${fileId}`)
+    .digest('base64url');
+}
+
+function verifyDeviceUploadSig(jobId: string, fileId: unknown, sig: unknown): fileId is string {
+  if (typeof fileId !== 'string' || typeof sig !== 'string' || !fileId || fileId.length > 300 || !sig) return false;
+  return timingSafeEqualStr(signDeviceUpload(jobId, fileId), sig);
+}
+
+interface DeviceOriginalRef {
+  fileId: string;
+  fileName: string;
+}
+
+function readDeviceOriginalMarker(jobId: string): DeviceOriginalRef | null {
+  try {
+    const p = path.resolve(getJobDir(jobId), 'original-b2.json');
+    if (!fs.existsSync(p)) return null;
+    const v = JSON.parse(fs.readFileSync(p, 'utf8')) as Partial<DeviceOriginalRef>;
+    if (typeof v.fileId === 'string' && v.fileId && v.fileName === deviceOriginalB2Name(jobId)) {
+      return { fileId: v.fileId, fileName: v.fileName };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function writeDeviceOriginalMarker(jobId: string, ref: DeviceOriginalRef | null): void {
+  const p = path.resolve(getJobDir(jobId), 'original-b2.json');
+  try {
+    if (!ref) {
+      fs.rmSync(p, { force: true });
+      return;
+    }
+    fs.mkdirSync(getJobDir(jobId), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(ref), 'utf8');
+  } catch {
+    // ignore (B2 lookup is the fallback)
+  }
+}
+
+/** Where the device-uploaded original is, or null if the upload is not finished yet. */
+async function findDeviceOriginal(
+  jobId: string,
+  checkpoint: CheckpointFile | null,
+  allowRemote: boolean
+): Promise<DeviceOriginalRef | null> {
+  const marker = readDeviceOriginalMarker(jobId);
+  if (marker) return marker;
+  const info = checkpoint?.deviceOriginal;
+  if (info?.b2FileId && info.b2FileName === deviceOriginalB2Name(jobId)) {
+    return { fileId: info.b2FileId, fileName: info.b2FileName };
+  }
+  if (!allowRemote || !isB2Configured()) return null;
+  try {
+    const hit = await findB2FileByName(deviceOriginalB2Name(jobId));
+    if (hit) {
+      const ref = { fileId: hit.fileId, fileName: hit.fileName };
+      writeDeviceOriginalMarker(jobId, ref);
+      return ref;
+    }
+  } catch (err) {
+    console.warn(`[translate-device] B2 lookup warning for ${jobId}:`, err instanceof Error ? err.message : err);
+  }
+  return null;
+}
+
+class DeviceOriginalMismatchError extends Error {}
+
+/** Downloads the device-uploaded original from B2 and checks it is exactly the parsed book. */
+async function loadDeviceOriginalBuffer(jobId: string, checkpoint: CheckpointFile): Promise<Buffer | null> {
+  const info = checkpoint.deviceOriginal;
+  if (!info) return null;
+  const ref = await findDeviceOriginal(jobId, checkpoint, true);
+  if (!ref) return null;
+  const res = await downloadFileFromB2ById(ref.fileId);
+  if (res.status === 404) {
+    writeDeviceOriginalMarker(jobId, null);
+    return null;
+  }
+  if (!res.ok) throw new Error(`Book download from cloud storage failed (${res.status}).`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  const sha = crypto.createHash('sha256').update(buf).digest('hex');
+  if (buf.length !== info.size || sha !== info.sha256) {
+    // Not the book that was parsed on the device: remove it so the device can upload it again.
+    writeDeviceOriginalMarker(jobId, null);
+    await deleteFileVersionFromB2(ref.fileId, ref.fileName).catch(() => {});
+    throw new DeviceOriginalMismatchError('The book uploaded from your device does not match. Please add the EPUB again.');
+  }
+  return buf;
+}
+
+/**
+ * Original EPUB for (re)building the translated book: local file / Cloud SQL copy (classic
+ * uploads) or B2 (device uploads). Null when not available (yet).
+ */
+async function loadOriginalEpubForExport(jobId: string, checkpoint: CheckpointFile | null): Promise<Buffer | null> {
+  const origPath = path.resolve(getJobDir(jobId), 'original.epub');
+  if (fs.existsSync(origPath)) return fs.readFileSync(origPath);
+  if (checkpoint?.deviceOriginal) {
+    try {
+      return await loadDeviceOriginalBuffer(jobId, checkpoint);
+    } catch (err) {
+      console.warn(`[translate-device] original load warning for ${jobId}:`, err instanceof Error ? err.message : err);
+      return null;
+    }
+  }
+  if (isCloudSqlActive()) {
+    await hydrateTranslateJobFilesFromCloud(jobId, { includeOriginal: true }).catch(() => false);
+  }
+  return fs.existsSync(origPath) ? fs.readFileSync(origPath) : null;
+}
+
+/**
+ * Translation is done but the device has not finished uploading the original yet: wait (the job
+ * stays "running" with phase waiting_original). After DEVICE_ORIGINAL_WAIT_MS it pauses with
+ * DEVICE_ORIGINAL_WAIT_MESSAGE; the upload-finish route resumes it.
+ */
+async function waitForDeviceOriginal(
+  jobId: string,
+  checkpoint: CheckpointFile,
+  controller: { paused: boolean; cancelled: boolean }
+): Promise<Buffer | null> {
+  const startedAt = Date.now();
+  let lastRemoteAt = 0;
+  let announced = false;
+  let downloadFailures = 0;
+  for (;;) {
+    if (controller.paused || controller.cancelled) {
+      throw new Error(controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
+    }
+    const allowRemote = Date.now() - lastRemoteAt >= 30_000;
+    if (allowRemote) lastRemoteAt = Date.now();
+    const ref = await findDeviceOriginal(jobId, checkpoint, allowRemote);
+    if (ref) {
+      try {
+        const buf = await loadDeviceOriginalBuffer(jobId, checkpoint);
+        if (buf) return buf;
+      } catch (err) {
+        if (err instanceof DeviceOriginalMismatchError) throw err;
+        downloadFailures += 1;
+        console.warn(`[translate-device] download attempt ${downloadFailures} for ${jobId}:`, err instanceof Error ? err.message : err);
+        if (downloadFailures >= 5) throw err;
+      }
+    }
+    if (!announced) {
+      announced = true;
+      const waitRow = persistJobProgressToDb(jobId, checkpoint, {
+        status: 'running',
+        phase: 'waiting_original',
+        errorMessage: null,
+      });
+      void persistTranslateJobToCloud(jobId).catch(() => {});
+      broadcastJobEvent(jobId, 'progress', serializeJobSummary(waitRow, checkpoint));
+    }
+    if (Date.now() - startedAt > DEVICE_ORIGINAL_WAIT_MS) {
+      const pausedRow = persistJobProgressToDb(jobId, checkpoint, {
+        status: 'paused',
+        phase: 'waiting_original',
+        errorMessage: DEVICE_ORIGINAL_WAIT_MESSAGE,
+      });
+      await persistTranslateJobToCloud(jobId).catch(() => {});
+      broadcastJobEvent(jobId, 'paused', serializeJobSummary(pausedRow, checkpoint));
+      return null;
+    }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+}
+
+/** The device finished its upload: continue a job that paused while waiting for it. */
+async function resumeJobWaitingForDeviceOriginal(jobId: string): Promise<boolean> {
+  const row = db
+    .prepare('SELECT status, error_message FROM translate_jobs WHERE id = ?')
+    .get(jobId) as { status?: string; error_message?: string | null } | undefined;
+  if (!row || row.status !== 'paused' || row.error_message !== DEVICE_ORIGINAL_WAIT_MESSAGE) return false;
+  if (activeJobControllers.get(jobId)?.running) return false;
+  db.prepare(
+    "UPDATE translate_jobs SET status = 'running', phase = 'packaging', error_message = NULL, updated_at = ? WHERE id = ? AND status = 'paused'"
+  ).run(new Date().toISOString(), jobId);
+  await persistTranslateJobToCloud(jobId).catch(() => {});
+  void clearCloudJobStopSignal(jobId);
+  void runWithAutoResume(jobId);
+  return true;
+}
+
+function noteDeviceOriginalUploaded(jobId: string, ref: DeviceOriginalRef): void {
+  writeDeviceOriginalMarker(jobId, ref);
+  // A run on this instance keeps its checkpoint in memory and saves it with its progress.
+  const ctrl = activeJobControllers.get(jobId) as { checkpoint?: CheckpointFile } | undefined;
+  if (ctrl?.checkpoint?.deviceOriginal) {
+    ctrl.checkpoint.deviceOriginal.b2FileId = ref.fileId;
+    ctrl.checkpoint.deviceOriginal.b2FileName = ref.fileName;
+    ctrl.checkpoint.deviceOriginal.uploadedAt = new Date().toISOString();
+  }
+  void resumeJobWaitingForDeviceOriginal(jobId).catch(() => {});
+}
+
+/** Removes the device-uploaded original (finished or unfinished) of a job from B2. Best effort. */
+async function deleteDeviceOriginalFromB2(jobId: string): Promise<void> {
+  if (!isB2Configured()) return;
+  const name = deviceOriginalB2Name(jobId);
+  try {
+    const hit = readDeviceOriginalMarker(jobId) || (await findB2FileByName(name));
+    if (hit) await deleteFileVersionFromB2(hit.fileId, name);
+  } catch {
+    // ignore
+  }
+  for (const f of await listB2UnfinishedLargeFiles(name)) {
+    if (f.fileName === name) await cancelB2LargeFile(f.fileId);
+  }
+}
+
 const uploadEpubMiddleware = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -4127,13 +4425,51 @@ async function createJobFromEpubBuffer(params: {
   isSample: boolean;
 }) {
   const parsed = await parseEpubBuffer(params.buffer);
+  return createJobRecord({
+    ownerHash: params.ownerHash,
+    ownerUserId: params.ownerUserId,
+    fileName: params.fileName,
+    fileSize: params.buffer.length,
+    isSample: params.isSample,
+    parsed,
+    originalBuffer: params.buffer,
+  });
+}
+
+/**
+ * Shared by the classic upload (whole EPUB on the server) and the Round 33 device flow (only the
+ * parsed text arrives; originalBuffer is null and the device uploads the EPUB to B2 later).
+ */
+async function createJobRecord(params: {
+  ownerHash: string;
+  ownerUserId: string | null;
+  fileName: string;
+  fileSize: number;
+  isSample: boolean;
+  parsed: {
+    title: string;
+    author: string;
+    detectedLanguage: string;
+    opfPath: string;
+    coverZipPath: string | null;
+    coverMime: string | null;
+    coverData: Buffer | null;
+    assetCounts: EpubAssetCounts;
+    chapters: EpubChapter[];
+  };
+  originalBuffer: Buffer | null;
+  deviceOriginal?: DeviceOriginalInfo;
+}) {
+  const parsed = params.parsed;
   const jobId = `tr_${crypto.randomBytes(10).toString('hex')}`;
   const jobDir = getJobDir(jobId);
   fs.mkdirSync(jobDir, { recursive: true });
 
   // Disk-level per-device privacy marker
   fs.writeFileSync(path.resolve(jobDir, 'owner.txt'), params.ownerHash, 'utf8');
-  fs.writeFileSync(path.resolve(jobDir, 'original.epub'), params.buffer);
+  if (params.originalBuffer) {
+    fs.writeFileSync(path.resolve(jobDir, 'original.epub'), params.originalBuffer);
+  }
 
   let coverHref: string | null = null;
   if (parsed.coverData && parsed.coverMime) {
@@ -4154,6 +4490,7 @@ async function createJobFromEpubBuffer(params: {
       styleGuidelines: '',
     },
     contextReady: false,
+    ...(params.deviceOriginal ? { deviceOriginal: params.deviceOriginal } : {}),
   };
   writeCheckpointAtomic(jobId, checkpoint);
 
@@ -4171,7 +4508,7 @@ async function createJobFromEpubBuffer(params: {
     params.ownerHash,
     params.ownerUserId,
     params.fileName,
-    params.buffer.length,
+    params.fileSize,
     params.isSample ? 1 : 0,
     parsed.title,
     parsed.author,
@@ -4218,16 +4555,19 @@ async function createJobFromEpubBuffer(params: {
       if (pendingNewJobCloudSync.get(jobId) === tracked) pendingNewJobCloudSync.delete(jobId);
     });
     pendingNewJobCloudSync.set(jobId, tracked);
-    const originalEpub = params.buffer;
+    const originalEpub = params.originalBuffer;
     const t0 = Date.now();
-    void stepA
-      .then(() => persistTranslateJobFilesToCloud(jobId, { originalEpub }))
-      .then(() => {
-        console.log(`[cloudsql-sync] original EPUB for ${jobId} saved in background (${Math.round((Date.now() - t0) / 1000)} s)`);
-      })
-      .catch((err) => {
-        console.warn('[cloudsql-sync] persist new translate EPUB warning:', err instanceof Error ? err.message : err);
-      });
+    // Device-flow jobs have no original here (it goes to B2 from the device): no base64 copy.
+    if (originalEpub) {
+      void stepA
+        .then(() => persistTranslateJobFilesToCloud(jobId, { originalEpub }))
+        .then(() => {
+          console.log(`[cloudsql-sync] original EPUB for ${jobId} saved in background (${Math.round((Date.now() - t0) / 1000)} s)`);
+        })
+        .catch((err) => {
+          console.warn('[cloudsql-sync] persist new translate EPUB warning:', err instanceof Error ? err.message : err);
+        });
+    }
     await Promise.race([stepA, new Promise<void>((resolve) => setTimeout(resolve, NEW_JOB_CLOUD_WAIT_MS))]);
   }
 
@@ -4669,6 +5009,244 @@ export function createTranslateRouter(): express.Router {
     }
   });
 
+  // --------------------------------------------------------------------------
+  // Round 33 device flow: the EPUB is parsed on the user's device; only its text comes here.
+  // The original EPUB is uploaded later by the device to B2 (whole or in 8 MiB parts).
+  // --------------------------------------------------------------------------
+  router.get('/device-upload/config', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      enabled: isDeviceUploadEnabled(),
+      maxBytes: DEVICE_EPUB_MAX_BYTES,
+      maxMb: DEVICE_EPUB_MAX_MB,
+      partBytes: DEVICE_PART_BYTES,
+      wholeMaxBytes: DEVICE_WHOLE_MAX_BYTES,
+      payloadMaxBytes: DEVICE_PAYLOAD_MAX_BYTES,
+    });
+  });
+
+  /** express.raw with a clean JSON answer for too-big / interrupted bodies (no "Unhandled server error"). */
+  const rawBody = (limit: number): express.RequestHandler => {
+    const parser = express.raw({ type: () => true, limit });
+    return (req, res, next) => {
+      parser(req, res, (err?: unknown) => {
+        if (err) {
+          const e = err as { type?: string; status?: number };
+          if (!res.headersSent) {
+            res
+              .status(e.type === 'entity.too.large' ? 413 : 400)
+              .json({ error: e.type === 'entity.too.large' ? 'Upload is too large.' : 'Upload was interrupted.' });
+          }
+          return;
+        }
+        next();
+      });
+    };
+  };
+  const rawPayloadBody = rawBody(DEVICE_PAYLOAD_MAX_BYTES);
+  router.post('/upload-parsed', enforceTranslateAiLimit, rawPayloadBody, async (req, res) => {
+    if (!isDeviceUploadEnabled()) {
+      res.status(503).json({ error: 'Device upload is not available right now.', fallback: true });
+      return;
+    }
+    const deviceHash = getOrProvisionDeviceHash(req, res);
+    const ownerUserId = await getAuthenticatedUserId(req);
+    try {
+      const raw = await decodeDevicePayload(req.body as Buffer, req.get('x-payload-encoding') || undefined);
+      const book = validateDeviceBook(raw, DEVICE_EPUB_MAX_BYTES);
+      const job = await createJobRecord({
+        ownerHash: deviceHash,
+        ownerUserId,
+        fileName: book.fileName,
+        fileSize: book.fileSize,
+        isSample: false,
+        parsed: book,
+        originalBuffer: null,
+        deviceOriginal: { size: book.fileSize, sha256: book.sha256 },
+      });
+      res.status(201).json({ job });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to read this book.';
+      // fallback: the client may retry with the classic upload (whole file) when it is small enough.
+      res.status(400).json({ error: msg, fallback: err instanceof DevicePayloadError });
+    }
+  });
+
+  /** Owner + device-flow checks shared by the original-upload routes. */
+  const getDeviceOriginalJob = async (
+    req: Request,
+    res: Response
+  ): Promise<{ jobId: string; checkpoint: CheckpointFile; info: DeviceOriginalInfo } | null> => {
+    const owned = await verifyJobOwnershipAsync(req, req.params.jobId);
+    if (!owned) {
+      res.status(404).json({ error: 'Translation job not found.' });
+      return null;
+    }
+    const checkpoint = await readCheckpointWithCloudHydration(owned.row.id);
+    if (!checkpoint?.deviceOriginal) {
+      res.status(409).json({ error: 'This book was not added from a device.', code: 'not_device' });
+      return null;
+    }
+    if (!isB2Configured()) {
+      res.status(503).json({ error: 'Cloud storage is not available right now. Try again later.' });
+      return null;
+    }
+    return { jobId: owned.row.id, checkpoint, info: checkpoint.deviceOriginal };
+  };
+
+  router.get('/jobs/:jobId/original/status', async (req, res) => {
+    const ctx = await getDeviceOriginalJob(req, res);
+    if (!ctx) return;
+    const ref = await findDeviceOriginal(ctx.jobId, ctx.checkpoint, true);
+    if (ref) void resumeJobWaitingForDeviceOriginal(ctx.jobId).catch(() => {});
+    res.json({ done: Boolean(ref), size: ctx.info.size });
+  });
+
+  router.post('/jobs/:jobId/original/begin', rateLimit('translate_orig_begin', 60, 10 * 60 * 1000), async (req, res) => {
+    const ctx = await getDeviceOriginalJob(req, res);
+    if (!ctx) return;
+    try {
+      const existing = await findDeviceOriginal(ctx.jobId, ctx.checkpoint, true);
+      if (existing) {
+        noteDeviceOriginalUploaded(ctx.jobId, existing);
+        res.json({ done: true });
+        return;
+      }
+      if (ctx.info.size <= DEVICE_WHOLE_MAX_BYTES) {
+        res.json({ done: false, mode: 'whole' });
+        return;
+      }
+      const started = await startB2LargeFile({
+        fileName: deviceOriginalB2Name(ctx.jobId),
+        contentType: 'application/epub+zip',
+      });
+      res.json({
+        done: false,
+        mode: 'parts',
+        fileId: started.fileId,
+        sig: signDeviceUpload(ctx.jobId, started.fileId),
+        partBytes: DEVICE_PART_BYTES,
+        totalParts: deviceUploadTotalParts(ctx.info.size),
+      });
+    } catch (err) {
+      console.warn('[translate-device] begin warning:', err instanceof Error ? err.message : err);
+      res.status(502).json({ error: 'Cloud storage is busy. The upload will retry.' });
+    }
+  });
+
+  const rawWholeBody = rawBody(DEVICE_WHOLE_MAX_BYTES + 1024);
+  router.put('/jobs/:jobId/original/whole', rateLimit('translate_orig_whole', 60, 10 * 60 * 1000), rawWholeBody, async (req, res) => {
+    const ctx = await getDeviceOriginalJob(req, res);
+    if (!ctx) return;
+    const body = req.body as Buffer;
+    if (!Buffer.isBuffer(body) || body.length !== ctx.info.size || ctx.info.size > DEVICE_WHOLE_MAX_BYTES) {
+      res.status(400).json({ error: 'Upload size does not match the book.', code: 'restart' });
+      return;
+    }
+    const sha = crypto.createHash('sha256').update(body).digest('hex');
+    if (sha !== ctx.info.sha256) {
+      res.status(400).json({ error: 'This is not the same book file.', code: 'mismatch' });
+      return;
+    }
+    try {
+      const existing = await findDeviceOriginal(ctx.jobId, ctx.checkpoint, true);
+      const ref =
+        existing ||
+        (await uploadBufferToB2({
+          fileName: deviceOriginalB2Name(ctx.jobId),
+          buffer: body,
+          contentType: 'application/epub+zip',
+        }));
+      noteDeviceOriginalUploaded(ctx.jobId, { fileId: ref.fileId, fileName: deviceOriginalB2Name(ctx.jobId) });
+      res.json({ done: true });
+    } catch (err) {
+      console.warn('[translate-device] whole upload warning:', err instanceof Error ? err.message : err);
+      res.status(502).json({ error: 'Cloud storage is busy. The upload will retry.' });
+    }
+  });
+
+  const rawPartBody = rawBody(DEVICE_PART_BYTES + 1024);
+  router.put('/jobs/:jobId/original/part', rateLimit('translate_orig_part', 400, 10 * 60 * 1000), rawPartBody, async (req, res) => {
+    const ctx = await getDeviceOriginalJob(req, res);
+    if (!ctx) return;
+    const fileId = req.get('x-b2-file-id');
+    if (!verifyDeviceUploadSig(ctx.jobId, fileId, req.get('x-upload-sig'))) {
+      res.status(400).json({ error: 'Upload session expired.', code: 'restart' });
+      return;
+    }
+    const partNumber = Number(req.query.n);
+    const expectedLen = Number.isInteger(partNumber) ? deviceUploadPartLength(ctx.info.size, partNumber) : -1;
+    const body = req.body as Buffer;
+    if (expectedLen <= 0 || !Buffer.isBuffer(body) || body.length !== expectedLen) {
+      res.status(400).json({ error: 'Invalid upload part.', code: 'restart' });
+      return;
+    }
+    try {
+      const part = await uploadB2LargeFilePart({ fileId, partNumber, buffer: body });
+      res.json({ ok: true, partNumber, sha1: part.contentSha1 });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      console.warn('[translate-device] part upload warning:', msg);
+      // B2 no longer knows this large file (cancelled / already finished): start over.
+      if (/\(400\)|\(404\)|bad_request|not_found|no such file/i.test(msg)) {
+        res.status(400).json({ error: 'Upload session expired.', code: 'restart' });
+        return;
+      }
+      res.status(502).json({ error: 'Cloud storage is busy. The upload will retry.' });
+    }
+  });
+
+  router.post('/jobs/:jobId/original/finish', rateLimit('translate_orig_finish', 60, 10 * 60 * 1000), async (req, res) => {
+    const ctx = await getDeviceOriginalJob(req, res);
+    if (!ctx) return;
+    const body = (req.body || {}) as { fileId?: unknown; sig?: unknown; sha1s?: unknown };
+    try {
+      const existing = await findDeviceOriginal(ctx.jobId, ctx.checkpoint, true);
+      if (existing) {
+        noteDeviceOriginalUploaded(ctx.jobId, existing);
+        res.json({ done: true });
+        return;
+      }
+      if (!verifyDeviceUploadSig(ctx.jobId, body.fileId, body.sig)) {
+        res.status(400).json({ error: 'Upload session expired.', code: 'restart' });
+        return;
+      }
+      const total = deviceUploadTotalParts(ctx.info.size);
+      const sha1s = Array.isArray(body.sha1s) ? body.sha1s : [];
+      if (sha1s.length !== total || !sha1s.every((h) => typeof h === 'string' && /^[0-9a-f]{40}$/.test(h))) {
+        res.status(400).json({ error: 'Upload is incomplete.', code: 'restart' });
+        return;
+      }
+      const fileId = body.fileId as string;
+      const finished = await finishB2LargeFile({ fileId, partSha1Array: sha1s as string[] });
+      const expectedName = deviceOriginalB2Name(ctx.jobId);
+      if ((finished.fileName && finished.fileName !== expectedName) || (finished.sizeBytes && finished.sizeBytes !== ctx.info.size)) {
+        await deleteFileVersionFromB2(finished.fileId, finished.fileName || expectedName).catch(() => {});
+        res.status(400).json({ error: 'Upload does not match the book.', code: 'restart' });
+        return;
+      }
+      noteDeviceOriginalUploaded(ctx.jobId, { fileId: finished.fileId, fileName: expectedName });
+      res.json({ done: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      console.warn('[translate-device] finish warning:', msg);
+      if (/\(400\)|\(404\)|bad_request|not_found/i.test(msg)) {
+        res.status(400).json({ error: 'Upload session expired.', code: 'restart' });
+        return;
+      }
+      res.status(502).json({ error: 'Cloud storage is busy. The upload will retry.' });
+    }
+  });
+
+  /** Client hint: the device's upload is done; continue a job that paused while waiting. */
+  router.post('/jobs/:jobId/original/resume', async (req, res) => {
+    const ctx = await getDeviceOriginalJob(req, res);
+    if (!ctx) return;
+    const ref = await findDeviceOriginal(ctx.jobId, ctx.checkpoint, true);
+    const resumed = ref ? await resumeJobWaitingForDeviceOriginal(ctx.jobId) : false;
+    res.json({ done: Boolean(ref), resumed });
+  });
+
   // Strict 404 isolation for ALL single-job routes below
   router.get('/jobs/:jobId', async (req, res) => {
     const owned = await verifyJobOwnershipAsync(req, req.params.jobId);
@@ -4701,6 +5279,9 @@ export function createTranslateRouter(): express.Router {
     }
     const mime = fs.existsSync(mimePath) ? fs.readFileSync(mimePath, 'utf8').trim() : 'image/jpeg';
     res.setHeader('Content-Type', mime || 'image/jpeg');
+    // Covers are only shown as <img>; an SVG cover opened directly must never run scripts.
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox");
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.sendFile(binPath);
   });
@@ -4804,16 +5385,14 @@ export function createTranslateRouter(): express.Router {
       persistTranslateJobToCloudBg(owned.row.id);
 
       const jobDir = getJobDir(owned.row.id);
-      const origPath = path.resolve(jobDir, 'original.epub');
       const outPath = path.resolve(jobDir, 'output.epub');
 
-      if (!fs.existsSync(origPath) && isCloudSqlActive()) {
-        await hydrateTranslateJobFilesFromCloud(owned.row.id, { includeOriginal: true }).catch(() => false);
-      }
+      // Classic uploads: local file / Cloud SQL copy. Device uploads (Round 33): from B2.
+      const editOrigBuf = await loadOriginalEpubForExport(owned.row.id, checkpoint);
 
-      if (fs.existsSync(origPath)) {
+      if (editOrigBuf) {
         try {
-          const origBuf = fs.readFileSync(origPath);
+          const origBuf = editOrigBuf;
           const targetLanguage = (SUPPORTED_LANGUAGES.includes(updatedRow.target_language as SupportedLanguage)
             ? updatedRow.target_language
             : 'German') as SupportedLanguage;
@@ -4832,7 +5411,10 @@ export function createTranslateRouter(): express.Router {
 
           persistTranslateJobFilesToCloudBg(owned.row.id, {
             checkpointJson: JSON.stringify(checkpoint),
-            outputEpub: outEpubBuf,
+            outputEpub:
+              checkpoint.deviceOriginal && (updatedRow.b2_cloud_status === 'ready' || outEpubBuf.length > MAX_EPUB_BYTES)
+                ? undefined
+                : outEpubBuf,
           });
 
           if (isB2Configured() && updatedRow.b2_cloud_status === 'ready') {
@@ -5080,6 +5662,16 @@ export function createTranslateRouter(): express.Router {
     if (owned.row.b2_file_id && owned.row.b2_file_name) {
       await deleteFileVersionFromB2(owned.row.b2_file_id, owned.row.b2_file_name).catch(() => {});
     }
+    // Round 33: the original uploaded from the device (finished or half-uploaded). Read the marker
+    // before the job folder is removed; the B2 calls run in the background.
+    {
+      const delJobId = owned.row.id;
+      const marker = readDeviceOriginalMarker(delJobId);
+      void (async () => {
+        if (marker) await deleteFileVersionFromB2(marker.fileId, marker.fileName).catch(() => {});
+        await deleteDeviceOriginalFromB2(delJobId);
+      })().catch(() => {});
+    }
 
     db.prepare('DELETE FROM translate_jobs WHERE id = ?').run(owned.row.id);
     await removeTranslateJobFromCloud(owned.row.id);
@@ -5212,14 +5804,14 @@ export function createTranslateRouter(): express.Router {
 
     // 4. Fallback: re-assemble from original.epub + checkpoint.json if present
     const checkpoint = await readCheckpointWithCloudHydration(row.id);
-    const origPath = path.resolve(jobDir, 'original.epub');
-    if (!checkpoint || !fs.existsSync(origPath)) {
+    const fallbackOrig = checkpoint ? await loadOriginalEpubForExport(row.id, checkpoint) : null;
+    if (!checkpoint || !fallbackOrig) {
       res.status(404).json({ error: 'Translated EPUB file is no longer available.' });
       return;
     }
 
     try {
-      const origBuf = fs.readFileSync(origPath);
+      const origBuf = fallbackOrig;
       const epubBuffer = await exportTranslatedEpub({
         originalBuffer: origBuf,
         opfPath: checkpoint.opfPath,
@@ -5230,7 +5822,9 @@ export function createTranslateRouter(): express.Router {
       });
       fs.mkdirSync(jobDir, { recursive: true });
       fs.writeFileSync(outPath, epubBuffer);
-      persistTranslateJobFilesToCloudBg(row.id, { outputEpub: epubBuffer });
+      if (!checkpoint.deviceOriginal || epubBuffer.length <= MAX_EPUB_BYTES) {
+        persistTranslateJobFilesToCloudBg(row.id, { outputEpub: epubBuffer });
+      }
 
       res.setHeader('Content-Type', 'application/epub+zip');
       res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);

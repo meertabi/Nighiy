@@ -29,6 +29,17 @@ import {
   X,
 } from 'lucide-react';
 import { getAuthToken, notifyRateLimited, parseRetryAfterHeader } from '../lib/api.ts';
+import {
+  addBookFromDevice,
+  DeviceFlowError,
+  forgetDeviceUpload,
+  getDeviceUploadConfig,
+  getDeviceUploadProgress,
+  hasLocalBook,
+  reattachBookFile,
+  resumeAllDeviceUploads,
+  subscribeDeviceUploads,
+} from '../lib/deviceBookUpload.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
 import { requestOpenRemoteInBooks } from '../lib/books/bookSync.ts';
@@ -246,6 +257,8 @@ interface TranslateJob {
   bookContext: BookContext;
   errorMessage: string | null;
   cloudBackup?: CloudBackupInfo;
+  /** Round 33: the book was read on the user's device; its original EPUB is uploaded from there. */
+  deviceOriginal?: { size: number; sha256: string };
   createdAt: string;
   updatedAt: string;
   chapters?: ChapterSummary[];
@@ -435,6 +448,12 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
   const [loadingJobs, setLoadingJobs] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
+  // Round 33: 'reading' = parsing the EPUB on this device, 'sending' = sending its text.
+  const [uploadStage, setUploadStage] = useState<'reading' | 'sending' | null>(null);
+  const [deviceMaxMb, setDeviceMaxMb] = useState<number | null>(null);
+  const [, setDeviceUploadTick] = useState(0);
+  const [activeHasLocalBook, setActiveHasLocalBook] = useState<boolean | null>(null);
+  const reattachInputRef = useRef<HTMLInputElement | null>(null);
   const [loadingSample, setLoadingSample] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -879,11 +898,52 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
       showToast('Only valid .epub files are supported.', 'error');
       return;
     }
+    setUploading(true);
+    setUploadPct(null);
+    setUploadStage(null);
+    // Round 33: read the book on this device and send only its text. The original EPUB uploads
+    // in the background. Any problem falls back to the classic upload (books up to 32 MB).
+    const deviceCfg = await getDeviceUploadConfig().catch(() => null);
+    if (deviceCfg && file.size <= deviceCfg.maxBytes) {
+      try {
+        const res = await addBookFromDevice<TranslateJob>(file, deviceCfg, (stage, pct) => {
+          setUploadStage(stage);
+          setUploadPct(pct);
+        });
+        setActiveJob(res.job);
+        setJobs((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
+        showToast(
+          res.stored
+            ? `Parsed "${res.job.title}" (${res.job.totalChapters} chapters). The book uploads in the background.`
+            : `Parsed "${res.job.title}". Keep this page open until the book upload finishes.`,
+          'success'
+        );
+        setUploading(false);
+        setUploadPct(null);
+        setUploadStage(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        return;
+      } catch (err) {
+        const canFallback = err instanceof DeviceFlowError ? err.fallback : true;
+        if (!canFallback || file.size > MAX_EPUB_SIZE) {
+          showToast(err instanceof Error ? err.message : 'Failed to read EPUB.', 'error');
+          setUploading(false);
+          setUploadPct(null);
+          setUploadStage(null);
+          if (fileInputRef.current) fileInputRef.current.value = '';
+          return;
+        }
+        console.warn('[translate] device upload unavailable, using classic upload:', err);
+      }
+    }
+    setUploadStage(null);
     if (file.size > MAX_EPUB_SIZE) {
-      showToast(`EPUB file exceeds the ${MAX_EPUB_MB} MB size limit.`, 'error');
+      showToast(`EPUB file exceeds the ${deviceCfg ? Math.round(deviceCfg.maxBytes / 1e6) : MAX_EPUB_MB} MB size limit.`, 'error');
+      setUploading(false);
+      setUploadPct(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
-    setUploading(true);
     setUploadPct(0);
     try {
       const res = await uploadEpubWithProgress(file, setUploadPct);
@@ -895,7 +955,43 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     } finally {
       setUploading(false);
       setUploadPct(null);
+      setUploadStage(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  // Round 33: background uploads of originals kept on this device.
+  useEffect(() => {
+    void resumeAllDeviceUploads();
+    void getDeviceUploadConfig()
+      .then((cfg) => setDeviceMaxMb(cfg ? cfg.maxMb : null))
+      .catch(() => {});
+    return subscribeDeviceUploads(() => setDeviceUploadTick((t) => t + 1));
+  }, []);
+
+  const deviceBookJobId = activeJob?.deviceOriginal ? activeJob.id : null;
+  useEffect(() => {
+    setActiveHasLocalBook(null);
+    if (!deviceBookJobId) return;
+    let alive = true;
+    void hasLocalBook(deviceBookJobId).then((has) => {
+      if (alive) setActiveHasLocalBook(has);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [deviceBookJobId]);
+
+  const handleReattachFile = async (file: File) => {
+    if (!activeJob?.deviceOriginal) return;
+    try {
+      await reattachBookFile(activeJob.id, file, activeJob.deviceOriginal);
+      setActiveHasLocalBook(true);
+      showToast('Book found. Uploading it in the background.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to use this file.', 'error');
+    } finally {
+      if (reattachInputRef.current) reattachInputRef.current.value = '';
     }
   };
 
@@ -1010,6 +1106,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
   const handleDeleteJob = async (jobId: string) => {
     try {
       await fetchJson(`/api/translate/jobs/${jobId}`, { method: 'DELETE' });
+      void forgetDeviceUpload(jobId).catch(() => {});
       setJobs((prev) => prev.filter((j) => j.id !== jobId));
       if (activeJob?.id === jobId) setActiveJob(null);
       showToast('Translation deleted.', 'info');
@@ -1574,7 +1671,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                       Add EPUB Book
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-zinc-400">
-                      Drop a <span className="font-mono">.epub</span> up to {MAX_EPUB_MB} MB · Keeps covers, art & formatting
+                      Drop a <span className="font-mono">.epub</span> up to {deviceMaxMb || MAX_EPUB_MB} MB · Keeps covers, art & formatting
                     </p>
                   </div>
                 </div>
@@ -1587,7 +1684,17 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                     className="px-4 py-2 rounded-full bg-[#21C063] hover:bg-[#1bb059] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px] active:scale-97 transition-all"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    {uploading ? (uploadPct !== null && uploadPct < 100 ? `Uploading ${uploadPct}%` : 'Parsing...') : 'Select .epub'}
+                    {uploading
+                      ? uploadStage === 'reading'
+                        ? 'Reading book...'
+                        : uploadStage === 'sending'
+                          ? uploadPct !== null && uploadPct < 100
+                            ? `Sending text ${uploadPct}%`
+                            : 'Preparing...'
+                          : uploadPct !== null && uploadPct < 100
+                            ? `Uploading ${uploadPct}%`
+                            : 'Parsing...'
+                      : 'Select .epub'}
                   </button>
 
                   <button
@@ -1790,6 +1897,72 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                   </div>
                 </div>
 
+                {/* Round 33: original EPUB upload from this device (runs in the background) */}
+                {activeJob.deviceOriginal && activeJob.status !== 'completed' && (() => {
+                  const up = getDeviceUploadProgress(activeJob.id);
+                  const needsFile = activeHasLocalBook === false && (!up || up.state === 'error' || up.state === 'stopped');
+                  if (!up && !needsFile) return null;
+                  return (
+                    <div className="px-4 sm:px-5 pt-3 pb-1 space-y-2">
+                      {up && (up.state !== 'error' && up.state !== 'stopped') && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-zinc-300">
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              {up.state === 'done' ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-[#21C063] shrink-0" />
+                              ) : (
+                                <Cloud className="w-3.5 h-3.5 text-[#21C063] shrink-0" />
+                              )}
+                              <span className="truncate">
+                                {up.state === 'done'
+                                  ? 'Book uploaded from this device'
+                                  : up.state === 'offline'
+                                    ? 'Book upload paused (offline), continues automatically'
+                                    : up.state === 'retrying'
+                                      ? 'Book upload retrying...'
+                                      : 'Uploading book from this device'}
+                              </span>
+                            </span>
+                            <span className="font-mono tabular-nums shrink-0">{up.pct}%</span>
+                          </div>
+                          {up.state !== 'done' && (
+                            <div className="h-1.5 w-full rounded-full bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
+                              <div className="h-full rounded-full bg-[#21C063]/70 transition-all duration-300" style={{ width: `${up.pct}%` }} />
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {needsFile && (
+                        <div className="text-xs text-slate-500 dark:text-zinc-400 space-y-2">
+                          <p>
+                            {up?.state === 'error' && up.error
+                              ? up.error
+                              : 'The original book is on the device where you added it. Open p2p there, or select the same EPUB here.'}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => reattachInputRef.current?.click()}
+                            className="px-3 py-1.5 rounded-full ios-glass-btn text-xs font-semibold text-slate-800 dark:text-white inline-flex items-center gap-1.5 min-h-[34px]"
+                          >
+                            <Upload className="w-3.5 h-3.5 text-[#21C063]" />
+                            Select the same EPUB
+                          </button>
+                          <input
+                            ref={reattachInputRef}
+                            type="file"
+                            accept=".epub,application/epub+zip"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) void handleReattachFile(f);
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Live Progress & Delivery Row */}
                 {(activeJob.status === 'running' ||
                   activeJob.status === 'completed' ||
@@ -1806,7 +1979,14 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                           <Clock className="w-4 h-4 text-amber-500 shrink-0" />
                         )}
                         <span className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
-                          {activeJob.phase === 'context'
+                          {activeJob.phase === 'waiting_original' && activeJob.status !== 'completed'
+                            ? (() => {
+                                const up = getDeviceUploadProgress(activeJob.id);
+                                return up && up.state !== 'done'
+                                  ? `Waiting for book upload from your device (${up.pct}%)`
+                                  : 'Waiting for book upload from your device';
+                              })()
+                            : activeJob.phase === 'context'
                             ? 'Analyzing characters & glossary...'
                             : activeJob.phase === 'packaging'
                               ? 'Packaging EPUB archive...'

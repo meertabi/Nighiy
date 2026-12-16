@@ -127,6 +127,7 @@ import {
 } from '../lib/validation.ts';
 import { formatCallDuration } from '../lib/callHelpers.ts';
 import { AITranslateStudio } from './AITranslateStudio.tsx';
+import { resumeAllDeviceUploads } from '../lib/deviceBookUpload.ts';
 import { Avatar } from './Avatar.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
 import { ChatLockModal } from './ChatLockModal.tsx';
@@ -285,6 +286,13 @@ export function ChatWorkspace({
     onChange();
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
+  }, []);
+  // Translate Studio (Round 33): continue uploading books kept on this device, a few seconds after start.
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      void resumeAllDeviceUploads().catch(() => {});
+    }, 6000);
+    return () => window.clearTimeout(t);
   }, []);
   const [chatFilter, setChatFilter] = useState<string>('all');
   const [openSwipeState, setOpenSwipeState] = useState<{

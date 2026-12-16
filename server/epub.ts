@@ -1,5 +1,105 @@
-import path from 'node:path';
 import JSZip from 'jszip';
+
+// This file is also bundled into the browser (src/lib/epubDeviceWorker.ts parses the book on the
+// user's device), so it must not import Node modules. Minimal POSIX path helpers with exactly the
+// same results as node:path.posix for dirname / normalize / join.
+function posixNormalizeString(p: string, allowAboveRoot: boolean): string {
+  let res = '';
+  let lastSegmentLength = 0;
+  let lastSlash = -1;
+  let dots = 0;
+  let code = 0;
+  for (let i = 0; i <= p.length; ++i) {
+    if (i < p.length) code = p.charCodeAt(i);
+    else if (code === 47) break;
+    else code = 47;
+    if (code === 47) {
+      if (lastSlash === i - 1 || dots === 1) {
+        // NOOP
+      } else if (dots === 2) {
+        if (res.length < 2 || lastSegmentLength !== 2 || res.charCodeAt(res.length - 1) !== 46 || res.charCodeAt(res.length - 2) !== 46) {
+          if (res.length > 2) {
+            const lastSlashIndex = res.lastIndexOf('/');
+            if (lastSlashIndex === -1) {
+              res = '';
+              lastSegmentLength = 0;
+            } else {
+              res = res.slice(0, lastSlashIndex);
+              lastSegmentLength = res.length - 1 - res.lastIndexOf('/');
+            }
+            lastSlash = i;
+            dots = 0;
+            continue;
+          } else if (res.length !== 0) {
+            res = '';
+            lastSegmentLength = 0;
+            lastSlash = i;
+            dots = 0;
+            continue;
+          }
+        }
+        if (allowAboveRoot) {
+          res += res.length > 0 ? '/..' : '..';
+          lastSegmentLength = 2;
+        }
+      } else {
+        if (res.length > 0) res += `/${p.slice(lastSlash + 1, i)}`;
+        else res = p.slice(lastSlash + 1, i);
+        lastSegmentLength = i - lastSlash - 1;
+      }
+      lastSlash = i;
+      dots = 0;
+    } else if (code === 46 && dots !== -1) {
+      ++dots;
+    } else {
+      dots = -1;
+    }
+  }
+  return res;
+}
+
+export const posixPath = {
+  normalize(p: string): string {
+    if (p.length === 0) return '.';
+    const isAbsolute = p.charCodeAt(0) === 47;
+    const trailingSeparator = p.charCodeAt(p.length - 1) === 47;
+    let out = posixNormalizeString(p, !isAbsolute);
+    if (out.length === 0) {
+      if (isAbsolute) return '/';
+      return trailingSeparator ? './' : '.';
+    }
+    if (trailingSeparator) out += '/';
+    return isAbsolute ? `/${out}` : out;
+  },
+  join(...args: string[]): string {
+    let joined: string | undefined;
+    for (const arg of args) {
+      if (arg.length > 0) joined = joined === undefined ? arg : `${joined}/${arg}`;
+    }
+    if (joined === undefined) return '.';
+    return posixPath.normalize(joined);
+  },
+  dirname(p: string): string {
+    if (p.length === 0) return '.';
+    const hasRoot = p.charCodeAt(0) === 47;
+    let end = -1;
+    let matchedSlash = true;
+    for (let i = p.length - 1; i >= 1; --i) {
+      if (p.charCodeAt(i) === 47) {
+        if (!matchedSlash) {
+          end = i;
+          break;
+        }
+      } else {
+        matchedSlash = false;
+      }
+    }
+    if (end === -1) return hasRoot ? '/' : '.';
+    if (hasRoot && end === 1) return '//';
+    return p.slice(0, end);
+  },
+};
+const path = { posix: posixPath };
 
 // Cloud Run rejects request bodies over 32 MiB (HTTP 413 from Google's front end), so a bigger
 // EPUB can never reach the server. Keep the app limit just under it (multipart overhead included).
@@ -225,7 +325,7 @@ function getZipEntryCaseInsensitive(zip: JSZip, targetPath: string): JSZip.JSZip
   return null;
 }
 
-function detectLanguageFromTextAndMeta(opfLang: string, sampleText: string): SupportedLanguage {
+export function detectLanguageFromTextAndMeta(opfLang: string, sampleText: string): SupportedLanguage {
   const metaLower = opfLang.trim().toLowerCase();
   let jaScore = 0;
   let zhScore = 0;
@@ -521,11 +621,27 @@ function parseNavXhtmlTitles(navHtml: string, navZipPath: string): Map<string, s
 }
 
 export async function parseEpubBuffer(buffer: Buffer): Promise<ParsedEpubPackage> {
+  const parsed = await parseEpubBytes(buffer, MAX_EPUB_BYTES);
+  return {
+    ...parsed,
+    coverData: parsed.coverData
+      ? Buffer.from(parsed.coverData.buffer, parsed.coverData.byteOffset, parsed.coverData.byteLength)
+      : null,
+  };
+}
+
+export type ParsedEpubPackageBytes = Omit<ParsedEpubPackage, 'coverData'> & { coverData: Uint8Array | null };
+
+/**
+ * The EPUB parser itself. Runs on the server (parseEpubBuffer) and in the browser (the book is
+ * parsed on the user's device, so chapter / paragraph ids are identical on both sides).
+ */
+export async function parseEpubBytes(buffer: Uint8Array, maxBytes: number): Promise<ParsedEpubPackageBytes> {
   if (!buffer || buffer.length < 32) {
     throw new Error('Uploaded file is empty or too small to be a valid EPUB archive.');
   }
-  if (buffer.length > MAX_EPUB_BYTES) {
-    throw new Error(`EPUB file exceeds the ${MAX_EPUB_MB} MB maximum size limit.`);
+  if (buffer.length > maxBytes) {
+    throw new Error(`EPUB file exceeds the ${Math.round(maxBytes / 1e6)} MB maximum size limit.`);
   }
   if (buffer[0] !== 0x50 || buffer[1] !== 0x4b) {
     throw new Error('Invalid file format. Only valid .epub archives are supported.');
@@ -655,13 +771,13 @@ export async function parseEpubBuffer(buffer: Buffer): Promise<ParsedEpubPackage
     }
   }
 
-  let coverData: Buffer | null = null;
+  let coverData: Uint8Array | null = null;
   let coverMime: string | null = null;
   let coverZipPath: string | null = null;
   if (coverItem) {
     const coverEntry = getZipEntryCaseInsensitive(zip, coverItem.zipPath);
     if (coverEntry) {
-      coverData = await coverEntry.async('nodebuffer');
+      coverData = await coverEntry.async('uint8array');
       coverMime = coverItem.mediaType || 'image/jpeg';
       coverZipPath = coverItem.zipPath;
     }

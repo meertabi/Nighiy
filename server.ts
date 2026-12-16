@@ -103,6 +103,8 @@ async function startServer() {
       cleanPath === '/api/khuljasimsim/buddy-models' ||
       cleanPath.startsWith('/api/khuljasimsim/buddy-models/') ||
       cleanPath === '/api/translate/upload' ||
+      cleanPath === '/api/translate/upload-parsed' ||
+      /^\/api\/translate\/jobs\/[A-Za-z0-9_-]{1,64}\/original\/(?:part|whole)$/.test(cleanPath) ||
       cleanPath === '/api/profile/avatar'
     );
   };

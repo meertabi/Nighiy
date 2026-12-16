@@ -654,3 +654,59 @@ export async function cancelB2LargeFile(fileId: string): Promise<void> {
     // Best-effort cleanup
   }
 }
+
+/** Exact-name lookup of the latest version of a finished file (b2_list_file_names). Null when absent. */
+export async function findB2FileByName(
+  fileName: string
+): Promise<{ fileId: string; fileName: string; sizeBytes: number } | null> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const auth = await authorizeB2(attempt > 0);
+    const bucketId = await resolveBucketId(auth);
+    const res = await fetch(`${auth.apiUrl}/b2api/v2/b2_list_file_names`, {
+      method: 'POST',
+      headers: {
+        Authorization: auth.authorizationToken,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ bucketId, startFileName: fileName, prefix: fileName, maxFileCount: 1 }),
+    });
+    if (res.status === 401 && attempt === 0) {
+      cachedAuthSession = null;
+      continue;
+    }
+    if (!res.ok) {
+      const msg = await res.text().catch(() => '');
+      throw new Error(`b2_list_file_names failed (${res.status})${msg ? `: ${msg.slice(0, 160)}` : ''}`);
+    }
+    const data = (await res.json()) as {
+      files?: Array<{ fileId?: string; fileName?: string; contentLength?: number; action?: string }>;
+    };
+    const hit = (data.files || []).find((f) => f.fileName === fileName && f.fileId && (f.action || 'upload') === 'upload');
+    return hit ? { fileId: hit.fileId as string, fileName, sizeBytes: Number(hit.contentLength) || 0 } : null;
+  }
+  return null;
+}
+
+/** Unfinished large files under a name prefix (to cancel uploads of deleted jobs). Best effort. */
+export async function listB2UnfinishedLargeFiles(namePrefix: string): Promise<Array<{ fileId: string; fileName: string }>> {
+  if (!isB2Configured() || !namePrefix) return [];
+  try {
+    const auth = await authorizeB2();
+    const bucketId = await resolveBucketId(auth);
+    const res = await fetch(`${auth.apiUrl}/b2api/v2/b2_list_unfinished_large_files`, {
+      method: 'POST',
+      headers: {
+        Authorization: auth.authorizationToken,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ bucketId, namePrefix, maxFileCount: 100 }),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { files?: Array<{ fileId?: string; fileName?: string }> };
+    return (data.files || [])
+      .filter((f) => f.fileId && f.fileName && f.fileName.startsWith(namePrefix))
+      .map((f) => ({ fileId: f.fileId as string, fileName: f.fileName as string }));
+  } catch {
+    return [];
+  }
+}
