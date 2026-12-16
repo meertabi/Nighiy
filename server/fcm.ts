@@ -617,8 +617,19 @@ export function buildFcmDataPayload(payload: PushNotificationPayload): Record<st
   }
   if (payload.silent) data.silent = 'true';
 
+  // Sender profile picture for message notifications (Android 2.1.8+). Only added while the
+  // whole data payload stays inside FCM's 4 KB limit — the encrypted preview always wins.
+  if (payload.senderAvatarUrl && payload.senderAvatarUrl.startsWith('/') && payload.senderAvatarUrl.length <= 300) {
+    const projected = Buffer.byteLength(JSON.stringify(data), 'utf8') + payload.senderAvatarUrl.length + 40;
+    if (projected <= FCM_DATA_SOFT_LIMIT_BYTES) {
+      data.senderAvatarUrl = payload.senderAvatarUrl;
+    }
+  }
+
   return data;
 }
+
+const FCM_DATA_SOFT_LIMIT_BYTES = 3800;
 
 const INVALID_FCM_ERROR_CODES = new Set([
   'messaging/registration-token-not-registered',
@@ -635,18 +646,46 @@ export async function sendFcmPushToUser(
     topic?: string;
   }
 ): Promise<{ sent: number; removed: number }> {
+  const selectRows = () =>
+    db
+      .prepare('SELECT id, fcm_token, package_name FROM fcm_device_tokens WHERE user_id = ?')
+      .all(userId) as { id: string; fcm_token: string; package_name: string }[];
+
+  const critical = payload.type === 'incoming_call';
+  if (pgDb && critical && fcmHydrated) {
+    // Incoming call fast path: ring the devices we already know about right away and re-check
+    // Cloud SQL in parallel; any token only another instance knew about is rung right after.
+    pruneStaleFcmTokens(false);
+    const localRows = selectRows();
+    if (localRows.length > 0) {
+      const refresh = withTimeout(refreshUserTokensFromCloud(userId, true), 4000);
+      const first = await sendFcmToTokenRows(localRows, payload, opts);
+      await refresh;
+      const known = new Set(localRows.map((r) => (r.fcm_token || '').trim()));
+      const extra = selectRows().filter((r) => !known.has((r.fcm_token || '').trim()));
+      if (extra.length === 0) return first;
+      const second = await sendFcmToTokenRows(extra, payload, opts);
+      return { sent: first.sent + second.sent, removed: first.removed + second.removed };
+    }
+  }
   if (pgDb) {
     // Fresh instance: make sure tokens are loaded from Cloud SQL first (bounded wait — calls ring for 60 s).
-    const critical = payload.type === 'incoming_call';
     await withTimeout(ensureFcmTokensHydrated(), critical ? 8000 : 4000);
     await withTimeout(refreshUserTokensFromCloud(userId, critical), critical ? 4000 : 2000);
   }
   pruneStaleFcmTokens(false);
+  return sendFcmToTokenRows(selectRows(), payload, opts);
+}
 
-  const rows = db
-    .prepare('SELECT id, fcm_token, package_name FROM fcm_device_tokens WHERE user_id = ?')
-    .all(userId) as { id: string; fcm_token: string; package_name: string }[];
-
+async function sendFcmToTokenRows(
+  rows: { id: string; fcm_token: string; package_name: string }[],
+  payload: PushNotificationPayload,
+  opts?: {
+    ttlSeconds?: number;
+    urgency?: 'very-low' | 'low' | 'normal' | 'high';
+    topic?: string;
+  }
+): Promise<{ sent: number; removed: number }> {
   if (rows.length === 0) return { sent: 0, removed: 0 };
 
   const fcmCtx = await getFcmMessagingApp();

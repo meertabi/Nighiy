@@ -166,9 +166,13 @@ self.addEventListener('push', (event) => {
 
       if (type === 'missed_call') {
         const callerName = payload.callerName || payload.title || 'p2p chats';
+        const missedIcon =
+          typeof payload.callerAvatarUrl === 'string' && payload.callerAvatarUrl.startsWith('/')
+            ? payload.callerAvatarUrl
+            : '/pwa-192x192.png';
         await self.registration.showNotification(callerName, {
           body: payload.body || 'Missed voice call',
-          icon: '/pwa-192x192.png',
+          icon: missedIcon,
           badge: '/pwa-192x192.png',
           tag,
           renotify: false,
@@ -186,9 +190,13 @@ self.addEventListener('push', (event) => {
 
       const title = payload.title || payload.senderName || 'p2p chats';
       const body = payload.body || 'New encrypted message';
+      const senderIcon =
+        typeof payload.senderAvatarUrl === 'string' && payload.senderAvatarUrl.startsWith('/')
+          ? payload.senderAvatarUrl
+          : '/pwa-192x192.png';
       await self.registration.showNotification(title, {
         body,
-        icon: '/pwa-192x192.png',
+        icon: senderIcon,
         badge: '/pwa-192x192.png',
         tag,
         renotify: true,

@@ -41,20 +41,54 @@ async function loadFirestoreModules() {
   return { firestore, firebase };
 }
 
-export async function fetchIceServers(): Promise<IceServersResponse> {
+// ICE server cache: TURN credentials are fetched once and reused for a few minutes, so answering
+// or placing a call does not wait on a network round trip (prefetched when a call starts ringing).
+// The servers/credentials themselves are unchanged, so call quality and relay behaviour stay the same.
+const ICE_CACHE_TTL_MS = 4 * 60 * 1000;
+const ICE_CACHE_FALLBACK_TTL_MS = 15 * 1000;
+let iceCache: { at: number; res: IceServersResponse; fallback: boolean } | null = null;
+let iceInFlight: Promise<IceServersResponse> | null = null;
+
+async function loadIceServers(): Promise<IceServersResponse> {
   try {
     const res = await apiRequest<IceServersResponse>('/calls/ice-servers');
     if (Array.isArray(res?.iceServers) && res.iceServers.length > 0) {
+      iceCache = { at: Date.now(), res, fallback: !res.hasTurnRelay };
       return res;
     }
   } catch {
     // Fallback to built-in free STUN servers
   }
-  return {
+  const fallback: IceServersResponse = {
     iceServers: DEFAULT_FREE_STUN_SERVERS,
     hasTurnRelay: false,
     relayMode: 'stun-only',
   };
+  iceCache = { at: Date.now(), res: fallback, fallback: true };
+  return fallback;
+}
+
+export async function fetchIceServers(): Promise<IceServersResponse> {
+  if (iceCache) {
+    const ttl = iceCache.fallback ? ICE_CACHE_FALLBACK_TTL_MS : ICE_CACHE_TTL_MS;
+    if (Date.now() - iceCache.at < ttl) return iceCache.res;
+  }
+  if (!iceInFlight) {
+    iceInFlight = loadIceServers().finally(() => {
+      iceInFlight = null;
+    });
+  }
+  return iceInFlight;
+}
+
+/** Warms the ICE server cache (e.g. when an incoming call starts ringing). Never throws. */
+export function prefetchIceServers(): void {
+  void fetchIceServers().catch(() => {});
+}
+
+/** Clears the cache (e.g. after a call failed to connect, so the next attempt refetches). */
+export function invalidateIceServersCache(): void {
+  iceCache = null;
 }
 
 export async function getUserAudioStream(): Promise<MediaStream> {

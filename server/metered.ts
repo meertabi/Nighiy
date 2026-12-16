@@ -58,6 +58,7 @@ interface MeteredUsageApiPayload {
 
 const USAGE_CACHE_TTL_MS = 5 * 60 * 1000; // 5-minute server cache to avoid per-call polling
 const USAGE_POLL_INTERVAL_MS = 5 * 60 * 1000;
+const USAGE_STALE_MAX_MS = 30 * 60 * 1000; // call setup may use a usage snapshot this old while refreshing
 
 let cachedUsage: { fetchedAtMs: number; status: MeteredUsageStatus } | null = null;
 let inFlightUsageFetch: Promise<MeteredUsageStatus> | null = null;
@@ -404,10 +405,31 @@ async function performMeteredUsageFetch(options?: {
 
 export async function getMeteredUsageStatus(options?: {
   forceRefresh?: boolean;
+  allowStale?: boolean;
   onQuotaStateChanged?: () => void;
 }): Promise<MeteredUsageStatus> {
   const forceRefresh = Boolean(options?.forceRefresh);
   if (!forceRefresh && cachedUsage && Date.now() - cachedUsage.fetchedAtMs < USAGE_CACHE_TTL_MS) {
+    return cachedUsage.status;
+  }
+
+  // Call setup path: answer instantly from a recent (≤ 30 min) snapshot and refresh in the
+  // background, so a call never waits on the Metered usage API. The 5-minute poller and the
+  // persisted quota flags still enforce the cutoff.
+  if (
+    !forceRefresh &&
+    options?.allowStale &&
+    cachedUsage &&
+    Date.now() - cachedUsage.fetchedAtMs < USAGE_STALE_MAX_MS
+  ) {
+    if (!inFlightUsageFetch) {
+      inFlightUsageFetch = performMeteredUsageFetch({
+        onQuotaStateChanged: options?.onQuotaStateChanged,
+      }).finally(() => {
+        inFlightUsageFetch = null;
+      });
+      inFlightUsageFetch.catch(() => {});
+    }
     return cachedUsage.status;
   }
 
@@ -460,12 +482,65 @@ export function stopMeteredTurnUsagePoller(): void {
   }
 }
 
-export async function fetchMeteredIceServers(): Promise<{
+type MeteredIceServersResult = {
   iceServers: RTCIceServer[];
   hasTurnRelay: boolean;
   relayMode: 'stun-only' | 'turn-metered';
   meteredError: string | null;
-}> {
+};
+
+// TURN credentials cache: the Metered credentials API returns the same long-lived credential set
+// for an API key, so fetching it on every call only adds 0.3–4.5 s to call setup. Successful
+// results are reused for 10 minutes (refreshed in the background after 5), failures for 15 s.
+const ICE_CACHE_FRESH_MS = 5 * 60 * 1000;
+const ICE_CACHE_MAX_MS = 10 * 60 * 1000;
+const ICE_CACHE_FAIL_MS = 15 * 1000;
+let cachedIce: { atMs: number; key: string; result: MeteredIceServersResult } | null = null;
+let inFlightIce: Promise<MeteredIceServersResult> | null = null;
+
+function iceCacheKey(): string {
+  const { meteredHost, apiKey } = resolveMeteredEnv();
+  return `${meteredHost || ''}|${apiKey ? apiKey.slice(-6) : ''}`;
+}
+
+function refreshIceCache(key: string): Promise<MeteredIceServersResult> {
+  if (inFlightIce) return inFlightIce;
+  inFlightIce = fetchMeteredIceServers()
+    .then((result) => {
+      if (result.hasTurnRelay || !cachedIce || !cachedIce.result.hasTurnRelay) {
+        cachedIce = { atMs: Date.now(), key, result };
+      }
+      return result;
+    })
+    .finally(() => {
+      inFlightIce = null;
+    });
+  return inFlightIce;
+}
+
+/** Cached wrapper around fetchMeteredIceServers() for the call setup path. */
+export async function getCachedMeteredIceServers(): Promise<MeteredIceServersResult> {
+  const key = iceCacheKey();
+  const now = Date.now();
+  if (cachedIce && cachedIce.key === key) {
+    const age = now - cachedIce.atMs;
+    const maxAge = cachedIce.result.hasTurnRelay ? ICE_CACHE_MAX_MS : ICE_CACHE_FAIL_MS;
+    if (age < maxAge) {
+      if (cachedIce.result.hasTurnRelay && age > ICE_CACHE_FRESH_MS) {
+        void refreshIceCache(key).catch(() => {});
+      }
+      return cachedIce.result;
+    }
+  }
+  return refreshIceCache(key);
+}
+
+/** Drops the cached TURN credentials (e.g. after the admin changes Metered keys). */
+export function invalidateMeteredIceCache(): void {
+  cachedIce = null;
+}
+
+export async function fetchMeteredIceServers(): Promise<MeteredIceServersResult> {
   const { meteredHost, apiKey, secretKey } = resolveMeteredEnv();
   if (!meteredHost || !apiKey) {
     return {

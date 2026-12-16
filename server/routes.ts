@@ -94,7 +94,7 @@ import { verifyFirebaseIdToken } from './firebaseAdmin.ts';
 import {
   FALLBACK_FREE_STUN_SERVERS,
   clearMeteredUsageCache,
-  fetchMeteredIceServers,
+  getCachedMeteredIceServers,
   getMeteredUsageStatus,
   isQuotaCutoffCurrentlyActive,
   resolveMeteredEnv,
@@ -4420,7 +4420,10 @@ export function createApiRouter(): express.Router {
     }
 
     // Re-evaluate live Metered quota & cycle reset before issuing TURN credentials
-    const usage = await getMeteredUsageStatus({ onQuotaStateChanged: broadcastPlatformUpdate });
+    const usage = await getMeteredUsageStatus({
+      allowStale: true,
+      onQuotaStateChanged: broadcastPlatformUpdate,
+    });
     const cfg = getPlatformConfig();
 
     if (!cfg.turnRelayEnabled) {
@@ -4443,7 +4446,8 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    const meteredResult = await fetchMeteredIceServers();
+    const meteredResult = await getCachedMeteredIceServers();
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       iceServers: meteredResult.iceServers,
       hasTurnRelay: meteredResult.hasTurnRelay,

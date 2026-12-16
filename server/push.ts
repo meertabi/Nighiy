@@ -38,6 +38,7 @@ export interface PushNotificationPayload {
   callerName?: string;
   callerUsername?: string;
   callerAvatarUrl?: string | null;
+  senderAvatarUrl?: string | null;
   status?: string;
   createdAt?: string;
 }
@@ -318,13 +319,6 @@ function isConversationMutedForUser(userId: string, conversationId: string): boo
   return Boolean(pref?.is_muted);
 }
 
-function getSenderDisplayName(userId: string): string {
-  const row = db
-    .prepare('SELECT display_name, username FROM profiles WHERE id = ?')
-    .get(userId) as { display_name?: string; username?: string } | undefined;
-  return row?.display_name?.trim() || (row?.username ? `@${row.username}` : 'p2p chats');
-}
-
 function getCallerPushMeta(callerId: string): {
   displayName: string;
   username: string | null;
@@ -410,7 +404,8 @@ export async function notifyUserNewMessagePush(params: {
     return;
   }
 
-  const senderName = getSenderDisplayName(params.senderId);
+  const senderMeta = getCallerPushMeta(params.senderId);
+  const senderName = senderMeta.displayName;
   const body = params.isFile
     ? params.mimeCategory === 'image'
       ? 'Sent an encrypted photo'
@@ -429,6 +424,7 @@ export async function notifyUserNewMessagePush(params: {
       messageId: params.messageId,
       senderId: params.senderId,
       senderName,
+      senderAvatarUrl: senderMeta.avatarUrl,
       isFile: params.isFile,
       mimeCategory: params.mimeCategory ?? null,
       ciphertext: params.ciphertext,
@@ -529,7 +525,8 @@ export async function notifyUserCallStatusPush(params: {
 }): Promise<void> {
   if (!params.calleeId || params.calleeId === params.callerId) return;
 
-  const callerName = getSenderDisplayName(params.callerId);
+  const callerMeta = getCallerPushMeta(params.callerId);
+  const callerName = callerMeta.displayName;
   const topic = `c_${params.callId.replace(/-/g, '').slice(0, 24)}`;
 
   if (params.status === 'missed') {
@@ -545,6 +542,7 @@ export async function notifyUserCallStatusPush(params: {
         callId: params.callId,
         callerId: params.callerId,
         callerName,
+        callerAvatarUrl: callerMeta.avatarUrl,
         status: 'missed',
         createdAt: params.endedAt,
       },

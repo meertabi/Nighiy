@@ -288,6 +288,22 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     }
   }, [activeCall?.callId, activeCall?.state]);
 
+  // Connect speed-up: warm the voice-call module and the ICE/TURN server list as soon as a call
+  // starts ringing (incoming) or right after sign-in, so answering never waits on that request.
+  useEffect(() => {
+    if (!user?.id || platformStatus?.voiceCallsEnabled === false) return;
+    const t = window.setTimeout(() => {
+      void import('../lib/voiceCall.ts').then((vc) => vc.prefetchIceServers()).catch(() => {});
+    }, 2500);
+    return () => window.clearTimeout(t);
+  }, [user?.id, platformStatus?.voiceCallsEnabled]);
+
+  useEffect(() => {
+    if (!activeCall || activeCall.direction !== 'incoming') return;
+    if (activeCall.state !== 'incoming' && activeCall.state !== 'connecting') return;
+    void import('../lib/voiceCall.ts').then((vc) => vc.prefetchIceServers()).catch(() => {});
+  }, [activeCall?.callId, activeCall?.direction, activeCall?.state]);
+
   const notifyConvCallChanged = useCallback((conversationId: string) => {
     for (const fn of convCallListenersRef.current) {
       fn(conversationId);
@@ -1951,6 +1967,10 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         if (icePollTimerRef.current !== null) {
           window.clearInterval(icePollTimerRef.current);
         }
+        // Fallback ICE poll (WS/Firestore trickle is primary): fast for the first seconds of
+        // connecting so a missed WS candidate costs ~0.5 s instead of 1.5 s, then back to 1.5 s.
+        const icePollStartedAt = Date.now();
+        let icePollTick = 0;
         icePollTimerRef.current = window.setInterval(async () => {
           const curr = activeCallRef.current;
           if (!curr || curr.callId !== current.callId || curr.state === 'active') {
@@ -1960,6 +1980,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             }
             return;
           }
+          icePollTick += 1;
+          if (Date.now() - icePollStartedAt > 8000 && icePollTick % 3 !== 0) return;
           try {
             const res = await apiRequest<{
               call?: CallLogItem | null;
@@ -1989,24 +2011,13 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           } catch {
             // Ignore transient poll errors
           }
-        }, 1500);
+        }, 500);
 
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
 
-        if (
-          resolvedSignalingMode === 'firestore' &&
-          resolvedFsId &&
-          myFbUid &&
-          answer.sdp
-        ) {
-          try {
-            await vc.acceptFirestoreCallSession(resolvedFsId, answer.sdp);
-          } catch {
-            // Fall back cleanly via WS
-          }
-        }
-
+        // Send the answer over the WebSocket first (fastest path to the caller); the Firestore
+        // session update and the HTTP PATCH below run in parallel instead of blocking it.
         sendWsEvent('call:signal', {
           callId: current.callId,
           conversationId: resolvedConvId,
@@ -2014,6 +2025,14 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           signalType: 'answer',
           payload: { sdp: answer.sdp, type: answer.type },
         });
+
+        const firestoreAcceptPromise: Promise<void> =
+          resolvedSignalingMode === 'firestore' && resolvedFsId && myFbUid && answer.sdp
+            ? vc.acceptFirestoreCallSession(resolvedFsId, answer.sdp).then(
+                () => undefined,
+                () => undefined // Fall back cleanly via WS / HTTP
+              )
+            : Promise.resolve();
 
         const effectiveSignalingMode =
           resolvedSignalingMode === 'firestore' && !myFbUid ? 'websocket' : resolvedSignalingMode;
@@ -2038,6 +2057,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             ...(initialCalleeIce.length > 0 ? { calleeIceCandidates: initialCalleeIce } : {}),
           }),
         });
+
+        await firestoreAcceptPromise;
 
         if (!patchRes.ok) {
           if (patchRes.status === 409 || patchRes.status === 403) {
