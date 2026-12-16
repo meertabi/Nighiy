@@ -1,7 +1,7 @@
 /**
  * Fair-share API key pool scheduler used by built-in JSON engines (Poop & Nova).
  *
- * - Up to 5 keys per pool (`KIRA_API_KEY..5` for Poop, `NOVA_API_KEY..5` for Nova).
+ * - Up to 50 keys per pool (`KIRA_API_KEY`, `KIRA_API_KEY_2..50` for Poop; `NOVA_API_KEY..50` for Nova).
  * - Every running translation job is assigned to the key with the fewest jobs.
  * - One key never runs more than `capacity` parallel requests.
  * - Jobs sharing a key split capacity cleanly (`floor(capacity / jobsOnKey)`, min 1).
@@ -10,21 +10,30 @@
  * Key values are never returned by any status function.
  */
 
-export const KIRA_KEY_ENV_NAMES = [
-  'KIRA_API_KEY',
-  'KIRA_API_KEY_2',
-  'KIRA_API_KEY_3',
-  'KIRA_API_KEY_4',
-  'KIRA_API_KEY_5',
-] as const;
+/**
+ * Keys per pool: slot 1 is `KIRA_API_KEY` / `NOVA_API_KEY`, then `_2` … `_50`. Slots 1–5 are always
+ * listed in the admin panel; slots 6+ appear once filled (Admin → API Keys → "Add another key").
+ */
+export const MAX_POOL_KEYS = 50;
+export const ALWAYS_LISTED_POOL_SLOTS = 5;
 
-export const NOVA_KEY_ENV_NAMES = [
-  'NOVA_API_KEY',
-  'NOVA_API_KEY_2',
-  'NOVA_API_KEY_3',
-  'NOVA_API_KEY_4',
-  'NOVA_API_KEY_5',
-] as const;
+function poolEnvNames(base: string): string[] {
+  const names = [base];
+  for (let i = 2; i <= MAX_POOL_KEYS; i += 1) names.push(`${base}_${i}`);
+  return names;
+}
+
+export const KIRA_KEY_ENV_NAMES: readonly string[] = poolEnvNames('KIRA_API_KEY');
+export const NOVA_KEY_ENV_NAMES: readonly string[] = poolEnvNames('NOVA_API_KEY');
+
+/** Pool key slot (1-based) for an env name like `NOVA_API_KEY_7`, or 0 when it is not a pool key. */
+export function poolKeySlotOf(envName: string): { pool: 'poop' | 'nova'; slot: number } | null {
+  const m = /^(KIRA|NOVA)_API_KEY(?:_(\d+))?$/.exec(envName);
+  if (!m) return null;
+  const slot = m[2] ? Number(m[2]) : 1;
+  if (!Number.isInteger(slot) || slot < 1 || slot > MAX_POOL_KEYS || (m[2] && slot < 2)) return null;
+  return { pool: m[1] === 'KIRA' ? 'poop' : 'nova', slot };
+}
 
 type JobToken = object;
 type JobControl = { paused?: boolean; cancelled?: boolean };
@@ -276,7 +285,11 @@ function createFairShareKeyPool(envNames: readonly string[]) {
     const cap = Math.max(1, Math.floor(Number(capacity)) || 1);
     const now = Date.now();
     const configured = new Set(getConfiguredKeyNames());
-    return envNames.map((name, idx) => {
+    const listed = envNames.filter(
+      (name, idx) => idx < ALWAYS_LISTED_POOL_SLOTS || Boolean((process.env[name] || '').trim())
+    );
+    return listed.map((name) => {
+      const idx = envNames.indexOf(name);
       const hasValue = Boolean((process.env[name] || '').trim());
       const s = keyState(name);
       const parked = configured.has(name) && s.parkedUntil > now;

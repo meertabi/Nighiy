@@ -2,6 +2,7 @@ import { db } from './db.ts';
 import { pgDb } from '../src/db/index.ts';
 import { platformSettings } from '../src/db/schema.ts';
 import { eq } from 'drizzle-orm';
+import { KIRA_KEY_ENV_NAMES, NOVA_KEY_ENV_NAMES, ALWAYS_LISTED_POOL_SLOTS, poolKeySlotOf } from './kiraKeyPool.ts';
 
 export const ADMIN_SECRET_ALLOWED_KEYS = new Set<string>([
   'GEMINI_API_KEY',
@@ -39,7 +40,19 @@ export const ADMIN_SECRET_ALLOWED_KEYS = new Set<string>([
   'FIREBASE_FCM_SERVICE_ACCOUNT',
   'VAPID_PUBLIC_KEY',
   'VAPID_PRIVATE_KEY',
+  // Poop (Kira) & Nova key pools: slots 1..50 (Admin → API Keys → "Add another key")
+  ...KIRA_KEY_ENV_NAMES,
+  ...NOVA_KEY_ENV_NAMES,
 ]);
+
+/**
+ * Extra pool slots (6+) exist only in the admin panel (there is no AI Studio Secret behind them),
+ * so an empty saved value really means "removed" and must also clear the key on other instances.
+ */
+function isAdminOnlyPoolSlot(name: string): boolean {
+  const info = poolKeySlotOf(name);
+  return Boolean(info && info.slot > ALWAYS_LISTED_POOL_SLOTS);
+}
 
 const SECRET_PREFIX = 'app_secret_';
 let lastRefreshFromCloudAt = 0;
@@ -62,6 +75,8 @@ export function applyAdminSecretOverrides(): void {
       const trimmedVal = (row.value || '').trim();
       if (trimmedVal) {
         process.env[secretName] = trimmedVal;
+      } else if (isAdminOnlyPoolSlot(secretName)) {
+        delete process.env[secretName];
       }
     }
   } catch (err) {

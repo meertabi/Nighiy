@@ -90,6 +90,7 @@ import {
   syncProfileFromCloudByUsername,
 } from './cloudSync.ts';
 import { ADMIN_SECRET_ALLOWED_KEYS } from './adminSecrets.ts';
+import { MAX_POOL_KEYS, poolKeySlotOf } from './kiraKeyPool.ts';
 import { verifyFirebaseIdToken } from './firebaseAdmin.ts';
 import {
   FALLBACK_FREE_STUN_SERVERS,
@@ -7762,6 +7763,20 @@ export function createApiRouter(): express.Router {
   );
 
   router.get('/khuljasimsim/apikeys', requireAdmin, (_req: AuthedRequest, res) => {
+    // Poop / Nova key pools: slots 2..MAX_POOL_KEYS. The UI shows slots 1-5 always, filled slots
+    // above 5, and an "Add another key" button that reveals the next empty slot.
+    const extraPoolKeyDefs = (base: string, engineLabel: string, provider: string) => {
+      const defs: Array<{ key: string; label: string; category: string; description: string }> = [];
+      for (let slot = 2; slot <= MAX_POOL_KEYS; slot += 1) {
+        defs.push({
+          key: `${base}_${slot}`,
+          label: `${engineLabel} API Key ${slot} (${provider})`,
+          category: 'translations',
+          description: `Optional extra ${engineLabel} key. New users are placed on the least busy key automatically.`,
+        });
+      }
+      return defs;
+    };
     const keysDef: Array<{
       key: string;
       label: string;
@@ -7807,17 +7822,14 @@ export function createApiRouter(): express.Router {
           },
         ],
       },
-      { key: 'KIRA_API_KEY_2', label: 'Poop API Key 2 (Kira)', category: 'translations', description: 'Optional extra Poop key. New users are placed on the least busy key automatically.' },
-      { key: 'KIRA_API_KEY_3', label: 'Poop API Key 3 (Kira)', category: 'translations', description: 'Optional extra Poop key. New users are placed on the least busy key automatically.' },
-      { key: 'KIRA_API_KEY_4', label: 'Poop API Key 4 (Kira)', category: 'translations', description: 'Optional extra Poop key. New users are placed on the least busy key automatically.' },
-      { key: 'KIRA_API_KEY_5', label: 'Poop API Key 5 (Kira)', category: 'translations', description: 'Optional extra Poop key. New users are placed on the least busy key automatically.' },
+      ...extraPoolKeyDefs('KIRA_API_KEY', 'Poop', 'Kira'),
       { key: 'KIRA_API_URL', label: 'Poop API URL (Kira)', category: 'translations', description: 'Kira endpoint base URL for the Poop translation engine.' },
       { key: 'KIRA_MODEL', label: 'Poop Model ID (Kira)', category: 'translations', description: 'Model ID used by the Poop (beta) translation engine (e.g. subq-savant-1.4 or any model available on your Kira key).' },
       {
         key: 'NOVA_API_KEY',
         label: 'Nova API Key 1 (SubQ AI · Free Daily ON)',
         category: 'translations',
-        description: 'SubQ AI API key (console.subq.ai) for the free daily Nova translation engine. Add keys 2-5 below to share load.',
+        description: 'SubQ AI API key (console.subq.ai) for the free daily Nova translation engine. Add more keys below ("Add another Nova key") to share load.',
         engineTiers: [
           {
             tier: 'nova',
@@ -7826,10 +7838,7 @@ export function createApiRouter(): express.Router {
           },
         ],
       },
-      { key: 'NOVA_API_KEY_2', label: 'Nova API Key 2 (SubQ AI)', category: 'translations', description: 'Optional extra Nova key. New users are placed on the least busy key automatically.' },
-      { key: 'NOVA_API_KEY_3', label: 'Nova API Key 3 (SubQ AI)', category: 'translations', description: 'Optional extra Nova key. New users are placed on the least busy key automatically.' },
-      { key: 'NOVA_API_KEY_4', label: 'Nova API Key 4 (SubQ AI)', category: 'translations', description: 'Optional extra Nova key. New users are placed on the least busy key automatically.' },
-      { key: 'NOVA_API_KEY_5', label: 'Nova API Key 5 (SubQ AI)', category: 'translations', description: 'Optional extra Nova key. New users are placed on the least busy key automatically.' },
+      ...extraPoolKeyDefs('NOVA_API_KEY', 'Nova', 'SubQ AI'),
       { key: 'NOVA_API_URL', label: 'Nova API URL (SubQ AI)', category: 'translations', description: 'SubQ AI OpenAI-compatible base URL (default: https://api.subq.ai/v1).' },
       { key: 'NOVA_MODEL', label: 'Nova Model ID (SubQ AI)', category: 'translations', description: 'Model ID used by the free daily Nova translation engine (e.g. subq-savant-1.4 or any model on console.subq.ai).' },
       { key: 'METERED_API_KEY', label: 'Metered API Key', category: 'calling', description: 'Metered TURN relay API key for voice calls.' },
@@ -7872,6 +7881,7 @@ export function createApiRouter(): express.Router {
           defaultModel: et.defaultModel,
         };
       });
+      const poolInfo = poolKeySlotOf(def.key);
       return {
         key: def.key,
         label: def.label,
@@ -7880,6 +7890,7 @@ export function createApiRouter(): express.Router {
         value: val,
         configured: Boolean(val.trim()),
         linkedEngines,
+        ...(poolInfo ? { pool: poolInfo.pool, slot: poolInfo.slot, maxSlots: MAX_POOL_KEYS } : {}),
       };
     });
 

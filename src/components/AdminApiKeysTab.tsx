@@ -11,6 +11,8 @@ import {
   Globe,
   Cpu,
   Loader2,
+  Plus,
+  Trash2,
 } from 'lucide-react';
 import { adminApiRequest } from '../lib/api.ts';
 import { useToast } from '../context/ToastContext.tsx';
@@ -32,7 +34,15 @@ interface ApiKeyItem {
   value: string;
   configured: boolean;
   linkedEngines?: LinkedEngineInfo[];
+  /** Poop / Nova key pool slot info (slot 1 = main key). */
+  pool?: 'poop' | 'nova';
+  slot?: number;
+  maxSlots?: number;
 }
+
+/** Pool slots 1-5 are always shown; higher slots appear when filled or added with the button. */
+const ALWAYS_SHOWN_POOL_SLOTS = 5;
+const POOL_LABEL: Record<'poop' | 'nova', string> = { poop: 'Poop', nova: 'Nova' };
 
 interface ApiKeysResponse {
   keys: ApiKeyItem[];
@@ -46,6 +56,8 @@ export function AdminApiKeysTab() {
   const [visibleValues, setVisibleValues] = useState<Record<string, boolean>>({});
   const [editValues, setEditValues] = useState<Record<string, string>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  // Extra pool slots revealed with "Add another key" (not saved yet)
+  const [revealedSlots, setRevealedSlots] = useState<Record<string, boolean>>({});
 
   // Per-tier model selection state inside API Keys cards
   const [tierModels, setTierModels] = useState<Record<string, string[]>>({});
@@ -130,6 +142,53 @@ export function AdminApiKeysTab() {
       }
     }
   }, [keysList, tierModels, loadingTierModels, handleLoadModelsForTier]);
+
+  const isPoolSlotShown = (item: ApiKeyItem): boolean => {
+    if (!item.pool || !item.slot || item.slot <= ALWAYS_SHOWN_POOL_SLOTS) return true;
+    return item.configured || Boolean(revealedSlots[item.key]);
+  };
+
+  const handleAddPoolKey = (pool: 'poop' | 'nova') => {
+    const next = keysList.find(
+      (k) => k.pool === pool && !k.configured && !isPoolSlotShown(k)
+    );
+    const emptyShown = keysList.find(
+      (k) => k.pool === pool && (k.slot || 0) > 1 && !k.configured && isPoolSlotShown(k) && !(editValues[k.key] || '').trim()
+    );
+    if (emptyShown) {
+      showToast(`${emptyShown.label} is still empty — paste the key there first.`, 'info');
+      document.getElementById(`apikey-input-${emptyShown.key}`)?.focus();
+      return;
+    }
+    if (!next) {
+      showToast(`All ${keysList.filter((k) => k.pool === pool).length} ${POOL_LABEL[pool]} key slots are in use.`, 'info');
+      return;
+    }
+    setRevealedSlots((prev) => ({ ...prev, [next.key]: true }));
+    window.setTimeout(() => document.getElementById(`apikey-input-${next.key}`)?.focus(), 50);
+  };
+
+  const handleRemovePoolKey = async (item: ApiKeyItem) => {
+    if (!window.confirm(`Remove ${item.label}? Jobs using it move to the other keys automatically.`)) return;
+    setSavingKey(item.key);
+    try {
+      await adminApiRequest('/khuljasimsim/apikeys', {
+        method: 'PUT',
+        body: JSON.stringify({ key: item.key, value: '' }),
+      });
+      setRevealedSlots((prev) => {
+        const next = { ...prev };
+        delete next[item.key];
+        return next;
+      });
+      showToast(`Removed ${item.label}.`, 'success');
+      await loadKeys();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `Failed to remove ${item.label}.`, 'error');
+    } finally {
+      setSavingKey(null);
+    }
+  };
 
   const handleSaveKey = async (apiKey: string, label: string) => {
     const val = editValues[apiKey] ?? '';
@@ -258,8 +317,13 @@ export function AdminApiKeysTab() {
       ) : (
         <div className="space-y-6">
           {categories.map((cat) => {
-            const catKeys = keysList.filter((k) => k.category === cat.id);
+            const catKeys = keysList.filter((k) => k.category === cat.id && isPoolSlotShown(k));
             if (catKeys.length === 0) return null;
+            // The last shown slot of each pool gets the "Add another key" button under it.
+            const lastPoolSlotKey: Record<string, string> = {};
+            for (const k of catKeys) {
+              if (k.pool) lastPoolSlotKey[k.pool] = k.key;
+            }
 
             return (
               <div
@@ -284,6 +348,9 @@ export function AdminApiKeysTab() {
                     const isVisible = Boolean(visibleValues[item.key]);
                     const currentVal = editValues[item.key] ?? '';
                     const isSaving = savingKey === item.key;
+
+                    const showAddPoolButton = Boolean(item.pool && lastPoolSlotKey[item.pool] === item.key);
+                    const canRemovePoolKey = Boolean(item.pool && (item.slot || 0) > 1 && item.configured);
 
                     return (
                       <div key={item.key} className="p-4 sm:p-5 space-y-3">
@@ -313,6 +380,7 @@ export function AdminApiKeysTab() {
                         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                           <div className="relative flex-1">
                             <input
+                              id={`apikey-input-${item.key}`}
                               type={isVisible ? 'text' : 'password'}
                               value={currentVal}
                               onChange={(e) =>
@@ -358,7 +426,33 @@ export function AdminApiKeysTab() {
                             <Save className={`w-3.5 h-3.5 ${isSaving ? 'animate-pulse' : ''}`} />
                             {isSaving ? 'Saving...' : 'Save Key'}
                           </button>
+                          {canRemovePoolKey && (
+                            <button
+                              type="button"
+                              disabled={isSaving}
+                              onClick={() => void handleRemovePoolKey(item)}
+                              className="px-3 py-2.5 rounded-xl border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                              title="Remove this key"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Remove
+                            </button>
+                          )}
                         </div>
+
+                        {showAddPoolButton && item.pool && (
+                          <button
+                            type="button"
+                            onClick={() => handleAddPoolKey(item.pool!)}
+                            className="w-full sm:w-auto px-4 py-2.5 rounded-xl border border-dashed border-[#00A884]/60 text-[#00A884] hover:bg-[#00A884]/10 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            Add another {POOL_LABEL[item.pool]} key
+                            <span className="font-normal text-slate-500 dark:text-slate-400">
+                              ({keysList.filter((k) => k.pool === item.pool && k.configured).length} in use, up to {item.maxSlots || 50})
+                            </span>
+                          </button>
+                        )}
 
                         {item.linkedEngines && item.linkedEngines.length > 0 && (
                           <div className="mt-2 p-3.5 rounded-xl bg-slate-50/90 dark:bg-[#192329] border border-slate-200/80 dark:border-slate-700/70 space-y-3">
