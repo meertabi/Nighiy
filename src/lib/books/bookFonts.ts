@@ -194,6 +194,19 @@ export function applyFontPlan(doc: Document, plan: FontPlan): Promise<void> {
     const declared = (root.getAttribute('lang') || '').toLowerCase().split('-')[0];
     if (plan.lang && declared !== plan.lang.split('-')[0]) root.setAttribute('lang', plan.lang);
     if (plan.rtl && root.getAttribute('dir') !== 'rtl' && !doc.body?.getAttribute('dir')) root.setAttribute('dir', 'rtl');
+    // A left-to-right page must not be laid out right-to-left because the BOOK is marked with a
+    // right-to-left language (the reader engine copies the book language onto every page). This is
+    // the case of bilingual books (English original + Urdu translation): the page follows the
+    // original, and the translation paragraphs get their own direction below (tagBlockLanguages).
+    // Runs before the page is laid out, so page turning follows it too.
+    else if (plan.lang && !plan.rtl && root.getAttribute('dir') === 'rtl') {
+      const bodyDir = (doc.body?.getAttribute('dir') || '').toLowerCase();
+      const bilingual = Boolean(doc.body?.querySelector('.p2p-bilingual-tr'));
+      if (!bodyDir || bilingual) {
+        root.setAttribute('dir', 'ltr');
+        if (bilingual && bodyDir === 'rtl') doc.body!.setAttribute('dir', 'ltr');
+      }
+    }
     // bilingual page: paragraphs in another language get that language's font too
     let others: FontPlan[] = [];
     try {

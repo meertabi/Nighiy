@@ -1699,7 +1699,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                           Original paragraph with translation right beneath it.
                         </p>
                         <div className="pt-1.5 text-[11px] space-y-0.5 text-slate-600 dark:text-zinc-300">
-                          <p className="truncate opacity-80">
+                          <p dir="auto" className="truncate opacity-80">
                             {activeJob.targetLanguage === 'English' ? '港のそばでランタンが灯っていた。' : LAYOUT_SOURCE_SAMPLE}
                           </p>
                           <p
@@ -2237,7 +2237,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                     const isEditingThis = editingSegId === seg.id;
                     return (
                       <div key={seg.id} className="p-4 sm:p-5 space-y-2">
-                        <p className="text-sm text-slate-600 dark:text-zinc-400 leading-relaxed">
+                        <p dir="auto" className="text-sm text-slate-600 dark:text-zinc-400 leading-relaxed">
                           {seg.originalText}
                         </p>
                         {isEditingThis ? (

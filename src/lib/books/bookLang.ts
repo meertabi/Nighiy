@@ -323,6 +323,37 @@ function docText(doc: Document | null | undefined): string {
   }
 }
 
+/** Class of the translation blocks in books made by the P2P translator in bilingual mode. */
+const BILINGUAL_TR_SEL = '.p2p-bilingual-tr';
+
+/**
+ * Bilingual book from the P2P translator: the ORIGINAL text (without the translation blocks) and
+ * the translation language. The original is the page's main language, so it decides the page
+ * direction (an English original with an Urdu translation stays left-to-right). Null otherwise.
+ */
+function bilingualOriginal(doc: Document | null | undefined, limit = 8000): { text: string; trLang: string } | null {
+  try {
+    const body = doc?.body;
+    const first = body?.querySelector(BILINGUAL_TR_SEL);
+    if (!body || !first) return null;
+    const trLang = metaLanguage(first.getAttribute('lang') || first.getAttributeNS(XML_NS, 'lang') || '');
+    const parts: string[] = [];
+    let len = 0;
+    const walker = doc!.createTreeWalker(body, 4 /* NodeFilter.SHOW_TEXT */);
+    for (let n = walker.nextNode(); n && len < limit; n = walker.nextNode()) {
+      const parent = n.parentElement;
+      if (!parent || parent.closest(BILINGUAL_TR_SEL)) continue;
+      const t = n.nodeValue || '';
+      if (!t.trim()) continue;
+      parts.push(t);
+      len += t.length;
+    }
+    return { text: parts.join(' ').replace(/\s+/g, ' ').trim(), trLang };
+  } catch {
+    return null;
+  }
+}
+
 /** Language of a whole book: metadata + text of up to three chapters from different places. */
 export async function detectBookLanguage(book: AnyBook): Promise<string> {
   const meta = metaLanguage(book?.metadata?.language);
@@ -332,19 +363,30 @@ export async function detectBookLanguage(book: AnyBook): Promise<string> {
   const picks = Array.from(new Set([Math.floor(linear.length * 0.15), Math.floor(linear.length * 0.5), Math.floor(linear.length * 0.8)]))
     .map((i) => linear[Math.min(linear.length - 1, Math.max(0, i))]);
   let text = '';
+  let biText = '';
+  let biTrLang = '';
   for (const s of picks) {
     try {
       const doc = await Promise.race([
         Promise.resolve(s.createDocument()),
         new Promise<null>((r) => window.setTimeout(() => r(null), 1500)),
       ]);
+      const bi = bilingualOriginal(doc as Document | null, 5000);
+      if (bi) {
+        biText += ` ${bi.text}`;
+        if (bi.trLang) biTrLang = bi.trLang;
+      }
       text += ` ${docText(doc as Document | null).slice(0, 5000)}`;
     } catch {
       // ignore unreadable chapters
     }
     if (text.length > 9000) break;
   }
-  const lang = decideLanguage(meta, text.trim() ? guessTextLanguage(text) : null);
+  // P2P bilingual book: the book language is the original's (older translator builds wrote the
+  // translation language into the metadata)
+  const lang = biText.trim().length > 40
+    ? decideLanguage(meta && meta !== biTrLang ? meta : '', guessTextLanguage(biText)) || meta
+    : decideLanguage(meta, text.trim() ? guessTextLanguage(text) : null);
   try {
     if (book && typeof book === 'object') bookOthers.set(book, text.trim() ? otherScriptLanguages(text, lang) : []);
   } catch {
@@ -362,6 +404,15 @@ export function bookOtherLanguages(book: AnyBook): string[] {
 
 /** Language of one chapter document, falling back to the book language for short chapters. */
 export function detectDocLanguage(doc: Document, bookLang: string): string {
+  const bi = bilingualOriginal(doc);
+  if (bi && bi.text.length > 40) {
+    // the page language is the original's; older translator builds marked the page (and the
+    // book) with the translation language, so that mark is ignored here
+    const guess = guessTextLanguage(bi.text);
+    const declared = metaLanguage(doc.documentElement?.getAttribute('lang') || doc.documentElement?.getAttribute('xml:lang') || '');
+    const hint = [declared, bookLang].find((l) => l && l !== bi.trLang) || '';
+    return decideLanguage(hint, guess) || bookLang;
+  }
   const text = docText(doc);
   const guess = guessTextLanguage(text.slice(0, 8000));
   if (guess.letters < 120) return bookLang;
@@ -493,7 +544,17 @@ export function tagBlockLanguages(doc: Document, docLang: string): string[] {
     const el = all[i];
     if (el.querySelector(BLOCK_SEL)) continue;
     if (el.closest('pre, code, svg, math')) continue;
-    const text = el.textContent || '';
+    let text = el.textContent || '';
+    // Bilingual heading: "Chapter One<br><span class=p2p-bilingual-tr>پہلا باب</span>". The heading
+    // and its translation are judged separately so each gets its own font and direction.
+    const inner = el.querySelectorAll(`span${BILINGUAL_TR_SEL}`);
+    for (let k = 0; k < inner.length && k < 4; k++) {
+      const sp = inner[k];
+      const t = sp.textContent || '';
+      text = text.replace(t, ' ');
+      const ssc = countScripts(t);
+      if (ssc.letters >= 2 && ssc.top) blocks.push({ el: sp, sc: ssc, explicit: explicitLangOf(sp), text: t });
+    }
     const sc = countScripts(text);
     if (sc.letters < 2 || !sc.top) continue;
     blocks.push({ el, sc, explicit: explicitLangOf(el), text });

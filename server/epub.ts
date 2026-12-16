@@ -824,37 +824,72 @@ function injectDocumentAttributesAndStyle(
   html: string,
   bcp47: string,
   dir: 'rtl' | 'ltr',
-  mode: 'bilingual' | 'only'
+  mode: 'bilingual' | 'only',
+  sourceDir: 'rtl' | 'ltr' = 'ltr'
 ): string {
-  const rtlRule =
+  // Bilingual: only the translation blocks get the target direction. The page itself keeps the
+  // ORIGINAL language and direction (before, the page was marked as the target language, so readers
+  // laid an English original out right-to-left like the Urdu translation).
+  const trRule =
     dir === 'rtl'
-      ? '.p2p-bilingual-tr, [dir="rtl"] { direction: rtl; unicode-bidi: plaintext; text-align: right; line-height: 1.9; }'
-      : '.p2p-bilingual-tr { direction: ltr; line-height: 1.65; }';
+      ? '.p2p-bilingual-tr { direction: rtl; unicode-bidi: plaintext; text-align: right; line-height: 1.9; }'
+      : '.p2p-bilingual-tr { direction: ltr; unicode-bidi: plaintext; text-align: left; line-height: 1.65; }';
+  const onlyRule =
+    dir === 'rtl'
+      ? '[dir="rtl"] { direction: rtl; unicode-bidi: plaintext; text-align: right; line-height: 1.9; }'
+      : '';
+
+  // Latin / Urdu / Devanagari text in a vertical Japanese page is turned on its side: lay the page
+  // out horizontally unless the translation is Japanese or Chinese.
+  const horizontalRule = /^(ja|zh)/i.test(bcp47)
+    ? ''
+    : 'html, body, body * { writing-mode: horizontal-tb !important; -webkit-writing-mode: horizontal-tb !important; -epub-writing-mode: horizontal-tb !important; }';
 
   const styleBlock =
     mode === 'bilingual'
       ? // No border or opacity on the translation: a side line looked like a line drawn on the text in
         // many readers, and opacity on every paragraph is slow on weak phones. Spacing alone separates them.
-        `<style type="text/css">.p2p-bilingual-tr{margin-top:0.3em;margin-bottom:1em;}span.p2p-bilingual-tr{display:block;margin:0.2em 0 0;}${rtlRule}</style>`
-      : `<style type="text/css">${rtlRule}</style>`;
+        `<style type="text/css">.p2p-bilingual-tr{margin-top:0.3em;margin-bottom:1em;}span.p2p-bilingual-tr{display:block;margin:0.2em 0 0;}${trRule}${horizontalRule}</style>`
+      : onlyRule || horizontalRule
+        ? `<style type="text/css">${onlyRule}${horizontalRule}</style>`
+        : '';
 
   let out = html.replace(/<html\b([^>]*)>/i, (_full, attrs: string) => {
-    const cleaned = String(attrs || '')
-      .replace(/\s+(lang|xml:lang|dir)\s*=\s*(?:"[^"]*"|'[^']*')/gi, '')
-      .trim();
+    const raw = String(attrs || '');
+    if (mode === 'bilingual') {
+      // keep the original lang; state the original direction so no reader guesses it from the
+      // translation language
+      if (/\sdir\s*=/i.test(raw)) return `<html${raw}>`;
+      return `<html${raw.replace(/\s+$/, '')} dir="${sourceDir}">`;
+    }
+    const cleaned = raw.replace(/\s+(lang|xml:lang|dir)\s*=\s*(?:"[^"]*"|'[^']*')/gi, '').trim();
     const prefix = cleaned ? ` ${cleaned}` : '';
-    return mode === 'only'
-      ? `<html${prefix} lang="${bcp47}" xml:lang="${bcp47}" dir="${dir}">`
-      : `<html${prefix} lang="${bcp47}" xml:lang="${bcp47}">`;
+    return `<html${prefix} lang="${bcp47}" xml:lang="${bcp47}" dir="${dir}">`;
   });
 
-  if (mode === 'only' && dir === 'rtl') {
-    out = out.replace(/<body\b([^>]*)>/i, (_full, attrs: string) => {
-      const cleaned = String(attrs || '').replace(/\s+dir\s*=\s*(?:"[^"]*"|'[^']*')/gi, '').trim();
-      return `<body${cleaned ? ` ${cleaned}` : ''} dir="rtl">`;
+  if (mode === 'bilingual') {
+    // body too: in HTML the body's direction is the page direction (CSS Writing Modes), and some
+    // reading systems (Readium) add dir="rtl" to a body that has none when the book has an RTL language
+    out = out.replace(/<body\b([^>]*)>/i, (full, attrs: string) => {
+      const a = String(attrs || '');
+      if (/\sdir\s*=/i.test(a)) return full;
+      return `<body${a.replace(/\s+$/, '')} dir="${sourceDir}">`;
     });
   }
 
+  if (mode === 'only') {
+    // the body direction of the original (e.g. dir="rtl" in an Urdu book translated to English)
+    // must follow the translation too
+    out = out.replace(/<body\b([^>]*)>/i, (full, attrs: string) => {
+      const a = String(attrs || '');
+      const hasDir = /\sdir\s*=/i.test(a);
+      if (!hasDir && dir === 'ltr') return full;
+      const cleaned = a.replace(/\s+dir\s*=\s*(?:"[^"]*"|'[^']*')/gi, '').trim();
+      return `<body${cleaned ? ` ${cleaned}` : ''} dir="${dir}">`;
+    });
+  }
+
+  if (!styleBlock) return out;
   if (/<\/head>/i.test(out)) {
     out = out.replace(/<\/head>/i, `${styleBlock}</head>`);
   } else {
@@ -863,19 +898,79 @@ function injectDocumentAttributesAndStyle(
   return out;
 }
 
+/** Direction of the ORIGINAL text of a book (Arabic-script / Hebrew letters → rtl). */
+function detectSourceDir(chapters: EpubChapter[]): 'rtl' | 'ltr' {
+  let rtl = 0;
+  let other = 0;
+  let seen = 0;
+  for (const ch of chapters) {
+    for (const seg of ch.segments) {
+      const text = seg.plainText || '';
+      for (const c of text) {
+        if (++seen > 40000) break;
+        const cp = c.codePointAt(0) || 0;
+        if ((cp >= 0x0590 && cp <= 0x08ff) || (cp >= 0xfb1d && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfeff)) rtl += 1;
+        else if (/\p{L}/u.test(c)) other += 1;
+      }
+      if (seen > 40000) break;
+    }
+    if (seen > 40000) break;
+  }
+  return rtl > other ? 'rtl' : 'ltr';
+}
+
+function isCjkTarget(lang: string): boolean {
+  return lang === 'Japanese' || lang === 'Chinese';
+}
+
 function updateOpfMetadata(
   opfXml: string,
   targetLanguage: SupportedLanguage,
   translatedTitle: string | undefined,
-  mode: 'bilingual' | 'only'
+  mode: 'bilingual' | 'only',
+  sourceDir: 'rtl' | 'ltr' = 'ltr'
 ): string {
   const bcp47 = getBcp47Code(targetLanguage);
   let out = opfXml;
 
-  if (/<dc:language\b[^>]*>[\s\S]*?<\/dc:language>/i.test(out)) {
-    out = out.replace(/<dc:language\b[^>]*>[\s\S]*?<\/dc:language>/i, `<dc:language>${bcp47}</dc:language>`);
-  } else if (/<\/metadata>/i.test(out)) {
-    out = out.replace(/<\/metadata>/i, `  <dc:language>${bcp47}</dc:language>\n  </metadata>`);
+  const langRe = /<dc:language\b[^>]*>([\s\S]*?)<\/dc:language>/gi;
+  if (mode === 'bilingual') {
+    // The original language stays the FIRST (main) language, the translation is added as a second
+    // one. Readers take the book direction from the first language, so an English original with an
+    // Urdu translation stays left-to-right.
+    const langs = [...out.matchAll(langRe)].map((m) => m[1].trim().toLowerCase());
+    if (!langs.includes(bcp47.toLowerCase())) {
+      let lastEnd = -1;
+      for (const m of out.matchAll(langRe)) lastEnd = (m.index || 0) + m[0].length;
+      if (lastEnd >= 0) {
+        out = `${out.slice(0, lastEnd)}\n    <dc:language>${bcp47}</dc:language>${out.slice(lastEnd)}`;
+      } else if (/<\/metadata>/i.test(out)) {
+        out = out.replace(/<\/metadata>/i, `  <dc:language>${bcp47}</dc:language>\n  </metadata>`);
+      }
+    }
+  } else {
+    if (/<dc:language\b[^>]*>[\s\S]*?<\/dc:language>/i.test(out)) {
+      // only the translation is left: one language
+      let first = true;
+      out = out.replace(/\s*<dc:language\b[^>]*>[\s\S]*?<\/dc:language>/gi, (m) => {
+        if (!first) return '';
+        first = false;
+        return m.replace(/<dc:language\b[^>]*>[\s\S]*?<\/dc:language>/i, `<dc:language>${bcp47}</dc:language>`);
+      });
+    } else if (/<\/metadata>/i.test(out)) {
+      out = out.replace(/<\/metadata>/i, `  <dc:language>${bcp47}</dc:language>\n  </metadata>`);
+    }
+  }
+
+  // Page turning: "only" follows the translation, "bilingual" follows the original. A Japanese
+  // (vertical, right-to-left) original translated to English is laid out horizontally (see
+  // horizontalRule), so it turns pages left-to-right. Japanese / Chinese targets keep the original.
+  if (!isCjkTarget(targetLanguage)) {
+    const progression = mode === 'only' ? (isRtlLanguage(targetLanguage) ? 'rtl' : 'ltr') : sourceDir;
+    out = out.replace(/(<spine\b[^>]*?)\s+page-progression-direction\s*=\s*(?:"[^"]*"|'[^']*')/i, '$1');
+    if (progression === 'rtl') out = out.replace(/<spine\b/i, '<spine page-progression-direction="rtl"');
+    // EPUB 2 / Kindle hint for vertical books
+    out = out.replace(/\s*<meta\b[^>]*name\s*=\s*["']primary-writing-mode["'][^>]*\/?>/gi, '');
   }
 
   if (translatedTitle && translatedTitle.trim()) {
@@ -982,6 +1077,7 @@ export async function exportTranslatedEpub(params: {
 
   const bcp47 = getBcp47Code(params.targetLanguage);
   const dir: 'rtl' | 'ltr' = isRtlLanguage(params.targetLanguage) ? 'rtl' : 'ltr';
+  const sourceDir = detectSourceDir(params.chapters);
 
   const chapterByZipPath = new Map<string, EpubChapter>();
   for (const ch of params.chapters) {
@@ -996,7 +1092,7 @@ export async function exportTranslatedEpub(params: {
 
     if (entryName.toLowerCase() === params.opfPath.toLowerCase()) {
       const origOpf = await entry.async('string');
-      const nextOpf = updateOpfMetadata(origOpf, params.targetLanguage, params.translatedTitle, params.mode);
+      const nextOpf = updateOpfMetadata(origOpf, params.targetLanguage, params.translatedTitle, params.mode, sourceDir);
       outZip.file(entryName, nextOpf, { compression: 'DEFLATE' });
       continue;
     }
@@ -1037,7 +1133,7 @@ export async function exportTranslatedEpub(params: {
         rendered = rendered.replace(token, () => replacement);
       }
 
-      rendered = injectDocumentAttributesAndStyle(rendered, bcp47, dir, params.mode);
+      rendered = injectDocumentAttributesAndStyle(rendered, bcp47, dir, params.mode, sourceDir);
       outZip.file(entryName, rendered, { compression: 'DEFLATE' });
       continue;
     }
