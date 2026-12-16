@@ -12,6 +12,26 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      // Privacy: AI Studio saves chat attachments (round notes, prompts, screenshots) under
+      // public/assets/aistudio/. Keep them (and any Markdown file) out of the built website.
+      {
+        name: 'p2p-strip-ai-studio-attachments',
+        apply: 'build',
+        enforce: 'post',
+        writeBundle(options) {
+          const outDir = path.resolve(options.dir || 'dist');
+          fs.rmSync(path.join(outDir, 'assets', 'aistudio'), { recursive: true, force: true });
+          const stack = [outDir];
+          while (stack.length > 0) {
+            const dir = stack.pop()!;
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) stack.push(full);
+              else if (/\.md(\.br|\.gz)?$/i.test(entry.name)) fs.rmSync(full, { force: true });
+            }
+          }
+        },
+      },
       // P2P Books on older iPhones (iOS 15 – 16.3): foliate-js uses a regex lookbehind, which
       // older Safari cannot even parse (the whole reader chunk fails to load). Rewrite it to an
       // equivalent capture group. Build targets below lower the rest of the syntax.
@@ -128,6 +148,8 @@ export default defineConfig(() => {
           globIgnores: [
             '**/assets/{noto-*,frank-ruhl-libre-*,pt-serif-*,literata-*,eb-garamond-*,crimson-pro-*}.woff2',
             '**/assets/pdf.worker*',
+            '**/assets/aistudio/**',
+            '**/*.md',
           ],
           cleanupOutdatedCaches: true,
           clientsClaim: true,

@@ -63,6 +63,22 @@ async function startServer() {
     next();
   });
 
+  // Privacy: never serve AI Studio chat attachments (round notes / prompts / screenshots that
+  // AI Studio saves under public/assets/aistudio/) or any Markdown file from the website.
+  app.disable('x-powered-by');
+  app.use((req, res, next) => {
+    const reqPath = req.path.toLowerCase();
+    const isPrivateFile =
+      reqPath === '/assets/aistudio' ||
+      reqPath.startsWith('/assets/aistudio/') ||
+      (!reqPath.startsWith('/api/') && /\.md(\.br|\.gz)?$/.test(reqPath));
+    if (isPrivateFile) {
+      res.status(404).type('text/plain').send('Not found');
+      return;
+    }
+    next();
+  });
+
   // 2a. Temporary ban gate (checked before JSON parsing or API router)
   app.use((req, res, next) => {
     const ip = extractClientIp(req);

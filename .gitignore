@@ -6,3 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
+# AI Studio chat attachments (round notes, prompts, screenshots) — never publish
+public/assets/aistudio/
