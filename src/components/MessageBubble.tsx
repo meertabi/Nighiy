@@ -12,17 +12,20 @@ import {
   Forward,
   Loader2,
   MoreVertical,
+  Play,
   Plus,
   Reply,
   RotateCcw,
   SmilePlus,
   Timer,
   Trash2,
+  Video,
 } from 'lucide-react';
 import type { EncryptedAttachmentMeta, EncryptedMessage } from '../types/index.ts';
 import { classifyMediaCategory, formatChatTimestamp, formatFileSize } from '../lib/validation.ts';
 import { apiDownloadBufferWithProgress } from '../lib/api.ts';
 import { decryptFileToBlobAuto, decryptTextFromPeer } from '../lib/crypto.ts';
+import { peekDecryptedAttachment, rememberDecryptedAttachment } from '../lib/attachmentMedia.ts';
 import {
   cacheEncryptedMediaBuffer,
   getCachedEncryptedMediaBuffer,
@@ -201,6 +204,8 @@ interface MessageBubbleProps {
   disableDelete?: boolean;
   disableDeleteForEveryone?: boolean;
   onDownloadError?: (message: string) => void;
+  /** Open the full-screen photo / video viewer at this message. */
+  onOpenMedia?: (messageId: string) => void;
   onCopy: (text: string) => void;
   onReply: (message: EncryptedMessage) => void;
   /** Hide Reply + disable swipe / double-click reply (e.g. blocked chat). */
@@ -263,6 +268,7 @@ function MessageBubbleView({
   disableDelete = false,
   disableDeleteForEveryone = false,
   onDownloadError,
+  onOpenMedia,
   onCopy,
   onReply,
   disableReply = false,
@@ -303,6 +309,9 @@ function MessageBubbleView({
   const isImage =
     message.attachment?.mimeCategory === 'image' ||
     classifyMediaCategory(meta?.mimeType, meta?.ext, message.attachment?.mimeCategory) === 'image';
+  const isVideo =
+    !isImage &&
+    classifyMediaCategory(meta?.mimeType, meta?.ext, message.attachment?.mimeCategory) === 'video';
 
   const canReact =
     Boolean(onReact) &&
@@ -729,6 +738,15 @@ function MessageBubbleView({
         return;
       }
       try {
+        // Already decrypted in this session (scrolling back, or opened in the viewer) -> instant.
+        const memHit = peekDecryptedAttachment(message.attachment.id);
+        if (memHit) {
+          if (cancelled) return;
+          const url = URL.createObjectURL(memHit.blob);
+          revokedUrl = url;
+          setPreviewUrl(url);
+          return;
+        }
         let activeMeta = meta;
         if (!activeMeta) {
           for (const priv of privateCandidates) {
@@ -815,6 +833,7 @@ function MessageBubbleView({
         }
 
         if (!decryptedBlob || cancelled) return;
+        rememberDecryptedAttachment(message.attachment.id, { blob: decryptedBlob, meta: activeMeta });
         const url = URL.createObjectURL(decryptedBlob);
         revokedUrl = url;
         setPreviewUrl(url);
@@ -1232,12 +1251,29 @@ function MessageBubbleView({
               <div className="mb-1.5 space-y-2" data-no-dblclick-reply="true">
                 {isImage && previewUrl && (
                   <div className="relative inline-block overflow-hidden rounded-xl bg-black/5 dark:bg-black/20">
-                    <img
-                      src={previewUrl}
-                      alt={displayFileName}
-                      referrerPolicy="no-referrer"
-                      className="max-h-72 w-auto rounded-xl object-contain"
-                    />
+                    {onOpenMedia ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenMedia(message.id)}
+                        aria-label={`Open ${displayFileName}`}
+                        className="block p-0 m-0 border-0 bg-transparent cursor-zoom-in"
+                      >
+                        <img
+                          src={previewUrl}
+                          alt={displayFileName}
+                          referrerPolicy="no-referrer"
+                          draggable={false}
+                          className="max-h-72 w-auto rounded-xl object-contain"
+                        />
+                      </button>
+                    ) : (
+                      <img
+                        src={previewUrl}
+                        alt={displayFileName}
+                        referrerPolicy="no-referrer"
+                        className="max-h-72 w-auto rounded-xl object-contain"
+                      />
+                    )}
                     <button
                       type="button"
                       onClick={() => void handleDownloadAttachment()}
@@ -1298,6 +1334,24 @@ function MessageBubbleView({
                       )}
                     </button>
                   </div>
+                )}
+                {isVideo && onOpenMedia && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenMedia(message.id)}
+                    aria-label={`Play ${displayFileName}`}
+                    className="relative block w-[240px] max-w-full aspect-video rounded-xl overflow-hidden bg-gradient-to-br from-slate-800 via-slate-900 to-black text-white active:scale-[0.985] transition-transform"
+                  >
+                    <span className="absolute inset-0 flex items-center justify-center">
+                      <span className="w-14 h-14 rounded-full bg-black/45 backdrop-blur-sm border border-white/25 flex items-center justify-center shadow-lg">
+                        <Play className="w-6 h-6 fill-white text-white ml-0.5" />
+                      </span>
+                    </span>
+                    <span className="absolute left-2 bottom-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-white/90">
+                      <Video className="w-3.5 h-3.5" />
+                      {formatFileSize(meta?.fileSize || message.attachment.fileSizeBytes)}
+                    </span>
+                  </button>
                 )}
                 <div className="p-2.5 rounded-xl bg-black/5 dark:bg-black/25 border border-black/5 dark:border-white/10">
                   <div className="flex items-center justify-between gap-3">

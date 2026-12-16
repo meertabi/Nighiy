@@ -5,6 +5,23 @@
     "": {
       "name": "react-example",
       "dependencies": {
+        "@fontsource/crimson-pro": "5.3.1",
+        "@fontsource/eb-garamond": "5.3.1",
+        "@fontsource/frank-ruhl-libre": "5.3.1",
+        "@fontsource/literata": "5.3.1",
+        "@fontsource/noto-naskh-arabic": "5.3.1",
+        "@fontsource/noto-nastaliq-urdu": "5.3.1",
+        "@fontsource/noto-serif-bengali": "5.3.1",
+        "@fontsource/noto-serif-devanagari": "5.3.1",
+        "@fontsource/noto-serif-gujarati": "5.3.1",
+        "@fontsource/noto-serif-gurmukhi": "5.3.1",
+        "@fontsource/noto-serif-kannada": "5.3.1",
+        "@fontsource/noto-serif-malayalam": "5.3.1",
+        "@fontsource/noto-serif-sinhala": "5.3.1",
+        "@fontsource/noto-serif-tamil": "5.3.1",
+        "@fontsource/noto-serif-telugu": "5.3.1",
+        "@fontsource/noto-serif-thai": "5.3.1",
+        "@fontsource/pt-serif": "5.3.1",
         "@google/genai": "^3.6.1",
         "@pixiv/three-vrm": "3.6.1",
         "@pixiv/three-vrm-animation": "3.6.1",
@@ -17,6 +34,7 @@
         "pg": "^8.23.1",
         "web-push": "^4.0.0",
         "ws": "^8.23.0",
+        "yet-another-react-lightbox": "^3.33.2",
       },
       "devDependencies": {
         "@firebase/eslint-plugin-security-rules": "^0.0.2",
@@ -403,6 +421,40 @@
     "@firebase/util": ["@firebase/util@1.15.3", "", { "dependencies": { "tslib": "^2.1.0" }, "hasInstallScript": true }, ""],
 
     "@firebase/webchannel-wrapper": ["@firebase/webchannel-wrapper@1.0.7", "", {}, ""],
+
+    "@fontsource/crimson-pro": ["@fontsource/crimson-pro@5.3.1", "", {}, "sha512-8BWpPLZ05un+zPJFj1x85TBY/3jfdZMOtjNCqItpIjOhQ11i4dT+pzvNm7G7eVA3TqtAxEbsQKxiIWPiqmgvmg=="],
+
+    "@fontsource/eb-garamond": ["@fontsource/eb-garamond@5.3.1", "", {}, "sha512-rKimc2/mIGE1pYiEr9AlORAUh53rpw1xFcbE98BDNnFo8b8J6mofOwxO+fdtTxmCQEX2Kj6JI5vRCMAhLZjdog=="],
+
+    "@fontsource/frank-ruhl-libre": ["@fontsource/frank-ruhl-libre@5.3.1", "", {}, "sha512-iLPZkd61hTouj6ndx2KQi2Wz8ObVYAN4mEzYUNY9K4Gj9c1hS6usB7uLQJHY5ZomO6f/4+COdRUM1dm/MwFIEQ=="],
+
+    "@fontsource/literata": ["@fontsource/literata@5.3.1", "", {}, "sha512-qcxAcxa/JMLbPHHGTV759HD3peVXKTB4pnfxnegSz1BbJwFs448zv8ek46nb5xHE349Ms1W0/L2ZmB8dz4OFag=="],
+
+    "@fontsource/noto-naskh-arabic": ["@fontsource/noto-naskh-arabic@5.3.1", "", {}, "sha512-1EDpVBD2S+vjh4UdIJl4rzV6365vvSxhmawTvRAiDWTyQMQtbA4FlDJDe8v+j1Ai24rbjyhmh0baESnrSYBrJA=="],
+
+    "@fontsource/noto-nastaliq-urdu": ["@fontsource/noto-nastaliq-urdu@5.3.1", "", {}, "sha512-Ie9n3oPY2oJSjX7+P00pjwErOjgLClWDve/5caTf1vU8OC7cf31b68TXEWO29sSZeu93r0yUIqylqkOlitOsxg=="],
+
+    "@fontsource/noto-serif-bengali": ["@fontsource/noto-serif-bengali@5.3.1", "", {}, "sha512-26yzYtxUGdLwI4RcRpkrE57wN/K+ANeYPGbP0z37zEoQmoFG7Ve3I7ewjsbr47Nk4LkrR2abuw5jdEjxTmB49A=="],
+
+    "@fontsource/noto-serif-devanagari": ["@fontsource/noto-serif-devanagari@5.3.1", "", {}, "sha512-Vlx+hNzYRKGCyXKMOLjDrqmyznC/ceJkmMkZPfzAtVeQ559AXMplLSA5h3KM8g5jquez76YowLA554RBSugbXQ=="],
+
+    "@fontsource/noto-serif-gujarati": ["@fontsource/noto-serif-gujarati@5.3.1", "", {}, "sha512-21p7bqY6pIF/hGjr2qP+t4cBVS1Ds7VfxJ1r7Ym9GKd2zdH2qtSWzvB7CBorp1nX2gGEoVE2/V4cIRHcqbhfUA=="],
+
+    "@fontsource/noto-serif-gurmukhi": ["@fontsource/noto-serif-gurmukhi@5.3.1", "", {}, "sha512-1AYoP4/+8+4qypX2khpofJ3k2N+w0+X5MSVxeC1b992aoCMI3LP4d4w1lqnKZyjX0hjB8P+B9dKQfnpgguY8AA=="],
+
+    "@fontsource/noto-serif-kannada": ["@fontsource/noto-serif-kannada@5.3.1", "", {}, "sha512-LJuBJeKhB6tH9d8hBVxXSihwaE4UmUo2+V1dEonnuX/TeqPcwop8wj4OHGeR9NZDFVuwecIUznxmwZsRcYbEHQ=="],
+
+    "@fontsource/noto-serif-malayalam": ["@fontsource/noto-serif-malayalam@5.3.1", "", {}, "sha512-l+UwKeTK+iUpMWh14flZFlyp/fvfYH7ZB2ezpeGbHlzm7pMpMGQ1c+Ka5IeY2biIAbOkXtJeQldAdUJTBuQ9Tg=="],
+
+    "@fontsource/noto-serif-sinhala": ["@fontsource/noto-serif-sinhala@5.3.1", "", {}, "sha512-HRc4VTkOvOb2W5gALOhSDfgewfL+76EOw3KyYud9UJPjwTaZdDCDEvaeSc6kKAT68CgrOacVqip7t04d5Dxt1w=="],
+
+    "@fontsource/noto-serif-tamil": ["@fontsource/noto-serif-tamil@5.3.1", "", {}, "sha512-gZK+wm/ueDKLpRVZqHon91ylnx+ZBQl51E/egMKCuAEXyz2UGWYBj+SZwCRNcwK3bLe26eE98c6Bwx1Tyo4oAg=="],
+
+    "@fontsource/noto-serif-telugu": ["@fontsource/noto-serif-telugu@5.3.1", "", {}, "sha512-2sFwyMA3Zz+b5B0kPdG7VoLBkcUwwXHqzGYuwTU1yBHdtsaqK+OJ71StGumWoYBJAeKjkNGe/1euGCYAMjQg9Q=="],
+
+    "@fontsource/noto-serif-thai": ["@fontsource/noto-serif-thai@5.3.1", "", {}, "sha512-9Di+7NZbOdk0YlcU5k1JVREBPbMWIVtG1nOGrBQ8FAlh40pMrKT+7w7RN0cyWXKHNwtPAEE4hwCjIrFiUY3htg=="],
+
+    "@fontsource/pt-serif": ["@fontsource/pt-serif@5.3.1", "", {}, "sha512-WHWFBg0mjGgXO/bhlkWl00CEhB+fCnbp7Jf9mWNiOW82uywFhhTtAkUH7S3lIyMPW+SUdvSp1BtFP3gsrZevpQ=="],
 
     "@google-cloud/firestore": ["@google-cloud/firestore@9.4.1", "", { "dependencies": { "@google-cloud/firestore-api": "^0.7.0", "@opentelemetry/api": "^1.9.0", "fast-deep-equal": "^3.1.3", "functional-red-black-tree": "^1.0.1", "google-gax": "^6.12.1", "protobufjs": "^7.5.3" } }, ""],
 
@@ -1605,6 +1657,8 @@
     "yargs": ["yargs@17.7.3", "", { "dependencies": { "cliui": "^8.0.1", "escalade": "^3.1.1", "get-caller-file": "^2.0.5", "require-directory": "^2.1.1", "string-width": "^4.2.3", "y18n": "^5.0.5", "yargs-parser": "^21.1.1" } }, ""],
 
     "yargs-parser": ["yargs-parser@21.1.1", "", {}, ""],
+
+    "yet-another-react-lightbox": ["yet-another-react-lightbox@3.33.2", "", { "peerDependencies": { "@types/react": "^16 || ^17 || ^18 || ^19", "@types/react-dom": "^16 || ^17 || ^18 || ^19", "react": "^16.8.0 || ^17 || ^18 || ^19", "react-dom": "^16.8.0 || ^17 || ^18 || ^19" }, "optionalPeers": ["@types/react", "@types/react-dom"] }, "sha512-cbNhjcWfadaQXfrJh5iP9YMJFGC03Q7YIhG9OTH2hm0ZPW02fhroc5H4yHwA1Dm/pnhx7zgx+ra6dpwdRiPQYA=="],
 
     "yocto-queue": ["yocto-queue@0.1.0", "", {}, ""],
 

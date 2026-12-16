@@ -21,6 +21,7 @@ import {
 } from '../lib/offlineStore.ts';
 import { classifyMediaCategory, formatFileSize } from '../lib/validation.ts';
 import { formatLinkDisplayText, parseLinkSegments } from './RichEmojiText.tsx';
+import { isMediaViewerOpen } from '../lib/mediaViewer.ts';
 
 function collectCandidateKeys(...keys: Array<JsonWebKey | null | undefined>): JsonWebKey[] {
   const seen = new Set<string>();
@@ -95,6 +96,8 @@ interface MediaLinksDocsModalProps {
   historicalPrivateKeys?: JsonWebKey[];
   peerPublicKeyJwk: JsonWebKey | null | undefined;
   onClose: () => void;
+  /** Open the full-screen photo / video viewer at this message. */
+  onOpenMedia?: (messageId: string) => void;
 }
 
 interface DecryptedLinkEntry {
@@ -118,6 +121,7 @@ export function MediaLinksDocsModal({
   historicalPrivateKeys = [],
   peerPublicKeyJwk,
   onClose,
+  onOpenMedia,
 }: MediaLinksDocsModalProps) {
   const [tab, setTab] = useState<'media' | 'links' | 'docs'>('media');
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
@@ -130,7 +134,7 @@ export function MediaLinksDocsModal({
   useEffect(() => {
     if (!open) return;
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !isMediaViewerOpen()) onClose();
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
@@ -543,6 +547,14 @@ export function MediaLinksDocsModal({
                         key={att.id}
                         className="relative aspect-square rounded-xl overflow-hidden bg-slate-100 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 group"
                       >
+                        {onOpenMedia && (cat === 'image' || cat === 'video') && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenMedia(msg.id)}
+                            aria-label={`Open ${label}`}
+                            className="absolute inset-0 z-[1] cursor-zoom-in"
+                          />
+                        )}
                         {url && cat === 'image' ? (
                           <img
                             src={url}
@@ -571,7 +583,7 @@ export function MediaLinksDocsModal({
                           onClick={() => void handleDownload(msg)}
                           disabled={busy}
                           title={`Decrypt & download ${label}`}
-                          className={`absolute bottom-1.5 right-1.5 min-w-[28px] h-7 px-1.5 rounded-lg flex items-center justify-center gap-1 text-[10px] font-semibold transition-all ${
+                          className={`absolute z-[2] bottom-1.5 right-1.5 min-w-[28px] h-7 px-1.5 rounded-lg flex items-center justify-center gap-1 text-[10px] font-semibold transition-all ${
                             saved
                               ? 'bg-[#00A884] text-white opacity-100 scale-105'
                               : busy

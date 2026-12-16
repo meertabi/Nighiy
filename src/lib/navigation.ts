@@ -373,6 +373,11 @@ export function pushOverlay(overlayId: string, onClose: () => void): void {
   writeHistoryState('push', currentIdx, navStack, currentUrl, activeOverlays);
 }
 
+/** True while `overlayId` is registered (its Back entry exists). */
+export function isOverlayRegistered(overlayId: string): boolean {
+  return activeOverlays.includes(overlayId) && overlayClosers.has(overlayId);
+}
+
 export function popOverlay(overlayId: string): void {
   if (typeof window === 'undefined') return;
   initNavigation();

@@ -60,7 +60,9 @@ function signalServer(on: boolean): Promise<void> {
     credentials: 'include',
     keepalive: true,
     headers,
-    body: JSON.stringify({ on }),
+    // lease: the server ends reading mode by itself if the heartbeat below stops (Books window sent
+    // to Recents / killed and the "off" signal never arrived).
+    body: JSON.stringify(on ? { on: true, lease: true } : { on: false }),
   })
     .then(() => undefined)
     .catch(() => undefined);
@@ -90,9 +92,33 @@ function emit(): void {
 }
 
 let hiddenHandlerInstalled = false;
+let leaseTimer: number | null = null;
+const LEASE_RENEW_MS = 60_000;
+
+function stopLease(): void {
+  if (leaseTimer !== null) {
+    window.clearInterval(leaseTimer);
+    leaseTimer = null;
+  }
+}
+
+function startLease(): void {
+  stopLease();
+  leaseTimer = window.setInterval(() => {
+    if (!paused) {
+      stopLease();
+      return;
+    }
+    if (document.visibilityState === 'visible') void signalServer(true);
+  }, LEASE_RENEW_MS);
+}
+
 function onVisibility(): void {
   if (!paused) return;
-  void signalServer(document.visibilityState === 'visible');
+  const visible = document.visibilityState === 'visible';
+  void signalServer(visible);
+  if (visible) startLease();
+  else stopLease();
 }
 
 export async function enterReadingMode(): Promise<void> {
@@ -100,6 +126,7 @@ export async function enterReadingMode(): Promise<void> {
   installGate();
   await signalServer(true);
   paused = true;
+  startLease();
   if (!hiddenHandlerInstalled) {
     hiddenHandlerInstalled = true;
     document.addEventListener('visibilitychange', onVisibility);
@@ -110,6 +137,7 @@ export async function enterReadingMode(): Promise<void> {
 export function exitReadingMode(): void {
   if (!paused) return;
   paused = false;
+  stopLease();
   emit();
   // Reuse the app's normal "back online" path: reconnect socket, flush outbox, reload chats.
   try {

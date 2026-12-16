@@ -825,6 +825,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
           reconnectAttemptRef.current = 0;
           connectWsRef.current(current);
+        } else if (document.visibilityState === 'visible' && !isNativeBooksWindow()) {
+          // Chats are on screen: end any stale P2P Books "reading" flag (Books left in Recents).
+          try {
+            wsRef.current.send(JSON.stringify({ event: 'presence:active', data: { at: Date.now() } }));
+          } catch {
+            // ignore
+          }
         }
         return;
       }

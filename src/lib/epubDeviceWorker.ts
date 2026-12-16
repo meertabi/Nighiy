@@ -78,7 +78,7 @@ ctx.onmessage = async (ev: MessageEvent<InMsg>) => {
       opfPath: parsed.opfPath,
       coverZipPath: coverB64 ? parsed.coverZipPath : null,
       coverMime: coverB64 ? parsed.coverMime : null,
-      coverB4: coverB64,
+      coverB64,
       assetCounts: parsed.assetCounts,
       chapters: parsed.chapters.map((c) => ({
         id: c.id,

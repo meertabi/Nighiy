@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { viewSwap } from '../lib/motionPresets.ts';
+import { useLiquidGlassPref } from '../lib/liquidGlass.ts';
+import { openMediaViewer, type ViewerMediaItem } from '../lib/mediaViewer.ts';
+import { fetchDecryptedAttachment } from '../lib/attachmentMedia.ts';
+import { MediaViewerHost } from './MediaViewerHost.tsx';
 import {
   Archive,
   ArchiveRestore,
@@ -21,6 +25,7 @@ import {
   Copy,
   Crown,
   Edit3,
+  Droplets,
   Eye,
   EyeOff,
   FileText,
@@ -29,7 +34,6 @@ import {
   ListChecks,
   Loader2,
   Lock,
-  LogOut,
   MailCheck,
   MessageSquarePlus,
   Moon,
@@ -120,6 +124,7 @@ import {
   writeCachedConversationsList,
 } from '../lib/shellCache.ts';
 import {
+  classifyMediaCategory,
   formatChatTimestamp,
   formatFileSize,
   formatRelativeLastSeen,
@@ -367,6 +372,7 @@ export function ChatWorkspace({
   const [clearingScope, setClearingScope] = useState(false);
   const [chatMenuOpen, setChatMenuOpen] = useState(false);
   const [sidebarMenuOpen, setSidebarMenuOpen] = useState(false);
+  const [, setLiquidGlassPref, liquidGlassActive] = useLiquidGlassPref();
   const [safetyModalOpen, setSafetyModalOpen] = useState(false);
   const [safetyNumber, setSafetyNumber] = useState<string>('');
   const [trustedPopupPeer, setTrustedPopupPeer] = useState<{
@@ -3735,6 +3741,63 @@ export function ChatWorkspace({
     );
   }, [messages]);
 
+  // Full-screen photo / video viewer: every photo + video of the loaded chat, oldest first.
+  const handleOpenMedia = useCallback(
+    (messageId: string) => {
+      const conv = activeConversation;
+      if (!conv || !user?.id) return;
+      const myId = user.id;
+      const media = displayedMessages
+        .filter((m) => m.attachment && !m.deletedForEveryone)
+        .map((m) => {
+          const att = m.attachment!;
+          const meta = att.decryptedMeta;
+          const cat = classifyMediaCategory(meta?.mimeType, meta?.ext, att.mimeCategory);
+          return { m, att, meta, cat };
+        })
+        .filter((x) => x.cat === 'image' || x.cat === 'video')
+        .sort((a, b) => new Date(a.m.createdAt).getTime() - new Date(b.m.createdAt).getTime());
+      const items: ViewerMediaItem[] = media.map(({ m, att, meta, cat }) => {
+        const text = (m.plaintext || '').trim();
+        const caption = text && !text.startsWith('Shared file: ') ? text : undefined;
+        const peerPub = conv.isSelfChat
+          ? identityKeys?.publicKeyJwk || conv.peer.publicKeyJwk
+          : m.senderId === myId
+            ? conv.peer.publicKeyJwk
+            : m.senderPublicKey || conv.peer.publicKeyJwk;
+        const fallbackName = text.startsWith('Shared file: ') ? text.slice('Shared file: '.length).trim() : '';
+        return {
+          key: att.id,
+          kind: cat === 'video' ? 'video' : 'image',
+          fileName: meta?.fileName || fallbackName || `p2p-${att.id}${cat === 'video' ? '.mp4' : '.jpg'}`,
+          mimeType: meta?.mimeType,
+          sizeBytes: meta?.fileSize || att.fileSizeBytes,
+          caption,
+          senderLabel: conv.isSelfChat || m.senderId === myId ? 'You' : conv.peer.displayName,
+          createdAt: m.createdAt,
+          messageId: m.id,
+          load: (onProgress) =>
+            fetchDecryptedAttachment(
+              m,
+              {
+                currentUserId: myId,
+                myPrivateKeyJwk: identityKeys?.privateKeyJwk,
+                myPublicKeyJwk: identityKeys?.publicKeyJwk,
+                historicalPrivateKeys,
+                peerPublicKeyJwk: peerPub,
+              },
+              onProgress
+            ).then((r) => r.blob),
+        };
+      });
+      const start = items.findIndex((it) => it.messageId === messageId);
+      if (start < 0) return;
+      openMediaViewer(items, start, { onShowInChat: (id) => handleJumpToMessage(id) });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeConversation, displayedMessages, historicalPrivateKeys, identityKeys, user?.id]
+  );
+
   const timelineItems = useMemo(() => {
     type TimelineItem =
       | { kind: 'message'; id: string; sortTs: number; message: EncryptedMessage }
@@ -4158,28 +4221,6 @@ export function ChatWorkspace({
                         <button
                           type="button"
                           onClick={() => {
-                            setSidebarMenuOpen(false);
-                            setSaleCalculatorOpen(true);
-                          }}
-                          className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-left font-medium"
-                        >
-                          <Calculator className="w-4 h-4 text-[#21C063]" />
-                          Sale Calculator
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSidebarMenuOpen(false);
-                            openSavedMessages();
-                          }}
-                          className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-left font-medium"
-                        >
-                          <Bookmark className="w-4 h-4 text-[#21C063]" />
-                          Saved Messages
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
                             toggleTheme();
                             setSidebarMenuOpen(false);
                           }}
@@ -4192,6 +4233,23 @@ export function ChatWorkspace({
                               <Moon className="w-4 h-4 text-indigo-500" />
                             )}
                             <span>{theme === 'dark' ? 'Light Mode' : 'Dark Mode'}</span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            // Quick switch (Settings still has Auto / On / Off).
+                            setLiquidGlassPref(liquidGlassActive ? 'off' : 'on');
+                            setSidebarMenuOpen(false);
+                          }}
+                          className="w-full px-4 py-2.5 flex items-center justify-between gap-2 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-left"
+                        >
+                          <span className="flex items-center gap-3">
+                            <Droplets className="w-4 h-4 text-sky-500" />
+                            <span>Liquid Glass Effects</span>
+                          </span>
+                          <span className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
+                            {liquidGlassActive ? 'ON' : 'OFF'}
                           </span>
                         </button>
                         <PWAInstallButton
@@ -4237,19 +4295,6 @@ export function ChatWorkspace({
                             )}
                           </>
                         )}
-                        <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            setSidebarMenuOpen(false);
-                            await logoutAccount();
-                            onNavigate('/login', { replace: true, resetStack: true });
-                          }}
-                          className="w-full px-4 py-2.5 flex items-center gap-3 text-[#FF3B30] dark:text-[#FF453A] hover:bg-red-500/10 text-left font-medium"
-                        >
-                          <LogOut className="w-4 h-4" />
-                          Sign Out
-                        </button>
                       </motion.div>
                     </>
                   )}
@@ -5727,6 +5772,7 @@ export function ChatWorkspace({
                       disableReply={Boolean(activeConversation.isBlocked)}
                       onForward={handleOpenForward}
                       onJumpToMessage={handleJumpToMessage}
+                      onOpenMedia={handleOpenMedia}
                       onEdit={(m) => {
                         setReplyTo(null);
                         setEditingMsg(m);
@@ -6377,8 +6423,10 @@ export function ChatWorkspace({
               : activeConversation.peer.publicKeyJwk
           }
           onClose={() => setMediaModalOpen(false)}
+          onOpenMedia={handleOpenMedia}
         />
       )}
+      <MediaViewerHost />
 
       {/* Chat Lock PIN Modal */}
       <ChatLockModal

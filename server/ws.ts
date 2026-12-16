@@ -29,7 +29,13 @@ interface AuthedSocket extends WebSocket {
   isAlive?: boolean;
 }
 
-const VALID_CLIENT_WS_EVENTS = new Set(['typing:start', 'typing:stop', 'call:signal', 'byok:relay:res']);
+const VALID_CLIENT_WS_EVENTS = new Set([
+  'typing:start',
+  'typing:stop',
+  'call:signal',
+  'byok:relay:res',
+  'presence:active',
+]);
 const preVerifiedUpgradeMeta = new WeakMap<IncomingMessage, { payload: SessionPayload; ip: string }>();
 
 function rejectWsUpgrade(
@@ -359,6 +365,13 @@ export function attachWebSocketServer(server: HttpServer): void {
 
         if (msg.event === 'byok:relay:res') {
           handleOwnKeyRelayResponse(userId, msg.data);
+          return;
+        }
+
+        // The chats app is on screen (app opened / brought to the front). If a P2P Books window still
+        // holds a "reading" flag (e.g. Books left in Recents), the user is clearly not reading now.
+        if (msg.event === 'presence:active') {
+          clearUserReading(userId);
           return;
         }
 
