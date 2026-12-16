@@ -41,6 +41,9 @@ export interface PushNotificationPayload {
   senderAvatarUrl?: string | null;
   status?: string;
   createdAt?: string;
+  /** Round 36: group chats */
+  isGroup?: boolean;
+  groupName?: string;
 }
 
 let cachedVapid: VapidKeyConfig | null = null;
@@ -406,30 +409,37 @@ export async function notifyUserNewMessagePush(params: {
 
   const senderMeta = getCallerPushMeta(params.senderId);
   const senderName = senderMeta.displayName;
-  const body = params.isFile
+  const baseBody = params.isFile
     ? params.mimeCategory === 'image'
       ? 'Sent an encrypted photo'
       : 'Sent an encrypted file'
     : 'New encrypted message';
+  // Round 36: groups -> title is the group name, body names the sender. The ciphertext is left out
+  // (it is encrypted with the group key, which notification code on the devices does not have).
+  const groupName = getGroupNameForPush(params.conversationId);
+  const title = groupName ?? senderName;
+  const body = groupName ? `${senderName}: ${baseBody}` : baseBody;
 
   await sendPushNotificationToUser(
     params.recipientId,
     {
       type: 'message',
-      title: senderName,
+      title,
       body,
       tag: `p2p-conv-${params.conversationId}`,
       url: `/chats/${params.conversationId}`,
       conversationId: params.conversationId,
       messageId: params.messageId,
       senderId: params.senderId,
-      senderName,
+      // Native apps title the notification with senderName -> show the group name for groups.
+      senderName: title,
       senderAvatarUrl: senderMeta.avatarUrl,
       isFile: params.isFile,
       mimeCategory: params.mimeCategory ?? null,
-      ciphertext: params.ciphertext,
-      iv: params.iv,
-      senderPublicKey: senderKeyJson,
+      ciphertext: groupName ? undefined : params.ciphertext,
+      iv: groupName ? undefined : params.iv,
+      senderPublicKey: groupName ? undefined : senderKeyJson,
+      ...(groupName ? { isGroup: true, groupName } : {}),
       createdAt: params.createdAt,
     },
     {
@@ -437,6 +447,22 @@ export async function notifyUserNewMessagePush(params: {
       urgency: 'high',
     }
   );
+}
+
+function getGroupNameForPush(conversationId: string): string | null {
+  try {
+    const conv = db.prepare('SELECT participant_pair_key FROM conversations WHERE id = ?').get(conversationId) as
+      | { participant_pair_key: string }
+      | undefined;
+    if (!conv?.participant_pair_key?.startsWith('group:')) return null;
+    const row = db.prepare('SELECT value FROM platform_settings WHERE key = ?').get(`group_meta:${conversationId}`) as
+      | { value: string }
+      | undefined;
+    const name = row ? (JSON.parse(row.value) as { name?: string }).name : null;
+    return typeof name === 'string' && name.trim() ? name.trim() : 'Group';
+  } catch {
+    return null;
+  }
 }
 
 export async function notifyUserMessageUpdatePush(params: {

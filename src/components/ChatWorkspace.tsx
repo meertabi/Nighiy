@@ -26,6 +26,7 @@ import {
   Crown,
   Edit3,
   Droplets,
+  LayoutGrid,
   Eye,
   EyeOff,
   FileText,
@@ -62,6 +63,7 @@ import {
   Trash2,
   UserCheck,
   UserX,
+  Users,
   Volume2,
   VolumeX,
   X,
@@ -142,9 +144,25 @@ import { ContactPopupMenu, formatDisappearingShort } from './ContactPopupMenu.ts
 import { IosChatContextMenu } from './IosChatContextMenu.tsx';
 import { IosContactInfoSheet } from './IosContactInfoSheet.tsx';
 import { IosNewChatSheet } from './IosNewChatSheet.tsx';
+import {
+  CreateGroupSheet,
+  GroupAvatar,
+  GroupInfoSheet,
+  groupContactsFromConversations,
+} from './GroupDialogs.tsx';
+import {
+  addGroupMembers,
+  createGroup,
+  fetchGroup,
+  removeGroupMember,
+  renameGroup,
+  setGroupAdmin,
+  uploadGroupPhoto,
+} from '../lib/groupApi.ts';
 import { IosSettingsSheet } from './IosSettingsSheet.tsx';
 import { IosYouTab } from './IosYouTab.tsx';
 import { LiquidGlassDock, type SidebarTabId } from './LiquidGlassDock.tsx';
+import { useAppMode } from '../lib/appMode.ts';
 import {
   containsExclusiveShortcode,
   fetchExclusiveCatalog,
@@ -185,6 +203,16 @@ import { dispatchBuddyEmotion, type BuddyEmotion } from '../types/buddy.ts';
 import { fetchBuddyModels } from '../lib/buddyModels.ts';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
 import {
+  GROUP_KEYS_EVENT,
+  getGroupInfo,
+  getGroupKeysForSenderKey,
+  getGroupPrivateKeys,
+  getGroupSendKeys,
+  isGroupConversationId,
+  syncGroupKeysFromConversations,
+  waitGroupKeys,
+} from '../lib/groupKeys.ts';
+import {
   claimTouchGestureOwner,
   findTouchById,
   getTouchGestureOwner,
@@ -204,6 +232,14 @@ interface ChatWorkspaceProps {
 }
 
 const DEFAULT_TITLE = 'p2p chats — Connect. Chat. Share.';
+
+/** Round 36: stable per-member name colour in group bubbles (WhatsApp style). */
+const GROUP_NAME_COLORS = ['#00A884', '#E5484D', '#3E63DD', '#F76B15', '#8E4EC6', '#12A594', '#D6409F', '#AB6400'];
+function groupSenderColor(userId: string): string {
+  let h = 0;
+  for (let i = 0; i < userId.length; i += 1) h = (h * 31 + userId.charCodeAt(i)) >>> 0;
+  return GROUP_NAME_COLORS[h % GROUP_NAME_COLORS.length];
+}
 
 export function ChatWorkspace({
   activeConversationId,
@@ -275,6 +311,10 @@ export function ChatWorkspace({
   const [inProfileEditView, setInProfileEditView] = useState(false);
   const [sidebarScrolled, setSidebarScrolled] = useState(false);
   const [newChatOpen, setNewChatOpen] = useState(false);
+  // Round 36: group chats
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  const [groupInfoOpen, setGroupInfoOpen] = useState(false);
+  const groupTypingWhoRef = useRef<Map<string, string>>(new Map());
   const [settingsSheetOpen, setSettingsSheetOpen] = useState(false);
   const [contextMenuConv, setContextMenuConv] = useState<ConversationSummary | null>(null);
   const [contactInfoConv, setContactInfoConv] = useState<ConversationSummary | null>(null);
@@ -373,6 +413,22 @@ export function ChatWorkspace({
   const [chatMenuOpen, setChatMenuOpen] = useState(false);
   const [sidebarMenuOpen, setSidebarMenuOpen] = useState(false);
   const [, setLiquidGlassPref, liquidGlassActive] = useLiquidGlassPref();
+  // Round 36: Simple mode hides the Translate section; Advanced = the full app (default).
+  const [appMode, setAppMode] = useAppMode();
+  const simpleMode = appMode === 'simple';
+  const simpleModeRef = useRef(simpleMode);
+  simpleModeRef.current = simpleMode;
+  // Switching to Simple while the Translate tab is open (e.g. from another tab/window) -> back to Chats.
+  useEffect(() => {
+    if (simpleMode && sidebarTab === 'translate') {
+      setSidebarTabState('chats');
+      try {
+        window.sessionStorage.setItem('p2p_sidebar_tab', 'chats');
+      } catch {
+        // ignore
+      }
+    }
+  }, [simpleMode, sidebarTab]);
   const [safetyModalOpen, setSafetyModalOpen] = useState(false);
   const [safetyNumber, setSafetyNumber] = useState<string>('');
   const [trustedPopupPeer, setTrustedPopupPeer] = useState<{
@@ -509,6 +565,25 @@ export function ChatWorkspace({
     () => conversations.find((c) => c.id === activeConversationId) || null,
     [conversations, activeConversationId]
   );
+
+  // Round 36: group key generations unwrapped on this device -> re-render bubbles / viewer with them.
+  const [groupKeysTick, setGroupKeysTick] = useState(0);
+  useEffect(() => {
+    const onKeys = () => setGroupKeysTick((t) => t + 1);
+    window.addEventListener(GROUP_KEYS_EVENT, onKeys);
+    return () => window.removeEventListener(GROUP_KEYS_EVENT, onKeys);
+  }, []);
+  const activeIsGroup = Boolean(activeConversation?.isGroup);
+  const activeGroupKeys = useMemo(() => {
+    if (!activeIsGroup || !activeConversationId) return null;
+    const send = getGroupSendKeys(activeConversationId);
+    const privs = getGroupPrivateKeys(activeConversationId);
+    return { priv: send?.priv ?? privs[0] ?? null, pub: send?.pub ?? null, privs };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeIsGroup, activeConversationId, groupKeysTick]);
+  /** Keys bubbles / media viewer decrypt with: group generation keys in a group, my identity keys otherwise. */
+  const viewPrivateKey = activeGroupKeys ? activeGroupKeys.priv : identityKeys?.privateKeyJwk || null;
+  const viewHistoricalKeys = activeGroupKeys ? activeGroupKeys.privs : historicalPrivateKeys;
 
   const isPeerTrustedOneWeek = useCallback(
     (peer?: { isTrustedWeekUser?: boolean; createdAt?: string } | null) => {
@@ -719,19 +794,27 @@ export function ChatWorkspace({
         return { ...raw, isDecrypting: false };
       }
 
-      const candidateKeys = collectCandidatePubKeys(
-        raw.senderId === user?.id ? peerPubKey : raw.senderPublicKey,
-        raw.senderId === user?.id ? raw.senderPublicKey : peerPubKey,
-        peerPubKey,
-        raw.senderPublicKey,
-        identityKeys.publicKeyJwk,
-        ...keyHistory.map((k) => k.publicKeyJwk)
-      );
+      // Round 36: group messages are encrypted with the group key generation named by senderPublicKey.
+      const isGroupMsg = isGroupConversationId(raw.conversationId);
+      if (isGroupMsg) await waitGroupKeys(raw.conversationId);
+      const groupPair = isGroupMsg ? getGroupKeysForSenderKey(raw.conversationId, raw.senderPublicKey) : null;
 
-      const privateKeyCandidates: JsonWebKey[] = [
-        identityKeys.privateKeyJwk,
-        ...historicalPrivateKeys,
-      ];
+      const candidateKeys = isGroupMsg
+        ? collectCandidatePubKeys(groupPair?.pub, raw.senderPublicKey)
+        : collectCandidatePubKeys(
+            raw.senderId === user?.id ? peerPubKey : raw.senderPublicKey,
+            raw.senderId === user?.id ? raw.senderPublicKey : peerPubKey,
+            peerPubKey,
+            raw.senderPublicKey,
+            identityKeys.publicKeyJwk,
+            ...keyHistory.map((k) => k.publicKeyJwk)
+          );
+
+      const privateKeyCandidates: JsonWebKey[] = isGroupMsg
+        ? groupPair
+          ? [groupPair.priv]
+          : getGroupPrivateKeys(raw.conversationId)
+        : [identityKeys.privateKeyJwk, ...historicalPrivateKeys];
 
       const tryDecryptAttachmentMeta = async (): Promise<EncryptedAttachmentMeta | undefined> => {
         if (!raw.attachment) return undefined;
@@ -903,8 +986,11 @@ export function ChatWorkspace({
 
   const hydrateConversationPreviews = useCallback(
     async (list: ConversationSummary[]): Promise<ConversationSummary[]> => {
+      // Round 36: learn which chats are groups and unwrap their keys before decrypting previews.
+      syncGroupKeysFromConversations(list, identityKeys?.privateKeyJwk, historicalPrivateKeys);
       return Promise.all(
         list.map(async (conv) => {
+          if (conv.isGroup) await waitGroupKeys(conv.id);
           if (
             conv.isLocked ||
             !conv.lastMessage ||
@@ -956,11 +1042,14 @@ export function ChatWorkspace({
               : conv;
           }
           try {
+            const groupPair = conv.isGroup
+              ? getGroupKeysForSenderKey(conv.id, conv.lastMessage.senderPublicKey)
+              : null;
             const preview = await decryptTextFromPeer(
               conv.lastMessage.ciphertext,
               conv.lastMessage.iv,
-              identityKeys.privateKeyJwk,
-              targetPub
+              groupPair ? groupPair.priv : identityKeys.privateKeyJwk,
+              groupPair ? groupPair.pub : targetPub
             );
             setCachedDecryptedMessage(cacheKey, { plaintext: preview });
             return {
@@ -988,7 +1077,7 @@ export function ChatWorkspace({
         })
       );
     },
-    [identityKeys, user?.id]
+    [historicalPrivateKeys, identityKeys, user?.id]
   );
 
   // Instant localStorage + IndexedDB bootstrap before network settles (or when offline)
@@ -1324,6 +1413,16 @@ export function ChatWorkspace({
       : conv?.peer.publicKeyJwk;
     void decryptMessagesInBackground(activeConversationId, cached, peerPub);
   }, [activeConversationId, decryptMessagesInBackground, identityKeys]);
+
+  // Round 36: a group key generation arrived after messages were loaded -> retry the ones that failed.
+  useEffect(() => {
+    if (!activeIsGroup || !identityKeys || !activeConversationId || groupKeysTick === 0) return;
+    const cached = messagesCacheRef.current.get(activeConversationId);
+    if (!cached || !cached.some((m) => m.decryptionError)) return;
+    const retry = cached.map((m) => (m.decryptionError ? { ...m, decryptionError: false, plaintext: undefined } : m));
+    void decryptMessagesInBackground(activeConversationId, retry);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupKeysTick]);
 
   const loadConversationCalls = useCallback(
     async (convId: string) => {
@@ -1791,6 +1890,7 @@ export function ChatWorkspace({
         window.clearTimeout(existingTimer);
         peerTypingTimersRef.current.delete(convId);
       }
+      if (isTyping && typeof data.userId === 'string') groupTypingWhoRef.current.set(convId, data.userId);
       setPeerTyping((prev) => ({ ...prev, [convId]: isTyping }));
       if (isTyping) {
         const timeoutId = window.setTimeout(() => {
@@ -1804,6 +1904,24 @@ export function ChatWorkspace({
 
     if (event === 'conversation:created') {
       loadConversations();
+      return;
+    }
+
+    if (event === 'group:update') {
+      // Round 36: a group was created / renamed / changed members -> refresh (new key generation too).
+      const convId = String(data.conversationId || '');
+      const reason = String(data.reason || '');
+      void loadConversations().then(() => {
+        if (
+          convId &&
+          (reason === 'removed' || reason === 'left') &&
+          !conversationsRef.current.some((c) => c.id === convId) &&
+          activeConvIdRef.current === convId
+        ) {
+          onSelectConversation(null);
+          if (reason === 'removed') showToast('You are no longer a member of this group.', 'info');
+        }
+      });
       return;
     }
 
@@ -1862,11 +1980,14 @@ export function ChatWorkspace({
       if (identityKeys) {
         try {
           const conv = conversationsRef.current.find((c) => c.id === convId);
-          const targetKey = conv?.peer.publicKeyJwk || senderPublicKey;
+          const editGroupPair = isGroupConversationId(convId)
+            ? getGroupKeysForSenderKey(convId, senderPublicKey)
+            : null;
+          const targetKey = editGroupPair ? editGroupPair.pub : conv?.peer.publicKeyJwk || senderPublicKey;
           plain = await decryptTextFromPeer(
             ciphertext,
             iv,
-            identityKeys.privateKeyJwk,
+            editGroupPair ? editGroupPair.priv : identityKeys.privateKeyJwk,
             targetKey
           );
         } catch {
@@ -2182,6 +2303,10 @@ export function ChatWorkspace({
 
   const ensurePeerPublicKey = async (): Promise<JsonWebKey | null> => {
     if (!activeConversation) return null;
+    if (activeConversation.isGroup) {
+      await waitGroupKeys(activeConversation.id);
+      return getGroupSendKeys(activeConversation.id)?.pub || null;
+    }
     if (activeConversation.isSelfChat) {
       return identityKeys?.publicKeyJwk || activeConversation.peer.publicKeyJwk || null;
     }
@@ -2236,6 +2361,12 @@ export function ChatWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeConversation?.id, Boolean(identityKeys)]);
 
+  /** Keys used to encrypt a NEW message in this conversation (group generation key or my identity key). */
+  const sendKeysFor = (convId: string): { priv: JsonWebKey; pub: JsonWebKey } | null => {
+    if (isGroupConversationId(convId)) return getGroupSendKeys(convId);
+    return identityKeys ? { priv: identityKeys.privateKeyJwk, pub: identityKeys.publicKeyJwk } : null;
+  };
+
   const sendEncryptedTextPayload = async (
     convId: string,
     plaintext: string,
@@ -2244,6 +2375,13 @@ export function ChatWorkspace({
     replyToId: string | null
   ) => {
     if (!identityKeys || !user) return;
+    // Round 36: in a group the group key (current generation) is used; 1-to-1 chats are unchanged.
+    const sendKeys = sendKeysFor(convId);
+    if (!sendKeys) {
+      showToast('Group keys are still loading on this device. Try again in a moment.', 'error');
+      return;
+    }
+    if (isGroupConversationId(convId)) peerPubKey = sendKeys.pub;
     const tempId = `temp-${clientId}`;
     const createdAt = new Date().toISOString();
     const optimisticMsg: EncryptedMessage = {
@@ -2253,7 +2391,7 @@ export function ChatWorkspace({
       senderId: user.id,
       ciphertext: '',
       iv: '',
-      senderPublicKey: identityKeys.publicKeyJwk,
+      senderPublicKey: sendKeys.pub,
       encryptionVersion: 'ECDH-P256-AES-256-GCM-v1',
       messageType: 'text',
       replyToId,
@@ -2283,7 +2421,7 @@ export function ChatWorkspace({
     try {
       const encrypted = await encryptTextForPeer(
         plaintext,
-        identityKeys.privateKeyJwk,
+        sendKeys.priv,
         peerPubKey
       );
       ciphertext = encrypted.ciphertext;
@@ -2310,7 +2448,7 @@ export function ChatWorkspace({
         createdAt,
         ciphertext,
         iv,
-        senderPublicKey: identityKeys.publicKeyJwk,
+        senderPublicKey: sendKeys.pub,
         replyToId,
       }).catch(() => {});
       setMessages((prev) => {
@@ -2338,7 +2476,7 @@ export function ChatWorkspace({
           body: JSON.stringify({
             ciphertext,
             iv,
-            senderPublicKey: identityKeys.publicKeyJwk,
+            senderPublicKey: sendKeys.pub,
             replyToId,
             clientMessageId: clientId,
             recoveryPlaintext: plaintext,
@@ -2676,6 +2814,10 @@ export function ChatWorkspace({
 
   /** Fresh public key of any chat (not only the open one). Saved Messages uses our own key. */
   const resolveConversationPeerKey = async (conv: ConversationSummary): Promise<JsonWebKey | null> => {
+    if (conv.isGroup) {
+      await waitGroupKeys(conv.id);
+      return getGroupSendKeys(conv.id)?.pub || null;
+    }
     if (conv.isSelfChat) {
       return identityKeys?.publicKeyJwk || conv.peer.publicKeyJwk || null;
     }
@@ -2710,15 +2852,17 @@ export function ChatWorkspace({
   };
 
   const postForwardText = async (convId: string, text: string, peerKey: JsonWebKey) => {
-    if (!identityKeys) throw new Error('Encryption keys are not ready on this device.');
-    const { ciphertext, iv } = await encryptTextForPeer(text, identityKeys.privateKeyJwk, peerKey);
+    const fwdKeys = sendKeysFor(convId);
+    if (!identityKeys || !fwdKeys) throw new Error('Encryption keys are not ready on this device.');
+    if (isGroupConversationId(convId)) peerKey = fwdKeys.pub;
+    const { ciphertext, iv } = await encryptTextForPeer(text, fwdKeys.priv, peerKey);
     const clientId = crypto.randomUUID();
     const res = await apiRequest<{ message: EncryptedMessage }>(`/conversations/${convId}/messages`, {
       method: 'POST',
       body: JSON.stringify({
         ciphertext,
         iv,
-        senderPublicKey: identityKeys.publicKeyJwk,
+        senderPublicKey: fwdKeys.pub,
         replyToId: null,
         clientMessageId: clientId,
         recoveryPlaintext: text,
@@ -2757,11 +2901,16 @@ export function ChatWorkspace({
     if (targets.length === 0) return;
 
     const sourceConv = conversationsRef.current.find((c) => c.id === source.conversationId);
-    const sourcePeerKey = sourceConv?.isSelfChat
-      ? identityKeys.publicKeyJwk
-      : source.senderId === user.id
-        ? sourceConv?.peer.publicKeyJwk
-        : source.senderPublicKey || sourceConv?.peer.publicKeyJwk;
+    const sourceGroupPair = isGroupConversationId(source.conversationId)
+      ? getGroupKeysForSenderKey(source.conversationId, source.senderPublicKey)
+      : null;
+    const sourcePeerKey = sourceGroupPair
+      ? sourceGroupPair.pub
+      : sourceConv?.isSelfChat
+        ? identityKeys.publicKeyJwk
+        : source.senderId === user.id
+          ? sourceConv?.peer.publicKeyJwk
+          : source.senderPublicKey || sourceConv?.peer.publicKeyJwk;
 
     const total = targets.length;
     let file: File | null = null;
@@ -2783,9 +2932,9 @@ export function ChatWorkspace({
         file = await decryptAttachmentForForward({
           message: source,
           userId: user.id,
-          myPrivateKeyJwk: identityKeys.privateKeyJwk,
-          myPublicKeyJwk: identityKeys.publicKeyJwk,
-          historicalPrivateKeys,
+          myPrivateKeyJwk: sourceGroupPair ? sourceGroupPair.priv : identityKeys.privateKeyJwk,
+          myPublicKeyJwk: sourceGroupPair ? sourceGroupPair.pub : identityKeys.publicKeyJwk,
+          historicalPrivateKeys: sourceGroupPair ? [] : historicalPrivateKeys,
           sourcePeerPublicKeyJwk: sourcePeerKey,
           onProgress: (pct) =>
             setForwardProgress((p) => (p ? { ...p, label: 'Preparing file…', percent: pct } : p)),
@@ -2820,6 +2969,8 @@ export function ChatWorkspace({
       try {
         const peerKey = await resolveConversationPeerKey(conv);
         if (!peerKey) throw new Error(`${name} has not set up an encryption key yet.`);
+        const targetKeys = sendKeysFor(conv.id);
+        if (!targetKeys) throw new Error('Encryption keys are not ready on this device.');
 
         if (file) {
           const baseCaption = cleanText.trim() || `Shared file: ${file.name}`;
@@ -2831,8 +2982,8 @@ export function ChatWorkspace({
             originalExt: fileExt,
             mimeCategory: fileCategory,
             replyToId: null,
-            myPrivateKeyJwk: identityKeys.privateKeyJwk,
-            myPublicKeyJwk: identityKeys.publicKeyJwk,
+            myPrivateKeyJwk: targetKeys.priv,
+            myPublicKeyJwk: targetKeys.pub,
             peerPublicKeyJwk: peerKey,
             onProgress: (info) => setForwardProgress((p) => (p ? { ...p, percent: info.percent } : p)),
           });
@@ -2942,6 +3093,12 @@ export function ChatWorkspace({
       return;
     }
 
+    const activeSendKeys = sendKeysFor(activeConversation.id);
+    if (!activeSendKeys) {
+      showToast('Group keys are still loading on this device. Try again in a moment.', 'error');
+      return;
+    }
+
     // Handle chunked resumable encrypted file upload if a file is staged
     if (pendingFile) {
       if (platformStatus?.attachmentsEnabled === false) {
@@ -2974,8 +3131,8 @@ export function ChatWorkspace({
         originalExt: check.ext,
         mimeCategory: check.category,
         replyToId: replyTo?.id || null,
-        myPrivateKeyJwk: identityKeys.privateKeyJwk,
-        myPublicKeyJwk: identityKeys.publicKeyJwk,
+        myPrivateKeyJwk: activeSendKeys.priv,
+        myPublicKeyJwk: activeSendKeys.pub,
         peerPublicKeyJwk: peerPubKey,
         onProgress: (info) => setUploadInfo(info),
       });
@@ -3000,7 +3157,7 @@ export function ChatWorkspace({
       try {
         const { ciphertext, iv } = await encryptTextForPeer(
           trimmed,
-          identityKeys.privateKeyJwk,
+          activeSendKeys.priv,
           peerPubKey
         );
         const res = await apiRequest<{ editedAt: string }>(`/messages/${editingMsg.id}`, {
@@ -3008,7 +3165,7 @@ export function ChatWorkspace({
           body: JSON.stringify({
             ciphertext,
             iv,
-            senderPublicKey: identityKeys.publicKeyJwk,
+            senderPublicKey: activeSendKeys.pub,
             recoveryPlaintext: trimmed,
           }),
         });
@@ -3130,6 +3287,10 @@ export function ChatWorkspace({
   const setSidebarTab = useCallback(
     (next: SidebarTabId) => {
       const order: SidebarTabId[] = ['translate', 'calls', 'chats', 'you'];
+      if (next === 'translate' && simpleModeRef.current) {
+        showToast('Translate is hidden in Simple mode. Switch to Advanced mode from the ⋮ menu.', 'info');
+        return;
+      }
       setTabDirection(order.indexOf(next) >= order.indexOf(sidebarTab) ? 1 : -1);
       setOpenSwipeState(null);
       setSidebarScrolled(false);
@@ -3179,6 +3340,35 @@ export function ChatWorkspace({
       showToast('Unable to copy invite link.', 'error');
     }
   }, [inviteUrl, showToast, user?.username]);
+
+  // Round 36: group chats
+  const groupContacts = useMemo(() => groupContactsFromConversations(conversations), [conversations]);
+  const requireMyKeys = () => {
+    if (!identityKeys || !user?.id) throw new Error('Encryption keys are not ready on this device.');
+    return {
+      userId: user.id,
+      privateKeyJwk: identityKeys.privateKeyJwk,
+      publicKeyJwk: identityKeys.publicKeyJwk,
+      historicalPrivateKeys,
+    };
+  };
+  const handleCreateGroup = async (name: string, memberIds: string[]) => {
+    const convId = await createGroup(requireMyKeys(), name, memberIds);
+    await loadConversations();
+    setCreateGroupOpen(false);
+    onSelectConversation(convId);
+    showToast(`Group “${name}” created.`, 'success');
+  };
+  // When a group opens, make sure its newest key generation is on this device.
+  useEffect(() => {
+    if (!activeIsGroup || !activeConversationId || !identityKeys || !user?.id) return;
+    void fetchGroup(activeConversationId, {
+      userId: user.id,
+      privateKeyJwk: identityKeys.privateKeyJwk,
+      publicKeyJwk: identityKeys.publicKeyJwk,
+      historicalPrivateKeys,
+    }).catch(() => {});
+  }, [activeIsGroup, activeConversationId, identityKeys, user?.id, historicalPrivateKeys]);
 
   const handleStartChatWithUser = useCallback(
     async (targetUserId: string) => {
@@ -3760,11 +3950,13 @@ export function ChatWorkspace({
       const items: ViewerMediaItem[] = media.map(({ m, att, meta, cat }) => {
         const text = (m.plaintext || '').trim();
         const caption = text && !text.startsWith('Shared file: ') ? text : undefined;
-        const peerPub = conv.isSelfChat
-          ? identityKeys?.publicKeyJwk || conv.peer.publicKeyJwk
-          : m.senderId === myId
-            ? conv.peer.publicKeyJwk
-            : m.senderPublicKey || conv.peer.publicKeyJwk;
+        const peerPub = conv.isGroup
+          ? m.senderPublicKey || conv.peer.publicKeyJwk
+          : conv.isSelfChat
+            ? identityKeys?.publicKeyJwk || conv.peer.publicKeyJwk
+            : m.senderId === myId
+              ? conv.peer.publicKeyJwk
+              : m.senderPublicKey || conv.peer.publicKeyJwk;
         const fallbackName = text.startsWith('Shared file: ') ? text.slice('Shared file: '.length).trim() : '';
         return {
           key: att.id,
@@ -3773,7 +3965,12 @@ export function ChatWorkspace({
           mimeType: meta?.mimeType,
           sizeBytes: meta?.fileSize || att.fileSizeBytes,
           caption,
-          senderLabel: conv.isSelfChat || m.senderId === myId ? 'You' : conv.peer.displayName,
+          senderLabel:
+            conv.isSelfChat || m.senderId === myId
+              ? 'You'
+              : conv.isGroup
+                ? getGroupInfo(conv.id)?.members.find((gm) => gm.id === m.senderId)?.displayName || 'Member'
+                : conv.peer.displayName,
           createdAt: m.createdAt,
           messageId: m.id,
           load: (onProgress) =>
@@ -3781,9 +3978,9 @@ export function ChatWorkspace({
               m,
               {
                 currentUserId: myId,
-                myPrivateKeyJwk: identityKeys?.privateKeyJwk,
+                myPrivateKeyJwk: viewPrivateKey || undefined,
                 myPublicKeyJwk: identityKeys?.publicKeyJwk,
-                historicalPrivateKeys,
+                historicalPrivateKeys: viewHistoricalKeys,
                 peerPublicKeyJwk: peerPub,
               },
               onProgress
@@ -3795,7 +3992,7 @@ export function ChatWorkspace({
       openMediaViewer(items, start, { onShowInChat: (id) => handleJumpToMessage(id) });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeConversation, displayedMessages, historicalPrivateKeys, identityKeys, user?.id]
+    [activeConversation, displayedMessages, viewHistoricalKeys, viewPrivateKey, identityKeys, user?.id]
   );
 
   const timelineItems = useMemo(() => {
@@ -3989,6 +4186,8 @@ export function ChatWorkspace({
             <div className="w-12 h-12 rounded-full bg-[#21C063] text-white flex items-center justify-center shrink-0 shadow-xs">
               <Bookmark className="w-5 h-5" />
             </div>
+          ) : conv.isGroup ? (
+            <GroupAvatar src={conv.group?.avatarUrl || conv.peer.avatarUrl} name={conv.peer.displayName} size="md" />
           ) : (
             <Avatar
               src={conv.peer.avatarUrl}
@@ -4050,6 +4249,15 @@ export function ChatWorkspace({
                       </span>
                     )}
                     <span className="truncate">
+                      {conv.isGroup && (
+                        <span className="font-medium text-slate-600 dark:text-zinc-300">
+                          {conv.lastMessage.senderId === user?.id
+                            ? 'You'
+                            : conv.group?.members.find((gm) => gm.id === conv.lastMessage?.senderId)?.displayName ||
+                              'Member'}
+                          :{' '}
+                        </span>
+                      )}
                       <RichEmojiText
                         text={stripForwardMark(conv.lastMessage.previewText) || 'Encrypted message'}
                         size="sm"
@@ -4200,6 +4408,17 @@ export function ChatWorkspace({
                           type="button"
                           onClick={() => {
                             setSidebarMenuOpen(false);
+                            setCreateGroupOpen(true);
+                          }}
+                          className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-left font-medium"
+                        >
+                          <Users className="w-4 h-4 text-[#21C063]" />
+                          New Group
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSidebarMenuOpen(false);
                             setSettingsSheetOpen(true);
                           }}
                           className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-left font-medium"
@@ -4207,6 +4426,7 @@ export function ChatWorkspace({
                           <Settings className="w-4 h-4 text-slate-500 dark:text-zinc-300" />
                           Settings
                         </button>
+                        {!simpleMode && (
                         <button
                           type="button"
                           onClick={() => {
@@ -4218,6 +4438,7 @@ export function ChatWorkspace({
                           <BookOpen className="w-4 h-4" />
                           AI Translate (EPUB)
                         </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -4250,6 +4471,30 @@ export function ChatWorkspace({
                           </span>
                           <span className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
                             {liquidGlassActive ? 'ON' : 'OFF'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = simpleMode ? 'advanced' : 'simple';
+                            setAppMode(next);
+                            setSidebarMenuOpen(false);
+                            if (next === 'simple' && sidebarTab === 'translate') setSidebarTab('chats');
+                            showToast(
+                              next === 'simple'
+                                ? 'Simple mode on: Translate is hidden.'
+                                : 'Advanced mode on: all features are back.',
+                              'success'
+                            );
+                          }}
+                          className="w-full px-4 py-2.5 flex items-center justify-between gap-2 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-left"
+                        >
+                          <span className="flex items-center gap-3">
+                            <LayoutGrid className="w-4 h-4 text-violet-500" />
+                            <span>App Mode</span>
+                          </span>
+                          <span className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
+                            {simpleMode ? 'SIMPLE' : 'ADVANCED'}
                           </span>
                         </button>
                         <PWAInstallButton
@@ -4500,7 +4745,9 @@ export function ChatWorkspace({
             const dx = t.clientX - start.x;
             const dy = t.clientY - start.y;
             if (Math.abs(dx) >= 68 && Math.abs(dx) > Math.abs(dy) * 1.45) {
-              const order: SidebarTabId[] = ['translate', 'calls', 'chats', 'you'];
+              const order: SidebarTabId[] = simpleMode
+                ? ['calls', 'chats', 'you']
+                : ['translate', 'calls', 'chats', 'you'];
               const idx = order.indexOf(sidebarTab);
               if (dx < 0 && idx < order.length - 1) {
                 setSidebarTab(order[idx + 1]);
@@ -5092,6 +5339,7 @@ export function ChatWorkspace({
         ) : (
           <div className="fixed bottom-0 inset-x-0 md:static z-20 pointer-events-none">
             <LiquidGlassDock
+              hideTranslate={simpleMode}
               activeTab={sidebarTab}
               onSelectTab={setSidebarTab}
               unreadChatsCount={unreadChatsCount}
@@ -5224,13 +5472,19 @@ export function ChatWorkspace({
                 <button
                   type="button"
                   onClick={() => setContactMenuOpen(true)}
-                  aria-label="Open contact options menu"
+                  aria-label={activeIsGroup ? 'Open group menu' : 'Open contact options menu'}
                   className="flex items-center gap-2.5 min-w-0 max-w-full overflow-hidden text-left focus:outline-none px-2.5 py-1.5 rounded-full ios-glass-btn active:scale-[0.99] transition-transform"
                 >
                   {activeConversation.isSelfChat ? (
                     <div className="w-8 h-8 rounded-full bg-[#21C063] text-white flex items-center justify-center shrink-0">
                       <Bookmark className="w-4 h-4" />
                     </div>
+                  ) : activeIsGroup ? (
+                    <GroupAvatar
+                      src={activeConversation.group?.avatarUrl || activeConversation.peer.avatarUrl}
+                      name={activeConversation.peer.displayName}
+                      size="sm"
+                    />
                   ) : (
                     <Avatar
                       src={activeConversation.peer.avatarUrl}
@@ -5250,7 +5504,7 @@ export function ChatWorkspace({
                         <span className="px-1.5 py-0.5 rounded-full bg-[#21C063]/15 text-[#1DA855] dark:text-[#25D366] text-[10px] font-semibold shrink-0">
                           You
                         </span>
-                      ) : (
+                      ) : activeIsGroup ? null : (
                         <>
                           <VerifiedBadge badge={activeConversation.peer.verificationBadge} size="xs" />
                           <span className="hidden sm:inline text-xs text-slate-500 dark:text-zinc-400 truncate">
@@ -5265,6 +5519,25 @@ export function ChatWorkspace({
                     <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate flex items-center gap-1.5">
                       {activeConversation.isSelfChat ? (
                         <span className="truncate">Personal notes & encrypted files</span>
+                      ) : activeIsGroup ? (
+                        peerTyping[activeConversation.id] ? (
+                          <span className="text-[#1DA855] dark:text-[#25D366] font-medium truncate">
+                            {(() => {
+                              const who = groupTypingWhoRef.current.get(activeConversation.id);
+                              const nm = who
+                                ? activeConversation.group?.members.find((gm) => gm.id === who)?.displayName
+                                : null;
+                              return nm ? `${nm} is typing...` : 'typing...';
+                            })()}
+                          </span>
+                        ) : (
+                          <span className="truncate">
+                            {(activeConversation.group?.members || [])
+                              .map((gm) => (gm.id === user?.id ? 'You' : gm.displayName))
+                              .slice(0, 6)
+                              .join(', ') || `${activeConversation.group?.memberCount || 0} members`}
+                          </span>
+                        )
                       ) : peerTyping[activeConversation.id] ? (
                         <span className="text-[#1DA855] dark:text-[#25D366] font-medium">
                           typing...
@@ -5295,7 +5568,7 @@ export function ChatWorkspace({
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0 relative">
-                {!activeConversation.isSelfChat &&
+                {!activeConversation.isSelfChat && !activeIsGroup &&
                   (activeConversation.peer.id === 'companion-miko-001' ||
                   activeConversation.peer.username === 'miko' ? (
                     platformStatus?.mikoVoiceEnabled !== false && (
@@ -5445,7 +5718,20 @@ export function ChatWorkspace({
                       )}
                       {activeConversation.isPinned ? 'Unpin chat' : 'Pin chat'}
                     </button>
-                    {!activeConversation.isSelfChat && (
+                    {activeIsGroup && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChatMenuOpen(false);
+                          setGroupInfoOpen(true);
+                        }}
+                        className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-left"
+                      >
+                        <Users className="w-4 h-4" />
+                        Group Info
+                      </button>
+                    )}
+                    {!activeConversation.isSelfChat && !activeIsGroup && (
                       <>
                         <button
                           type="button"
@@ -5618,7 +5904,9 @@ export function ChatWorkspace({
                 <Lock className="w-3 h-3 text-[#00A884] shrink-0" />
                 {activeConversation.isSelfChat
                   ? 'Saved Messages — end-to-end encrypted with your personal account key.'
-                  : `Messages and files are end-to-end encrypted. Only you and @${activeConversation.peer.username} can read them.`}
+                  : activeIsGroup
+                    ? 'Messages and files are end-to-end encrypted. Only members of this group can read them.'
+                    : `Messages and files are end-to-end encrypted. Only you and @${activeConversation.peer.username} can read them.`}
               </div>
             </div>
 
@@ -5749,17 +6037,26 @@ export function ChatWorkspace({
                       message={msg}
                       isMine={msg.senderId === user?.id}
                       isSelfChat={Boolean(activeConversation.isSelfChat)}
+                      senderName={
+                        activeIsGroup && msg.senderId !== user?.id
+                          ? activeConversation.group?.members.find((gm) => gm.id === msg.senderId)?.displayName ||
+                            'Former member'
+                          : undefined
+                      }
+                      senderColor={activeIsGroup ? groupSenderColor(msg.senderId) : undefined}
                       currentUserId={user?.id}
                       repliedMessage={msg.replyToId ? msgMap.get(msg.replyToId) || null : null}
-                      myPrivateKeyJwk={identityKeys?.privateKeyJwk}
+                      myPrivateKeyJwk={viewPrivateKey || undefined}
                       myPublicKeyJwk={identityKeys?.publicKeyJwk}
-                      historicalPrivateKeys={historicalPrivateKeys}
+                      historicalPrivateKeys={viewHistoricalKeys}
                       peerPublicKeyJwk={
-                        activeConversation.isSelfChat
-                          ? identityKeys?.publicKeyJwk || activeConversation.peer.publicKeyJwk
-                          : msg.senderId === user?.id
-                            ? activeConversation.peer.publicKeyJwk
-                            : msg.senderPublicKey || activeConversation.peer.publicKeyJwk
+                        activeIsGroup
+                          ? msg.senderPublicKey || activeConversation.peer.publicKeyJwk
+                          : activeConversation.isSelfChat
+                            ? identityKeys?.publicKeyJwk || activeConversation.peer.publicKeyJwk
+                            : msg.senderId === user?.id
+                              ? activeConversation.peer.publicKeyJwk
+                              : msg.senderPublicKey || activeConversation.peer.publicKeyJwk
                       }
                       highlightQuery={msgSearchOpen ? msgSearchQuery : ''}
                       isSearchFocused={msg.id === focusedSearchMsgId}
@@ -6253,7 +6550,9 @@ export function ChatWorkspace({
           onClose={() => setContactMenuOpen(false)}
           onSearch={() => setMsgSearchOpen(true)}
           onContactInfo={() => {
-            if (activeConversation.isSelfChat) {
+            if (activeConversation.isGroup) {
+              setGroupInfoOpen(true);
+            } else if (activeConversation.isSelfChat) {
               onSelectConversation(null);
               setSidebarTab('you');
               setInProfileEditView(true);
@@ -6318,7 +6617,10 @@ export function ChatWorkspace({
         }}
         onContactInfo={() => {
           if (!moreSheetConv) return;
-          if (moreSheetConv.isSelfChat) {
+          if (moreSheetConv.isGroup) {
+            onSelectConversation(moreSheetConv.id);
+            setGroupInfoOpen(true);
+          } else if (moreSheetConv.isSelfChat) {
             setSidebarTab('you');
             setInProfileEditView(true);
           } else {
@@ -6414,13 +6716,15 @@ export function ChatWorkspace({
           conversationId={activeConversation.id}
           messages={displayedMessages}
           currentUserId={user?.id || ''}
-          myPrivateKeyJwk={identityKeys?.privateKeyJwk || null}
+          myPrivateKeyJwk={viewPrivateKey}
           myPublicKeyJwk={identityKeys?.publicKeyJwk || null}
-          historicalPrivateKeys={historicalPrivateKeys}
+          historicalPrivateKeys={viewHistoricalKeys}
           peerPublicKeyJwk={
-            activeConversation.isSelfChat
-              ? identityKeys?.publicKeyJwk || activeConversation.peer.publicKeyJwk
-              : activeConversation.peer.publicKeyJwk
+            activeIsGroup
+              ? activeGroupKeys?.pub || activeConversation.peer.publicKeyJwk
+              : activeConversation.isSelfChat
+                ? identityKeys?.publicKeyJwk || activeConversation.peer.publicKeyJwk
+                : activeConversation.peer.publicKeyJwk
           }
           onClose={() => setMediaModalOpen(false)}
           onOpenMedia={handleOpenMedia}
@@ -6516,7 +6820,58 @@ export function ChatWorkspace({
         onOpenSavedMessages={openSavedMessages}
         onShareInvite={() => void handleShareInvite()}
         onOpenFindUsersPage={() => onNavigate('/search')}
+        onNewGroup={() => setCreateGroupOpen(true)}
       />
+
+      <CreateGroupSheet
+        open={createGroupOpen}
+        contacts={groupContacts}
+        onClose={() => setCreateGroupOpen(false)}
+        onCreate={handleCreateGroup}
+      />
+      {activeConversation?.isGroup && user && (
+        <GroupInfoSheet
+          open={groupInfoOpen}
+          group={activeConversation.group || null}
+          conversationId={activeConversation.id}
+          currentUserId={user.id}
+          contacts={groupContacts}
+          onClose={() => setGroupInfoOpen(false)}
+          onAddMembers={async (ids) => {
+            await addGroupMembers(requireMyKeys(), activeConversation.id, ids);
+            await loadConversations();
+            showToast('Added to the group.', 'success');
+          }}
+          onRemoveMember={async (id) => {
+            await removeGroupMember(requireMyKeys(), activeConversation.id, id);
+            await loadConversations();
+          }}
+          onToggleAdmin={async (id, admin) => {
+            await setGroupAdmin(activeConversation.id, id, admin);
+            await loadConversations();
+          }}
+          onRename={async (name) => {
+            await renameGroup(activeConversation.id, name);
+            await loadConversations();
+          }}
+          onPhoto={async (file) => {
+            await uploadGroupPhoto(activeConversation.id, file);
+            await loadConversations();
+          }}
+          onLeave={async () => {
+            const convId = activeConversation.id;
+            await removeGroupMember(requireMyKeys(), convId, user.id);
+            setGroupInfoOpen(false);
+            onSelectConversation(null);
+            await loadConversations();
+            showToast('You left the group.', 'info');
+          }}
+          onMessageMember={(id) => {
+            setGroupInfoOpen(false);
+            void handleStartChatWithUser(id);
+          }}
+        />
+      )}
 
       <IosSettingsSheet
         open={settingsSheetOpen}

@@ -8,6 +8,7 @@ import {
   Search,
   Share2,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import type { ConversationSummary, PeerUser } from '../types/index.ts';
@@ -26,6 +27,8 @@ interface IosNewChatSheetProps {
   onOpenSavedMessages: () => void;
   onShareInvite: () => void;
   onOpenFindUsersPage: () => void;
+  /** Round 36: opens the "New group" sheet. */
+  onNewGroup?: () => void;
 }
 
 export function IosNewChatSheet({
@@ -39,6 +42,7 @@ export function IosNewChatSheet({
   onOpenSavedMessages,
   onShareInvite,
   onOpenFindUsersPage,
+  onNewGroup,
 }: IosNewChatSheetProps) {
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
@@ -98,7 +102,7 @@ export function IosNewChatSheet({
   const frequentContacts = useMemo(() => {
     const q = query.trim().toLowerCase().replace(/^@/, '');
     return conversations
-      .filter((c) => !c.isSelfChat)
+      .filter((c) => !c.isSelfChat && !c.isGroup)
       .filter((c) => {
         if (!q) return true;
         return (
@@ -191,6 +195,24 @@ export function IosNewChatSheet({
             <div className="flex-1 overflow-y-auto p2p-scroll px-4 pb-6 space-y-5">
               {/* Quick Actions Card */}
               <div className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.06] dark:border-white/[0.08] divide-y divide-black/[0.06] dark:divide-white/[0.07] overflow-hidden">
+                {onNewGroup && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onNewGroup();
+                    }}
+                    className="w-full px-4 py-3 flex items-center justify-between gap-3 hover:bg-black/[0.03] dark:hover:bg-white/[0.04] transition-colors text-left min-h-[50px]"
+                  >
+                    <span className="flex items-center gap-3">
+                      <span className="w-8 h-8 rounded-full bg-[#21C063]/15 text-[#1DA855] dark:text-[#25D366] flex items-center justify-center shrink-0">
+                        <Users className="w-4 h-4" />
+                      </span>
+                      <span className="text-[15px] font-medium">New Group</span>
+                    </span>
+                    <ChevronRight className="w-4 h-4 text-slate-400 dark:text-zinc-500" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {

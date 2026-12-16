@@ -203,7 +203,7 @@ export function ChatMoreSheet({
                       className="w-full px-4 py-3.5 flex items-center gap-3.5 text-[15px] font-medium hover:bg-black/[0.03] dark:hover:bg-white/[0.05] text-left min-h-[48px]"
                     >
                       <Info className="w-4 h-4 text-slate-500 dark:text-zinc-300 shrink-0" />
-                      <span>Contact info</span>
+                      <span>{conversation.isGroup ? 'Group info' : 'Contact info'}</span>
                     </button>
 
                     <button
@@ -275,7 +275,7 @@ export function ChatMoreSheet({
 
                   {/* Card 2: Destructive Actions */}
                   <div className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.06] dark:border-white/[0.08] divide-y divide-black/[0.06] dark:divide-white/[0.07] overflow-hidden">
-                    {!conversation.isSelfChat && (
+                    {!conversation.isSelfChat && !conversation.isGroup && (
                       <button
                         type="button"
                         onClick={() => {

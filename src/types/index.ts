@@ -74,6 +74,8 @@ export interface ChatAttachment {
   sha256Ciphertext: string;
   downloadUrl?: string;
   decryptedMeta?: EncryptedAttachmentMeta;
+  /** Round 36: 'scheduled' = every member has it, cloud copy goes in 5 min; 'removed' = only on devices. */
+  cloud?: 'scheduled' | 'removed';
 }
 
 export interface MessageReaction {
@@ -112,10 +114,44 @@ export interface EncryptedMessage {
   forwardHops?: number;
 }
 
+/** Round 36: group chats */
+export interface GroupMember {
+  id: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+  publicKeyJwk: JsonWebKey | null;
+  isAdmin: boolean;
+  joinedAt: string;
+}
+
+export interface GroupWrappedKey {
+  gen: number;
+  pub: JsonWebKey;
+  byPub: JsonWebKey;
+  by: string;
+  wrapped: { c: string; i: string };
+}
+
+export interface GroupInfo {
+  name: string;
+  avatarUrl: string | null;
+  createdBy: string;
+  createdAt: string;
+  isAdmin: boolean;
+  memberCount: number;
+  members: GroupMember[];
+  keys: GroupWrappedKey[];
+  currentGen: number;
+}
+
 export interface ConversationSummary {
   id: string;
   updatedAt: string;
   isSelfChat?: boolean;
+  /** Round 36: true for group chats (peer is then a synthetic stand-in carrying the group name). */
+  isGroup?: boolean;
+  group?: GroupInfo;
   isPinned: boolean;
   isBlocked: boolean;
   isArchived?: boolean;

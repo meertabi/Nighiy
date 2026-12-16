@@ -59,6 +59,8 @@ interface CachedMediaRow {
   lastAccessedAt: number;
   createdAt: number;
   buffer: ArrayBuffer;
+  /** Round 36: media the server deletes after everyone has it. Never evicted by the LRU limit. */
+  pinned?: boolean;
 }
 
 interface CachedAvatarRow {
@@ -519,11 +521,17 @@ export async function cacheEncryptedMediaBuffer(params: {
   conversationId: string;
   category: OfflineMediaCategory;
   buffer: ArrayBuffer;
-}): Promise<void> {
-  if (!params.userId || !params.attachmentId || params.buffer.byteLength === 0) return;
+  /** Keep on this device for good (the server copy is deleted once every member has it). */
+  pinned?: boolean;
+}): Promise<boolean> {
+  if (!params.userId || !params.attachmentId || params.buffer.byteLength === 0) return false;
   const prefs = await getOfflineCachePrefs(params.userId);
-  if (!prefs.offlineAccessEnabled) return;
-  if (params.buffer.byteLength > 25 * 1024 * 1024) return; // avoid blowing quota with huge single blobs
+  if (params.pinned) {
+    if (params.buffer.byteLength > PINNED_MEDIA_MAX_BYTES) return false;
+  } else {
+    if (!prefs.offlineAccessEnabled) return false;
+    if (params.buffer.byteLength > 25 * 1024 * 1024) return false; // avoid blowing quota with huge single blobs
+  }
   try {
     const db = await openOfflineDb();
     const now = Date.now();
@@ -538,13 +546,34 @@ export async function cacheEncryptedMediaBuffer(params: {
       lastAccessedAt: now,
       createdAt: now,
       buffer: params.buffer.slice(0),
+      ...(params.pinned ? { pinned: true } : {}),
     } satisfies CachedMediaRow);
     await txDone(tx);
     if (prefs.autoManage) {
       void enforceOfflineCacheLimits(params.userId);
     }
+    return true;
   } catch {
     // Non-fatal
+    return false;
+  }
+}
+
+/** Largest single photo/video kept on the device for good (Round 36). */
+export const PINNED_MEDIA_MAX_BYTES = 300 * 1024 * 1024;
+
+/** True when this device keeps its own copy of the attachment (server copy may be gone). */
+export async function hasPinnedMedia(userId: string, attachmentId: string): Promise<boolean> {
+  if (!userId || !attachmentId) return false;
+  try {
+    const db = await openOfflineDb();
+    const row = await getOne<CachedMediaRow>(
+      db.transaction(STORE_MEDIA, 'readonly').objectStore(STORE_MEDIA),
+      `${userId}:${attachmentId}`
+    );
+    return Boolean(row?.pinned && row.buffer && row.buffer.byteLength > 0);
+  } catch {
+    return false;
   }
 }
 
@@ -749,11 +778,18 @@ export async function enforceOfflineCacheLimits(userId: string): Promise<void> {
       userId
     );
     mediaRows.sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
+    // Kept media (server copy deleted after delivery) is never evicted - it is the only copy - and it
+    // does not count against the cache limit (otherwise it would push out every other cached item).
+    for (const row of mediaRows) {
+      if (row.pinned) excess -= row.sizeBytes;
+    }
+    if (excess <= 0) return;
+    const evictable = mediaRows.filter((row) => !row.pinned);
 
-    if (mediaRows.length > 0) {
+    if (evictable.length > 0) {
       const tx = db.transaction(STORE_MEDIA, 'readwrite');
       const store = tx.objectStore(STORE_MEDIA);
-      for (const row of mediaRows) {
+      for (const row of evictable) {
         if (excess <= 0) break;
         store.delete(row.key);
         excess -= row.sizeBytes;

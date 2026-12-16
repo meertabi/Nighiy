@@ -287,7 +287,11 @@ export function ForwardMessageModal({
                           {!conv.isSelfChat && <VerifiedBadge badge={conv.peer.verificationBadge} size="xs" />}
                         </div>
                         <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">
-                          {conv.isSelfChat ? 'Message yourself' : `@${conv.peer.username}`}
+                          {conv.isSelfChat
+                            ? 'Message yourself'
+                            : conv.isGroup
+                              ? `Group · ${conv.group?.memberCount ?? ''} members`
+                              : `@${conv.peer.username}`}
                         </p>
                       </div>
                       <span

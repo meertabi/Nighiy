@@ -1,3 +1,4 @@
+import { afterMediaDecrypted } from '../lib/mediaKeeper.ts';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -192,6 +193,9 @@ interface MessageBubbleProps {
   message: EncryptedMessage;
   isMine: boolean;
   isSelfChat?: boolean;
+  /** Round 36: group chats - name shown above incoming messages (undefined in 1-to-1 chats). */
+  senderName?: string;
+  senderColor?: string;
   currentUserId?: string;
   repliedMessage?: EncryptedMessage | null;
   myPrivateKeyJwk?: JsonWebKey | null;
@@ -256,6 +260,8 @@ function MessageBubbleView({
   message,
   isMine,
   isSelfChat = false,
+  senderName,
+  senderColor,
   currentUserId,
   repliedMessage,
   myPrivateKeyJwk,
@@ -792,6 +798,7 @@ function MessageBubbleView({
           ? await getCachedEncryptedMediaBuffer(uid, message.attachment.id)
           : null;
         let fromCache = Boolean(encBuf);
+        let previewDownloaded = false;
 
         if (encBuf && message.attachment.sha256Ciphertext) {
           const hex = await computeSha256Hex(encBuf);
@@ -817,6 +824,7 @@ function MessageBubbleView({
           encBuf = await apiDownloadBufferWithProgress(
             `/attachments/${message.attachment.id}/download`
           );
+          previewDownloaded = true;
           decryptedBlob = await tryDecryptBuf(encBuf);
           if (decryptedBlob && uid) {
             const prefs = await getOfflineCachePrefs(uid);
@@ -833,6 +841,16 @@ function MessageBubbleView({
         }
 
         if (!decryptedBlob || cancelled) return;
+        // Round 36: keep the photo on this device; the cloud copy is removed once everyone has it.
+        void afterMediaDecrypted({
+          userId: uid,
+          attachment: message.attachment,
+          conversationId: message.conversationId,
+          buffer: encBuf,
+          mimeType: activeMeta?.mimeType || 'image/jpeg',
+          ext: activeMeta?.ext,
+          fromCache: !previewDownloaded,
+        });
         rememberDecryptedAttachment(message.attachment.id, { blob: decryptedBlob, meta: activeMeta });
         const url = URL.createObjectURL(decryptedBlob);
         revokedUrl = url;
@@ -1027,6 +1045,17 @@ function MessageBubbleView({
           : new Error('Unable to decrypt file with this device key.');
       }
 
+      // Round 36: photos/videos stay on this device; the cloud copy is removed once everyone has it.
+      void afterMediaDecrypted({
+        userId: uid,
+        attachment: message.attachment,
+        conversationId: message.conversationId,
+        buffer: encBuf,
+        mimeType: resolvedMeta?.mimeType,
+        ext: resolvedMeta?.ext,
+        fromCache,
+      });
+
       const exactFileName = sanitizePreserveFileName(
         resolvedMeta?.fileName || fallbackFileNameFromCaption,
         message.attachment.id,
@@ -1175,6 +1204,14 @@ function MessageBubbleView({
                 />
               </div>
             )}
+          </div>
+        )}
+        {senderName && !isMine && (
+          <div
+            className="mb-0.5 pr-6 text-[12.5px] font-semibold truncate select-none"
+            style={{ color: senderColor || '#00A884' }}
+          >
+            {senderName}
           </div>
         )}
         {/* Forwarded label (WhatsApp style; hop count travels end-to-end encrypted inside the message) */}

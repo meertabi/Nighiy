@@ -3102,3 +3102,14 @@ export function persistMikoVoiceUsageToCloudBg(userId: string, day: string): voi
   runCloudSyncBg(() => persistMikoVoiceUsageToCloud(userId, day));
 }
 
+
+/** Round 36 (groups): a member left / was removed -> drop the membership row in Cloud SQL too. */
+export function removeConversationMemberFromCloud(conversationId: string, userId: string): void {
+  runCloudSyncBg(async () => {
+    if (!pgDb) return;
+    await pgDb
+      .delete(conversationMembers)
+      .where(and(eq(conversationMembers.conversationId, conversationId), eq(conversationMembers.userId, userId)));
+  });
+}
+

@@ -60,6 +60,14 @@ export const onlineUserIds = new Set<string>();
 // Own API key "through your device": the relay picks one of the user's open sockets.
 setOwnKeyRelaySocketSource((uid) => Array.from(userSockets.get(uid) || []));
 
+/** Round 36: group conversations use participant_pair_key 'group:<uuid>' (see groups.ts). */
+function isGroupConv(conversationId: string): boolean {
+  const row = db.prepare('SELECT participant_pair_key FROM conversations WHERE id = ?').get(conversationId) as
+    | { participant_pair_key: string }
+    | undefined;
+  return Boolean(row?.participant_pair_key?.startsWith('group:'));
+}
+
 export function sendToUser(userId: string, event: string, data: unknown): void {
   const sockets = userSockets.get(userId);
   if (!sockets || sockets.size === 0) return;
@@ -90,7 +98,8 @@ function broadcastPresence(userId: string, isOnline: boolean): void {
        FROM conversation_members cm1
        JOIN conversation_members cm2
          ON cm1.conversation_id = cm2.conversation_id AND cm2.user_id <> cm1.user_id
-       WHERE cm1.user_id = ?`
+       JOIN conversations c ON c.id = cm1.conversation_id
+       WHERE cm1.user_id = ? AND c.participant_pair_key NOT LIKE 'group:%'`
     )
     .all(userId) as { peer_id: string }[];
 
@@ -383,6 +392,27 @@ export function attachWebSocketServer(server: HttpServer): void {
           const conversationId = String(msg.data.conversationId || '');
           if (!conversationId) return;
 
+          if (isGroupConv(conversationId)) {
+            // Round 36: groups - tell every other member (only if the sender is a member).
+            const others = db
+              .prepare(
+                `SELECT cm2.user_id AS peer_id
+                 FROM conversation_members cm1
+                 JOIN conversation_members cm2
+                   ON cm1.conversation_id = cm2.conversation_id AND cm2.user_id <> cm1.user_id
+                 WHERE cm1.conversation_id = ? AND cm1.user_id = ?`
+              )
+              .all(conversationId, userId) as { peer_id: string }[];
+            for (const o of others) {
+              sendToUser(o.peer_id, 'typing:update', {
+                conversationId,
+                userId,
+                isTyping: msg.event === 'typing:start',
+              });
+            }
+            return;
+          }
+
           const peer = db
             .prepare(
               `SELECT cm2.user_id AS peer_id
@@ -418,6 +448,7 @@ export function attachWebSocketServer(server: HttpServer): void {
             'ringing-ack',
           ]);
           if (!conversationId || !callId || !allowedSignals.has(signalType)) return;
+          if (isGroupConv(conversationId)) return; // no group calls
 
           const peer = db
             .prepare(

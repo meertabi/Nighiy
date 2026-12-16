@@ -208,7 +208,7 @@ export function ContactPopupMenu({
                   >
                     <span className="flex items-center gap-3 text-[15px] font-medium">
                       <Info className="w-4 h-4 text-slate-500 dark:text-zinc-300 shrink-0" />
-                      Contact info
+                      {conversation.isGroup ? 'Group info' : 'Contact info'}
                     </span>
                     <ChevronRight className="w-4 h-4 text-slate-400 dark:text-zinc-500" />
                   </button>

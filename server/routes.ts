@@ -169,6 +169,18 @@ import {
 } from './buddyModels.ts';
 import { isUserOnline, onlineUserIds, sendToUser } from './ws.ts';
 import {
+  buildGroupPeer,
+  buildGroupViewForUser,
+  canEditGroup,
+  setGroupAvatar,
+  getGroupMeta,
+  getMemberJoinedAt,
+  isGroupConversation,
+  isGroupPairKey,
+  otherMemberIds,
+  registerGroupRoutes,
+} from './groups.ts';
+import {
   COMPANION_USER_ID,
   CompanionApiError,
   ensureCompanionConversationForUser,
@@ -418,21 +430,142 @@ async function persistChatAttachmentToBackblaze(params: {
   await persistAttachmentToCloud(params.attId);
 }
 
-async function cleanupExpiredChatAttachments(): Promise<void> {
+// ============================================================================
+// Round 36: photos & videos are removed from cloud storage 5 minutes after EVERY member of the chat
+// (sender included) has a safe copy on their device. Devices report with POST /attachments/:id/received
+// only after the encrypted file is stored in their local IndexedDB, and only for photos/videos (the
+// server can't see the file type - E2EE). The attachment ROW (encrypted metadata) is kept, so the photo
+// keeps showing from the device copy; only the file bytes are deleted. Nobody reports -> the normal
+// 7/30-day retention applies. Marker for "scheduled": retention_days = 0 (synced to Cloud SQL as before).
+// ============================================================================
+const MEDIA_PURGE_DELAY_MS = (() => {
+  const v = Number(process.env.MEDIA_PURGE_DELAY_MS);
+  return Number.isFinite(v) && v >= 10_000 ? v : 5 * 60 * 1000; // env override for tests only
+})();
+const MEDIA_RECEIPTS_MAX = 50_000;
+/** attachmentId -> users that reported a local copy (memory only; devices re-report after a restart). */
+const mediaReceipts = new Map<string, Set<string>>();
+const mediaPurgeTimers = new Map<string, NodeJS.Timeout>();
+
+interface PurgeableAttachmentRow extends AttachmentCleanupRef {
+  retention_days?: number | null;
+  storage_provider?: string | null;
+}
+
+/** Delete only the stored bytes (B2 + local disk); keep the row so devices can still decrypt their copy. */
+async function purgeAttachmentFileKeepRow(att: PurgeableAttachmentRow): Promise<void> {
+  if (att.b2_file_id && att.b2_file_name) {
+    await deleteFileVersionFromB2(att.b2_file_id, att.b2_file_name).catch((err) => {
+      console.warn(`[chat-media] Purge warning for ${att.id}:`, err instanceof Error ? err.message : err);
+    });
+  }
+  if (att.storage_path) {
+    const resolved = path.resolve(UPLOADS_DIR, path.basename(att.storage_path));
+    if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+      try {
+        fs.unlinkSync(resolved);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+  db.prepare(
+    `UPDATE attachments
+     SET storage_provider = 'purged', b2_file_id = NULL, b2_file_name = NULL, b2_download_url = NULL,
+         b2_expires_at = NULL
+     WHERE id = ?`
+  ).run(att.id);
+  mediaReceipts.delete(att.id);
+  const t = mediaPurgeTimers.get(att.id);
+  if (t) clearTimeout(t);
+  mediaPurgeTimers.delete(att.id);
+  void persistAttachmentToCloud(att.id).catch(() => {});
+}
+
+async function purgeScheduledAttachment(attId: string): Promise<void> {
+  mediaPurgeTimers.delete(attId);
+  const att = db
+    .prepare(
+      `SELECT id, storage_path, b2_file_id, b2_file_name, b2_expires_at, retention_days, storage_provider
+       FROM attachments WHERE id = ?`
+    )
+    .get(attId) as (PurgeableAttachmentRow & { b2_expires_at: string | null }) | undefined;
+  if (!att || att.retention_days !== 0 || att.storage_provider === 'purged') return;
+  if (att.b2_expires_at && Date.parse(att.b2_expires_at) > Date.now() + 1000) {
+    schedulePurgeTimer(attId, Date.parse(att.b2_expires_at) - Date.now());
+    return;
+  }
+  await purgeAttachmentFileKeepRow(att);
+}
+
+function schedulePurgeTimer(attId: string, delayMs: number): void {
+  const old = mediaPurgeTimers.get(attId);
+  if (old) clearTimeout(old);
+  const timer = setTimeout(() => {
+    void purgeScheduledAttachment(attId);
+  }, Math.max(1000, delayMs));
+  timer.unref?.();
+  mediaPurgeTimers.set(attId, timer);
+}
+
+/** Record that `userId` holds a device copy; schedule the cloud purge once every member has one. */
+function recordMediaReceipt(attId: string, conversationId: string, userId: string): 'scheduled' | 'waiting' {
+  let set = mediaReceipts.get(attId);
+  if (!set) {
+    if (mediaReceipts.size >= MEDIA_RECEIPTS_MAX) {
+      const oldest = mediaReceipts.keys().next().value;
+      if (oldest) mediaReceipts.delete(oldest);
+    }
+    set = new Set<string>();
+    mediaReceipts.set(attId, set);
+  }
+  set.add(userId);
+  // Groups: only members who were already in the chat when the file was sent need a copy.
+  const attCreated = (
+    db.prepare('SELECT created_at FROM attachments WHERE id = ?').get(attId) as { created_at: string } | undefined
+  )?.created_at;
+  const members = db
+    .prepare('SELECT user_id, joined_at FROM conversation_members WHERE conversation_id = ?')
+    .all(conversationId) as { user_id: string; joined_at: string | null }[];
+  const needed = members.filter((m) => !attCreated || !m.joined_at || m.joined_at <= attCreated);
+  if (needed.length === 0 || !needed.every((m) => set!.has(m.user_id))) return 'waiting';
+
+  const purgeAt = new Date(Date.now() + MEDIA_PURGE_DELAY_MS).toISOString();
+  const info = db
+    .prepare(
+      `UPDATE attachments SET b2_expires_at = ?, retention_days = 0
+       WHERE id = ? AND COALESCE(retention_days, -1) != 0 AND COALESCE(storage_provider, '') != 'purged'`
+    )
+    .run(purgeAt, attId);
+  mediaReceipts.delete(attId);
+  if (Number(info.changes) > 0) {
+    void persistAttachmentToCloud(attId).catch(() => {});
+  }
+  schedulePurgeTimer(attId, MEDIA_PURGE_DELAY_MS);
+  return 'scheduled';
+}
+
+async function cleanupExpiredChatAttachments(onlyScheduled = false): Promise<void> {
   try {
     const nowIso = new Date().toISOString();
     const expiredAtts = db
       .prepare(
-        `SELECT id, storage_path, b2_file_id, b2_file_name
+        `SELECT id, storage_path, b2_file_id, b2_file_name, retention_days, storage_provider
          FROM attachments
          WHERE b2_expires_at IS NOT NULL AND b2_expires_at <= ?
+           ${onlyScheduled ? 'AND retention_days = 0' : ''}
          LIMIT 200`
       )
-      .all(nowIso) as unknown as AttachmentCleanupRef[];
+      .all(nowIso) as unknown as PurgeableAttachmentRow[];
 
     if (expiredAtts.length === 0) return;
 
     for (const att of expiredAtts) {
+      if (att.retention_days === 0) {
+        // Delivered to every member: delete the bytes only, keep the row (Round 36).
+        await purgeAttachmentFileKeepRow(att);
+        continue;
+      }
       if (att.b2_file_id && att.b2_file_name) {
         await deleteFileVersionFromB2(att.b2_file_id, att.b2_file_name).catch((err) => {
           console.warn(`[chat-b2] Expiry cleanup warning for ${att.id}:`, err instanceof Error ? err.message : err);
@@ -1628,6 +1761,55 @@ export function createApiRouter(): express.Router {
     }
   );
 
+  // Round 36: group photo (admins only) - stored like profile photos.
+  router.post(
+    '/groups/:id/avatar',
+    requireAuth,
+    rateLimit('group_avatar', 30, 60 * 60 * 1000),
+    (req: AuthedRequest, res, next) => {
+      const check = canEditGroup(String(req.params.id || ''), req.userId!);
+      if (!check.ok) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+      uploadAvatarMemory.single('avatar')(req, res, (err) => {
+        if (err) {
+          res.status(413).json({ error: 'Group photo exceeds the maximum allowed size.' });
+          return;
+        }
+        next();
+      });
+    },
+    async (req: AuthedRequest, res) => {
+      const cfg = getPlatformConfig();
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Please select an image file.' });
+        return;
+      }
+      const detected = detectAvatarFormat(file.buffer);
+      if (!detected) {
+        res.status(400).json({ error: 'Only valid WebP, JPG, or PNG images are accepted.' });
+        return;
+      }
+      if (file.size > cfg.maxAvatarSizeMb * 1024 * 1024) {
+        res.status(413).json({ error: `Group photo must be ${cfg.maxAvatarSizeMb} MB or smaller.` });
+        return;
+      }
+      const filename = `${crypto.randomUUID()}${detected.ext}`;
+      const target = path.resolve(AVATARS_DIR, filename);
+      if (!target.startsWith(AVATARS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid upload path.' });
+        return;
+      }
+      fs.writeFileSync(target, file.buffer);
+      const avatarUrl = `/api/avatars/${filename}`;
+      setGroupAvatar(String(req.params.id), avatarUrl);
+      await persistAvatarToCloud(filename, req.userId!, detected.mime, file.buffer).catch(() => {});
+      res.json({ avatarUrl });
+    }
+  );
+
   router.delete('/profile/avatar', requireAuth, async (req: AuthedRequest, res) => {
     const row = db
       .prepare('SELECT avatar_url FROM profiles WHERE id = ?')
@@ -2628,6 +2810,7 @@ export function createApiRouter(): express.Router {
           `SELECT c.id, c.updated_at, c.created_at, c.participant_pair_key,
                   COALESCE(c.disappearing_seconds, 0) AS disappearing_seconds,
                   self_cm.last_read_at AS self_last_read_at,
+                  self_cm.joined_at AS self_joined_at,
                   peer_cm.user_id AS has_peer_id,
                   peer.id AS peer_id, peer.username, peer.display_name, peer.user_code,
                   peer.bio, peer.avatar_url, peer.account_status, peer.is_private, peer.is_premium,
@@ -2649,6 +2832,7 @@ export function createApiRouter(): express.Router {
            JOIN conversations c ON c.id = self_cm.conversation_id
            LEFT JOIN conversation_members peer_cm
              ON peer_cm.conversation_id = c.id AND peer_cm.user_id <> self_cm.user_id
+            AND c.participant_pair_key NOT LIKE 'group:%'
            JOIN profiles peer ON peer.id = COALESCE(peer_cm.user_id, self_cm.user_id)
            LEFT JOIN user_settings ps ON ps.user_id = peer.id
            LEFT JOIN encryption_public_keys pk ON pk.user_id = peer.id
@@ -2664,6 +2848,7 @@ export function createApiRouter(): express.Router {
           participant_pair_key: string;
           disappearing_seconds: number;
           self_last_read_at: string | null;
+          self_joined_at: string | null;
           has_peer_id: string | null;
           peer_id: string;
           peer_created_at: string;
@@ -2696,8 +2881,10 @@ export function createApiRouter(): express.Router {
           return Boolean(newerMsg);
         })
         .map((r) => {
+          const isGroup = isGroupPairKey(r.participant_pair_key);
+          const groupMeta = isGroup ? getGroupMeta(r.id) : null;
           const isSelfChat =
-            !r.has_peer_id || r.participant_pair_key === `${req.userId!}:${req.userId!}`;
+            !isGroup && (!r.has_peer_id || r.participant_pair_key === `${req.userId!}:${req.userId!}`);
 
           const peerProfile = sanitizePeerProfile(
             {
@@ -2724,12 +2911,16 @@ export function createApiRouter(): express.Router {
             }
           );
 
-          const cutoffAt =
+          let cutoffAt =
             r.cleared_before_at && r.deleted_before_at
               ? r.cleared_before_at > r.deleted_before_at
                 ? r.cleared_before_at
                 : r.deleted_before_at
               : r.cleared_before_at || r.deleted_before_at || null;
+          if (isGroup && r.self_joined_at) {
+            const justBefore = new Date(Date.parse(r.self_joined_at) - 1).toISOString();
+            if (!cutoffAt || justBefore > cutoffAt) cutoffAt = justBefore;
+          }
 
           const recentMsgs = db
             .prepare(
@@ -2830,8 +3021,11 @@ export function createApiRouter(): express.Router {
             id: r.id,
             updatedAt: r.updated_at,
             isSelfChat,
+            ...(isGroup && groupMeta
+              ? { isGroup: true, group: buildGroupViewForUser(r.id, req.userId!, groupMeta) }
+              : {}),
             isPinned: Boolean(r.is_pinned),
-            isBlocked: isSelfChat ? false : isBlockedBetween(req.userId!, r.peer_id),
+            isBlocked: isSelfChat || isGroup ? false : isBlockedBetween(req.userId!, r.peer_id),
             isArchived: Boolean(r.is_archived),
             isMuted: Boolean(r.is_muted),
             isLocked,
@@ -2841,11 +3035,14 @@ export function createApiRouter(): express.Router {
             chatTheme: safeTheme,
             disappearingSeconds: Number(r.disappearing_seconds || 0),
             clearedBeforeAt: cutoffAt,
-            peer: {
-              ...peerProfile,
-              publicKeyJwk: peerPublicKey,
-              fingerprint: r.fingerprint || null,
-            },
+            peer:
+              isGroup && groupMeta
+                ? buildGroupPeer(r.id, groupMeta)
+                : {
+                    ...peerProfile,
+                    publicKeyJwk: peerPublicKey,
+                    fingerprint: r.fingerprint || null,
+                  },
             unreadCount,
             lastMessage: lastMsg
               ? {
@@ -2868,7 +3065,12 @@ export function createApiRouter(): express.Router {
           };
         });
 
-      res.json({ conversations });
+      res.json({
+        // A group whose metadata is missing (should never happen) is hidden instead of breaking the list.
+        conversations: conversations.filter(
+          (c) => !(isGroupPairKey(rows.find((r) => r.id === c.id)?.participant_pair_key) && !('group' in c))
+        ),
+      });
     } catch (err) {
       console.error('[conversations/list]', err);
       if (!res.headersSent) {
@@ -3287,6 +3489,11 @@ export function createApiRouter(): express.Router {
         res.status(403).json({ error: 'Delete for everyone is currently disabled by the administrator.' });
         return;
       }
+      // Round 36: in a group only admins may clear the chat for everyone.
+      if (isGroupConversation(convId) && !getGroupMeta(convId)?.admins.includes(req.userId!)) {
+        res.status(403).json({ error: 'Only group admins can clear this group for everyone.' });
+        return;
+      }
 
       const now = new Date().toISOString();
       const msgRows = db
@@ -3415,12 +3622,20 @@ export function createApiRouter(): express.Router {
       | { cleared_before_at: string | null; deleted_before_at: string | null }
       | undefined;
 
-    const cutoffAt =
+    let cutoffAt =
       pref?.cleared_before_at && pref?.deleted_before_at
         ? pref.cleared_before_at > pref.deleted_before_at
           ? pref.cleared_before_at
           : pref.deleted_before_at
         : pref?.cleared_before_at || pref?.deleted_before_at || null;
+    // Groups: a member only receives messages sent after they joined (they hold no older group keys).
+    if (isGroupConversation(convId)) {
+      const joinedAt = getMemberJoinedAt(convId, req.userId!);
+      if (joinedAt) {
+        const justBefore = new Date(Date.parse(joinedAt) - 1).toISOString();
+        if (!cutoffAt || justBefore > cutoffAt) cutoffAt = justBefore;
+      }
+    }
 
     const nowIso = new Date().toISOString();
     const rawLimit = Number(req.query.limit);
@@ -3433,7 +3648,8 @@ export function createApiRouter(): express.Router {
       .prepare(
         useAfterCursor
           ? `SELECT m.*, a.id AS att_id, a.encrypted_meta, a.encrypted_meta_iv,
-                    a.mime_category, a.file_size_bytes, a.sha256_ciphertext
+                    a.mime_category, a.file_size_bytes, a.sha256_ciphertext,
+                    a.retention_days AS att_retention_days, a.storage_provider AS att_storage_provider
              FROM messages m
              LEFT JOIN attachments a ON a.message_id = m.id
              WHERE m.conversation_id = ?
@@ -3443,7 +3659,8 @@ export function createApiRouter(): express.Router {
              ORDER BY m.created_at ASC
              LIMIT ?`
           : `SELECT m.*, a.id AS att_id, a.encrypted_meta, a.encrypted_meta_iv,
-                    a.mime_category, a.file_size_bytes, a.sha256_ciphertext
+                    a.mime_category, a.file_size_bytes, a.sha256_ciphertext,
+                    a.retention_days AS att_retention_days, a.storage_provider AS att_storage_provider
              FROM messages m
              LEFT JOIN attachments a ON a.message_id = m.id
              WHERE m.conversation_id = ?
@@ -3482,6 +3699,8 @@ export function createApiRouter(): express.Router {
       mime_category: 'image' | 'document' | null;
       file_size_bytes: number | null;
       sha256_ciphertext: string | null;
+      att_retention_days?: number | null;
+      att_storage_provider?: string | null;
     }[];
 
     const filtered = rows.filter((r) => {
@@ -3525,6 +3744,12 @@ export function createApiRouter(): express.Router {
               fileSizeBytes: r.file_size_bytes,
               sha256Ciphertext: r.sha256_ciphertext,
               downloadUrl: `/api/attachments/${r.att_id}/download`,
+              cloud:
+                r.att_storage_provider === 'purged'
+                  ? ('removed' as const)
+                  : r.att_retention_days === 0
+                    ? ('scheduled' as const)
+                    : undefined,
             }
           : null,
     }));
@@ -3562,9 +3787,12 @@ export function createApiRouter(): express.Router {
           return;
         }
 
-        const isSelfChat = members.length === 1 && members[0].user_id === req.userId;
-        const peer = members.find((m) => m.user_id !== req.userId);
-        if (!isSelfChat && !peer) {
+        const isGroup = isGroupConversation(convId);
+        const isSelfChat = !isGroup && members.length === 1 && members[0].user_id === req.userId;
+        const peer = isGroup ? undefined : members.find((m) => m.user_id !== req.userId);
+        // Groups: every other member receives the message (fan-out below).
+        const groupOthers = isGroup ? members.map((m) => m.user_id).filter((id) => id !== req.userId) : [];
+        if (!isSelfChat && !peer && !isGroup) {
           res.status(400).json({ error: 'Conversation recipient missing.' });
           return;
         }
@@ -3702,7 +3930,10 @@ export function createApiRouter(): express.Router {
           : crypto.randomUUID();
         const now = new Date().toISOString();
         const expiresAt = getConversationExpiresAt(convId, now);
-        const deliveredAt = isSelfChat || (peer && isUserOnline(peer.user_id)) ? now : null;
+        const deliveredAt =
+          isSelfChat || (peer && isUserOnline(peer.user_id)) || groupOthers.some((id) => isUserOnline(id))
+            ? now
+            : null;
         const readAt = isSelfChat ? now : null;
         const recoveryCiphertext = safeRecoveryPlain ? encryptServerEnvelope(safeRecoveryPlain) : null;
 
@@ -3770,6 +4001,20 @@ export function createApiRouter(): express.Router {
               createdAt: now,
             }).catch(() => {});
           }
+        }
+        for (const uid of groupOthers) {
+          sendToUser(uid, 'message:new', payload);
+          void notifyUserNewMessagePush({
+            recipientId: uid,
+            senderId: req.userId!,
+            conversationId: convId,
+            messageId: msgId,
+            isFile: false,
+            ciphertext,
+            iv,
+            senderPublicKey: senderPublicKey as Record<string, unknown>,
+            createdAt: now,
+          }).catch(() => {});
         }
         sendToUser(req.userId!, 'message:new', payload);
         if (peer && peer.user_id === COMPANION_USER_ID) {
@@ -3866,10 +4111,15 @@ export function createApiRouter(): express.Router {
       recoveredPlaintext: safeRecoveryPlain,
     };
 
-    if (peer) {
-      sendToUser(peer.user_id, 'message:edit', editPayload);
+    const editRecipients = isGroupConversation(msg.conversation_id)
+      ? otherMemberIds(msg.conversation_id, req.userId!)
+      : peer
+        ? [peer.user_id]
+        : [];
+    for (const rid of editRecipients) {
+      sendToUser(rid, 'message:edit', editPayload);
       void notifyUserMessageUpdatePush({
-        recipientId: peer.user_id,
+        recipientId: rid,
         senderId: req.userId!,
         conversationId: msg.conversation_id,
         messageId: msg.id,
@@ -3921,7 +4171,9 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    const peer = members.find((m) => m.user_id !== req.userId);
+    const peer = isGroupConversation(msg.conversation_id)
+      ? undefined
+      : members.find((m) => m.user_id !== req.userId);
     if (peer && isBlockedBetween(req.userId!, peer.user_id)) {
       res.status(403).json({ error: 'Reactions are disabled because a block is active.' });
       return;
@@ -4134,7 +4386,8 @@ export function createApiRouter(): express.Router {
       'UPDATE user_conversation_prefs SET is_marked_unread = 0, updated_at = ? WHERE conversation_id = ? AND user_id = ? AND is_marked_unread = 1'
     ).run(now, convId, req.userId!);
 
-    if (!peer) {
+    // Groups: only this member's last_read_at moves (no per-message read receipts in groups).
+    if (!peer || isGroupConversation(convId)) {
       persistConversationReadToCloud(convId, req.userId!, null);
       res.json({ ok: true, emittedReceipt: false });
       return;
@@ -4189,7 +4442,7 @@ export function createApiRouter(): express.Router {
       const peer = db
         .prepare('SELECT user_id FROM conversation_members WHERE conversation_id = ? AND user_id <> ?')
         .get(row.conversation_id, req.userId!) as { user_id: string } | undefined;
-      if (!peer) {
+      if (!peer || isGroupConversation(row.conversation_id)) {
         persistConversationReadToCloud(row.conversation_id, req.userId!, null);
         continue;
       }
@@ -4602,7 +4855,7 @@ export function createApiRouter(): express.Router {
 
         const isSelfChat = members.length === 1 && members[0].user_id === req.userId;
         const peerMember = members.find((m) => m.user_id !== req.userId);
-        if (isSelfChat || !peerMember) {
+        if (isSelfChat || !peerMember || isGroupConversation(convId)) {
           res.status(400).json({ error: 'Voice calls are only available in 1-to-1 conversations.' });
           return;
         }
@@ -5189,7 +5442,15 @@ export function createApiRouter(): express.Router {
     totalChunks?: number;
     fileNameHint?: string;
   }):
-    | { ok: true; peerId: string; isSelfChat: boolean; ext: string; safeCategory: 'image' | 'document' }
+    | {
+        ok: true;
+        peerId: string;
+        isSelfChat: boolean;
+        ext: string;
+        safeCategory: 'image' | 'document';
+        /** Round 36: other members when the conversation is a group (empty otherwise). */
+        groupOthers: string[];
+      }
     | { ok: false; status: number; code: string; error: string } {
     const cfg = getPlatformConfig();
     if (cfg.maintenanceMode) {
@@ -5249,9 +5510,11 @@ export function createApiRouter(): express.Router {
         error: 'Not authorized to upload to this conversation.',
       };
     }
-    const isSelfChat = members.length === 1 && members[0].user_id === params.userId;
-    const peer = members.find((m) => m.user_id !== params.userId);
-    if (!isSelfChat && (!peer || isBlockedBetween(params.userId, peer.user_id))) {
+    const isGroupConv = isGroupConversation(params.conversationId);
+    const groupOthers = isGroupConv ? members.map((m) => m.user_id).filter((id) => id !== params.userId) : [];
+    const isSelfChat = !isGroupConv && members.length === 1 && members[0].user_id === params.userId;
+    const peer = isGroupConv ? undefined : members.find((m) => m.user_id !== params.userId);
+    if (!isGroupConv && !isSelfChat && (!peer || isBlockedBetween(params.userId, peer.user_id))) {
       return {
         ok: false,
         status: 403,
@@ -5259,7 +5522,7 @@ export function createApiRouter(): express.Router {
         error: 'Cannot send attachments to this user.',
       };
     }
-    const targetPeerId = isSelfChat ? params.userId : peer!.user_id;
+    const targetPeerId = isSelfChat || isGroupConv ? params.userId : peer!.user_id;
 
     const quota = getUserStorageStatus(params.userId);
     const infra = getInfrastructureCapacity(cfg);
@@ -5318,7 +5581,7 @@ export function createApiRouter(): express.Router {
       }
     }
 
-    return { ok: true, peerId: targetPeerId, isSelfChat, ext, safeCategory };
+    return { ok: true, peerId: targetPeerId, isSelfChat, ext, safeCategory, groupOthers };
   }
 
   // Legacy/small single-shot upload (preserved for backwards compatibility & small attachments)
@@ -5414,7 +5677,12 @@ export function createApiRouter(): express.Router {
       const attId = crypto.randomUUID();
       const now = new Date().toISOString();
       const expiresAt = getConversationExpiresAt(conversationId, now);
-      const deliveredAt = precheck.isSelfChat || isUserOnline(precheck.peerId) ? now : null;
+      const deliveredAt =
+        precheck.isSelfChat ||
+        (precheck.groupOthers.length === 0 && isUserOnline(precheck.peerId)) ||
+        precheck.groupOthers.some((id) => isUserOnline(id))
+          ? now
+          : null;
       const readAt = precheck.isSelfChat ? now : null;
       const safeRecoveryPlain =
         typeof recoveryPlaintext === 'string' && recoveryPlaintext.length > 0
@@ -5529,10 +5797,15 @@ export function createApiRouter(): express.Router {
         return;
       }
 
-      if (!precheck.isSelfChat) {
-        sendToUser(precheck.peerId, 'message:new', payload);
+      const fileRecipients = precheck.groupOthers.length
+        ? precheck.groupOthers
+        : precheck.isSelfChat
+          ? []
+          : [precheck.peerId];
+      for (const rid of fileRecipients) {
+        sendToUser(rid, 'message:new', payload);
         void notifyUserNewMessagePush({
-          recipientId: precheck.peerId,
+          recipientId: rid,
           senderId: req.userId!,
           conversationId,
           messageId: msgId,
@@ -5947,10 +6220,12 @@ export function createApiRouter(): express.Router {
       const members = db
         .prepare('SELECT user_id FROM conversation_members WHERE conversation_id = ?')
         .all(row.conversation_id) as { user_id: string }[];
-      const isSelfChat = members.length === 1 && members[0].user_id === req.userId!;
-      const peerRow = members.find((m) => m.user_id !== req.userId!);
+      const isGroupConv = isGroupConversation(row.conversation_id);
+      const groupOthers = isGroupConv ? members.map((m) => m.user_id).filter((id) => id !== req.userId!) : [];
+      const isSelfChat = !isGroupConv && members.length === 1 && members[0].user_id === req.userId!;
+      const peerRow = isGroupConv ? undefined : members.find((m) => m.user_id !== req.userId!);
 
-      if (!isSelfChat && !peerRow) {
+      if (!isGroupConv && !isSelfChat && !peerRow) {
         if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
         res.status(404).json({ error: 'Conversation recipient missing.' });
         return;
@@ -5960,7 +6235,10 @@ export function createApiRouter(): express.Router {
       const attId = crypto.randomUUID();
       const now = new Date().toISOString();
       const expiresAt = getConversationExpiresAt(row.conversation_id, now);
-      const deliveredAt = isSelfChat || (peerRow && isUserOnline(peerRow.user_id)) ? now : null;
+      const deliveredAt =
+        isSelfChat || (peerRow && isUserOnline(peerRow.user_id)) || groupOthers.some((id) => isUserOnline(id))
+          ? now
+          : null;
       const readAt = isSelfChat ? now : null;
 
       db.exec('BEGIN');
@@ -6074,11 +6352,12 @@ export function createApiRouter(): express.Router {
         return;
       }
 
-      if (peerRow) {
-        sendToUser(peerRow.user_id, 'message:new', payload);
-        if (peerRow.user_id !== req.userId!) {
+      const fileRecipients = isGroupConv ? groupOthers : peerRow ? [peerRow.user_id] : [];
+      for (const rid of fileRecipients) {
+        sendToUser(rid, 'message:new', payload);
+        if (rid !== req.userId!) {
           void notifyUserNewMessagePush({
-            recipientId: peerRow.user_id,
+            recipientId: rid,
             senderId: req.userId!,
             conversationId: row.conversation_id,
             messageId: msgId,
@@ -6126,11 +6405,50 @@ export function createApiRouter(): express.Router {
   });
 
   // Strictly only conversation participants can download encrypted attachment bytes (Admins blocked)
+  // Round 36: a device stored this photo/video locally -> once all members have it, purge from cloud.
+  router.post(
+    '/attachments/:attachmentId/received',
+    requireAuth,
+    rateLimit('media-received', 1200, 10 * 60 * 1000),
+    (req: AuthedRequest, res) => {
+      const attId = String(req.params.attachmentId || '');
+      if (!attId || attId.length > 64) {
+        res.status(400).json({ error: 'Invalid attachment id.' });
+        return;
+      }
+      const att = db
+        .prepare('SELECT id, conversation_id, retention_days, storage_provider FROM attachments WHERE id = ?')
+        .get(attId) as
+        | { id: string; conversation_id: string; retention_days: number | null; storage_provider: string | null }
+        | undefined;
+      if (!att) {
+        res.status(404).json({ error: 'Attachment not found.' });
+        return;
+      }
+      const isMember = db
+        .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?')
+        .get(att.conversation_id, req.userId!);
+      if (!isMember) {
+        res.status(403).json({ error: 'Not a participant of this conversation.' });
+        return;
+      }
+      if (att.storage_provider === 'purged') {
+        res.json({ ok: true, state: 'removed' });
+        return;
+      }
+      if (att.retention_days === 0) {
+        res.json({ ok: true, state: 'scheduled' });
+        return;
+      }
+      res.json({ ok: true, state: recordMediaReceipt(att.id, att.conversation_id, req.userId!) });
+    }
+  );
+
   router.get('/attachments/:attachmentId/download', requireAuth, async (req: AuthedRequest, res) => {
     const att = db
       .prepare(
         `SELECT id, conversation_id, storage_path, b2_file_id, b2_file_name,
-                b2_download_url, b2_expires_at, storage_provider
+                b2_download_url, b2_expires_at, storage_provider, retention_days
          FROM attachments WHERE id = ?`
       )
       .get(req.params.attachmentId) as
@@ -6143,6 +6461,7 @@ export function createApiRouter(): express.Router {
           b2_download_url: string | null;
           b2_expires_at: string | null;
           storage_provider: string | null;
+          retention_days: number | null;
         }
       | undefined;
 
@@ -6160,7 +6479,23 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    if (att.storage_provider === 'purged') {
+      res.status(410).json({
+        error: 'This photo/video was delivered and removed from cloud storage. It stays on the devices that received it.',
+        purged: true,
+      });
+      return;
+    }
+
     if (att.b2_expires_at && Date.parse(att.b2_expires_at) <= Date.now()) {
+      if (att.retention_days === 0) {
+        await purgeAttachmentFileKeepRow(att);
+        res.status(410).json({
+          error: 'This photo/video was delivered and removed from cloud storage. It stays on the devices that received it.',
+          purged: true,
+        });
+        return;
+      }
       cleanupAttachmentStorageAndCloud([att], true);
       db.prepare('DELETE FROM attachments WHERE id = ?').run(att.id);
       res.status(404).json({ error: 'Attachment is no longer available.' });
@@ -8269,6 +8604,9 @@ export function createApiRouter(): express.Router {
     res.json(getMikoVoiceUserStatus(req.userId!));
   });
 
+  // Round 36: group chats (up to 50 members)
+  registerGroupRoutes(router);
+
   // Silent periodic Backblaze B2 chat media retention sweep (7d Basic / 30d Premium)
   setTimeout(() => {
     void cleanupExpiredChatAttachments();
@@ -8276,6 +8614,10 @@ export function createApiRouter(): express.Router {
   setInterval(() => {
     void cleanupExpiredChatAttachments();
   }, 2 * 60 * 60 * 1000).unref();
+  // Round 36: delivered photos/videos (purge scheduled 5 min after the last member got them).
+  setInterval(() => {
+    void cleanupExpiredChatAttachments(true);
+  }, 5 * 60 * 1000).unref();
 
   return router;
 }

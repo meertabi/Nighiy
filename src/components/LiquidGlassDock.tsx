@@ -12,6 +12,8 @@ interface LiquidGlassDockProps {
   missedCallsCount: number;
   userDisplayName: string;
   userAvatarUrl?: string | null;
+  /** Simple mode (Round 36): hide the Translate tab. */
+  hideTranslate?: boolean;
 }
 
 const TABS: { id: SidebarTabId; label: string }[] = [
@@ -28,7 +30,9 @@ export function LiquidGlassDock({
   missedCallsCount,
   userDisplayName,
   userAvatarUrl,
+  hideTranslate = false,
 }: LiquidGlassDockProps) {
+  const tabs = hideTranslate ? TABS.filter((t) => t.id !== 'translate') : TABS;
   const dockRef = useRef<HTMLDivElement | null>(null);
   const [scrubTab, setScrubTab] = useState<SidebarTabId | null>(null);
   const pointerDownPosRef = useRef<{ x: number; moved: boolean; pointerId: number } | null>(null);
@@ -41,8 +45,8 @@ export function LiquidGlassDock({
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return null;
     const rel = Math.max(0, Math.min(0.9999, (clientX - rect.left) / rect.width));
-    const idx = Math.min(TABS.length - 1, Math.floor(rel * TABS.length));
-    return TABS[idx]?.id ?? null;
+    const idx = Math.min(tabs.length - 1, Math.floor(rel * tabs.length));
+    return tabs[idx]?.id ?? null;
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -111,9 +115,9 @@ export function LiquidGlassDock({
           onPointerCancel={handlePointerCancel}
           role="tablist"
           aria-label="Primary navigation"
-          className="lg-dock pointer-events-auto ios-glass-pill w-full max-w-[392px] h-[56px] p-1 rounded-full grid grid-cols-4 items-stretch select-none touch-none"
+          className={`lg-dock pointer-events-auto ios-glass-pill w-full max-w-[392px] h-[56px] p-1 rounded-full grid ${tabs.length === 3 ? 'grid-cols-3' : 'grid-cols-4'} items-stretch select-none touch-none`}
         >
-          {TABS.map((tab) => {
+          {tabs.map((tab) => {
             const isActive = visualActive === tab.id;
             const badgeCount =
               tab.id === 'chats'

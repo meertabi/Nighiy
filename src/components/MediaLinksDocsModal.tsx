@@ -1,3 +1,4 @@
+import { afterMediaDecrypted } from '../lib/mediaKeeper.ts';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
@@ -345,6 +346,16 @@ export function MediaLinksDocsModal({
         ? lastErr
         : new Error('Failed to decrypt attachment');
     }
+    // Round 36: photos/videos stay on this device; the cloud copy is removed once everyone has it.
+    void afterMediaDecrypted({
+      userId: currentUserId,
+      attachment: att,
+      conversationId,
+      buffer: encryptedBuffer,
+      mimeType: resolvedMeta?.mimeType,
+      ext: resolvedMeta?.ext,
+      fromCache,
+    });
     return { blob, meta: resolvedMeta };
   };
 

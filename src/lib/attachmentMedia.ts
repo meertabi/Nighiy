@@ -1,3 +1,4 @@
+import { afterMediaDecrypted } from './mediaKeeper.ts';
 /**
  * Download + decrypt one E2EE chat attachment (photo / video / file) into a Blob.
  *
@@ -201,6 +202,7 @@ async function doFetch(
     if (!blob && fromCache) {
       if (uid) await removeCachedEncryptedMediaBuffer(uid, att.id);
       enc = null;
+      fromCache = false;
     }
   }
 
@@ -244,6 +246,16 @@ async function doFetch(
       ? lastErr
       : new Error('Unable to decrypt this file with this device key.');
   }
+  // Round 36: photos/videos stay on this device; the cloud copy is removed once everyone has it.
+  void afterMediaDecrypted({
+    userId: uid,
+    attachment: att,
+    conversationId: msg.conversationId,
+    buffer: enc,
+    mimeType: meta?.mimeType,
+    ext: meta?.ext,
+    fromCache,
+  });
   // Some decrypt paths return a generic type; give the viewer / <video> the real one.
   if (meta?.mimeType && blob.type !== meta.mimeType) {
     blob = blob.slice(0, blob.size, meta.mimeType);

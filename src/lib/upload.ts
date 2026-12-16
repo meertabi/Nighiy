@@ -1,3 +1,5 @@
+import { keepableCategory, keepMediaOnDevice } from './mediaKeeper.ts';
+import { PINNED_MEDIA_MAX_BYTES } from './offlineStore.ts';
 import type { EncryptedMessage } from '../types/index.ts';
 import {
   ApiError,
@@ -59,6 +61,8 @@ export class ResumableEncryptedUploader {
   private paused = false;
   private cancelled = false;
   private activeXhr: XMLHttpRequest | null = null;
+  /** Round 36: encrypted chunks of a photo/video, so the sender keeps a device copy after upload. */
+  private keptChunks: Map<number, Uint8Array> | null = null;
 
   constructor(params: ResumableUploadParams) {
     this.params = params;
@@ -66,6 +70,52 @@ export class ResumableEncryptedUploader {
     this.totalChunks = plan.totalChunks;
     this.expectedEncryptedSize = plan.expectedEncryptedSize;
     this.framingChunkSize = plan.framingChunkSize;
+    const keepCat = keepableCategory(params.file.type, params.originalExt, params.mimeCategory);
+    if (keepCat && plan.expectedEncryptedSize <= Math.min(PINNED_MEDIA_MAX_BYTES, 150 * 1024 * 1024)) {
+      this.keptChunks = new Map();
+    }
+  }
+
+  /** After a successful upload: store the exact encrypted file on this device and report it. */
+  private async keepSentCopy(message: EncryptedMessage): Promise<void> {
+    const chunks = this.keptChunks;
+    this.keptChunks = null;
+    try {
+      const att = message.attachment;
+      if (!chunks || !att?.id || chunks.size !== this.totalChunks) return;
+      let total = 0;
+      for (let i = 0; i < this.totalChunks; i += 1) {
+        const c = chunks.get(i);
+        if (!c) return;
+        total += c.byteLength;
+      }
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (let i = 0; i < this.totalChunks; i += 1) {
+        const c = chunks.get(i)!;
+        out.set(c, off);
+        off += c.byteLength;
+      }
+      const buffer = out.buffer;
+      if (att.sha256Ciphertext) {
+        const digest = await crypto.subtle.digest('SHA-256', buffer);
+        const hex = Array.from(new Uint8Array(digest))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+        if (hex !== att.sha256Ciphertext.toLowerCase()) return; // never keep a copy that differs
+      }
+      const category = keepableCategory(this.params.file.type, this.params.originalExt, this.params.mimeCategory);
+      if (!category || !message.senderId) return;
+      await keepMediaOnDevice({
+        userId: message.senderId,
+        attachmentId: att.id,
+        conversationId: message.conversationId,
+        category,
+        buffer,
+      });
+    } catch {
+      // best-effort: without the report the server just keeps the file (normal retention)
+    }
   }
 
   private emit(extra?: Partial<ResumableUploadProgress>) {
@@ -194,6 +244,7 @@ export class ResumableEncryptedUploader {
           this.params.peerPublicKeyJwk
         );
 
+        if (this.keptChunks) this.keptChunks.set(idx, encryptedChunk);
         const baseOffset = this.uploadedBytes;
         const res = await this.uploadChunkWithRetry(idx, encryptedChunk, (loaded) => {
           const tempUploaded = Math.min(this.expectedEncryptedSize, baseOffset + loaded);
@@ -230,6 +281,7 @@ export class ResumableEncryptedUploader {
       this.state = 'completed';
       this.uploadedBytes = this.expectedEncryptedSize;
       this.emit();
+      void this.keepSentCopy(completed.message);
       return completed.message;
     } catch (err) {
       if (this.cancelled) {
