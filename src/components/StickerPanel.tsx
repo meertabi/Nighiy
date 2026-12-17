@@ -2,7 +2,19 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { LottieSticker } from './LottieSticker.tsx';
 import { NOTO_ATTRIBUTION, NOTO_STICKER_PACKS } from '../lib/stickerCatalog.ts';
-import { deleteMySticker, listMyStickers, type MySticker } from '../lib/stickers.ts';
+import { PackSticker } from './PackSticker.tsx';
+import {
+  deleteMySticker,
+  fetchPackMeta,
+  listImportedPacks,
+  listMyStickers,
+  PACKS_CHANGED_EVENT,
+  removeImportedPack,
+  type ImportedPack,
+  type MySticker,
+  type PackMetaPublic,
+  type PackStickerFormat,
+} from '../lib/stickers.ts';
 
 /**
  * Round 39: sticker tab of the composer emoji popover (Telegram style: tap = send at once).
@@ -14,6 +26,7 @@ export function StickerPanel({
   onSendNoto,
   onSendCustom,
   onCreate,
+  onSendPack,
 }: {
   userId: string;
   /** Bump to reload "Mine" after a new sticker was saved. */
@@ -21,6 +34,8 @@ export function StickerPanel({
   onSendNoto: (cp: string) => void;
   onSendCustom: (blob: Blob) => void;
   onCreate: () => void;
+  /** Round 40: packs imported by asking Miko ("/addpack <link>"). */
+  onSendPack?: (packId: string, index: number, fmt: PackStickerFormat, emoji: string) => void;
 }) {
   const [mine, setMine] = useState<MySticker[]>([]);
   const [packId, setPackId] = useState<string>(NOTO_STICKER_PACKS[0].id);
@@ -46,7 +61,46 @@ export function StickerPanel({
   }, [mine]);
   useEffect(() => () => urls.forEach((u) => URL.revokeObjectURL(u)), [urls]);
 
+  const [imported, setImported] = useState<ImportedPack[]>(() => listImportedPacks(userId));
+  useEffect(() => {
+    const sync = () => setImported(listImportedPacks(userId));
+    sync();
+    window.addEventListener(PACKS_CHANGED_EVENT, sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener(PACKS_CHANGED_EVENT, sync);
+      window.removeEventListener('storage', sync);
+    };
+  }, [userId]);
+
+  const importedId = packId.startsWith('p:') ? packId.slice(2) : '';
+  const [meta, setMeta] = useState<PackMetaPublic | null>(null);
+  const [metaState, setMetaState] = useState<'idle' | 'loading' | 'error'>('idle');
+  useEffect(() => {
+    if (!importedId) return;
+    let cancelled = false;
+    setMeta(null);
+    setMetaState('loading');
+    void fetchPackMeta(importedId).then((m) => {
+      if (cancelled) return;
+      setMeta(m);
+      setMetaState(m ? 'idle' : 'error');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [importedId]);
+  useEffect(() => {
+    if (importedId && !imported.some((p) => p.id === importedId)) setPackId(NOTO_STICKER_PACKS[0].id);
+  }, [imported, importedId]);
+
   const pack = NOTO_STICKER_PACKS.find((p) => p.id === packId);
+  const tabClass = (active: boolean) =>
+    `px-2 py-1 text-[11px] font-medium rounded-md whitespace-nowrap transition-colors ${
+      active
+        ? 'bg-[#00A884]/15 text-[#008069] dark:text-emerald-300 font-semibold'
+        : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-700/70'
+    }`;
 
   return (
     <div className="flex flex-col" data-sticker-panel="true">
@@ -62,6 +116,18 @@ export function StickerPanel({
         >
           Mine{mine.length ? ` (${mine.length})` : ''}
         </button>
+        {onSendPack &&
+          imported.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => setPackId(`p:${p.id}`)}
+              title={p.title}
+              className={`${tabClass(packId === `p:${p.id}`)} max-w-[9rem] truncate`}
+            >
+              {p.title}
+            </button>
+          ))}
         {NOTO_STICKER_PACKS.map((p) => (
           <button
             key={p.id}
@@ -125,6 +191,26 @@ export function StickerPanel({
               </p>
             )}
           </div>
+        ) : importedId ? (
+          meta ? (
+            <div className="grid grid-cols-4 gap-1.5">
+              {meta.stickers.map((st) => (
+                <button
+                  key={st.i}
+                  type="button"
+                  onClick={() => onSendPack?.(meta.id, st.i, st.fmt, st.emoji)}
+                  aria-label={`Send ${st.emoji || ''} sticker`}
+                  className="aspect-square rounded-xl hover:bg-slate-100 dark:hover:bg-slate-700 flex items-center justify-center transition-transform active:scale-95"
+                >
+                  <PackSticker packId={meta.id} index={st.i} fmt={st.fmt} emoji={st.emoji} size={56} variant="thumb" />
+                </button>
+              ))}
+            </div>
+          ) : (
+            <p className="h-full flex items-center justify-center text-center text-[11px] text-slate-400 px-4">
+              {metaState === 'error' ? 'This pack is not available right now. Try again later.' : 'Loading stickers…'}
+            </p>
+          )
         ) : pack ? (
           <div className="grid grid-cols-4 gap-1.5">
             {pack.items.map((cp) => (
@@ -142,7 +228,25 @@ export function StickerPanel({
       </div>
 
       <div className="px-2.5 pb-2 flex items-center justify-between gap-2">
-        <span className="text-[9.5px] text-slate-400 truncate">{NOTO_ATTRIBUTION}</span>
+        <span className="text-[9.5px] text-slate-400 truncate">
+          {importedId
+            ? meta
+              ? `${meta.source === 'telegram' ? 'Telegram' : 'getstickerpack'} pack · ${meta.count} stickers`
+              : ''
+            : NOTO_ATTRIBUTION}
+        </span>
+        {importedId && (
+          <button
+            type="button"
+            onClick={() => {
+              removeImportedPack(importedId, userId);
+              setPackId(NOTO_STICKER_PACKS[0].id);
+            }}
+            className="text-[11px] font-semibold text-red-500 shrink-0"
+          >
+            Remove pack
+          </button>
+        )}
         {packId === 'mine' && mine.length > 0 && (
           <button
             type="button"

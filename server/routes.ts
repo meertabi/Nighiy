@@ -7,6 +7,7 @@ import express from 'express';
 import multer from 'multer';
 import { AVATARS_DIR, UPLOADS_DIR, db } from './db.ts';
 import { isKnownNotoSticker, notoLottieCdnUrl } from '../src/lib/stickerCatalog.ts';
+import { getPackStickerFile, isValidPackId, resolvePack, StickerPackError, toPublicMeta } from './stickerPacks.ts';
 
 // Round 39: in-memory cache for the built-in sticker animations (allow-listed ids only)
 const notoStickerCache = new Map<string, string>();
@@ -734,6 +735,44 @@ export function createApiRouter(): express.Router {
     res.json({ ok: true, service: 'p2p chats', timestamp: new Date().toISOString() });
   });
 
+  // Round 40: imported sticker packs (Telegram / getstickerpack, added through Miko). Metadata needs a
+  // login; the sticker files are public + cacheable (like any sticker CDN) because <img>/<video> tags
+  // load them, but only validated pack ids are resolved and only the two fixed upstream hosts are used.
+  router.get('/stickers/pack/:packId', requireAuth, rateLimit('sticker_pack_meta', 60, 60 * 1000), async (req, res) => {
+    const id = String(req.params.packId || '');
+    if (!isValidPackId(id)) {
+      res.status(400).json({ error: 'Invalid sticker pack.' });
+      return;
+    }
+    try {
+      const meta = await resolvePack(id);
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.json(toPublicMeta(meta));
+    } catch (err) {
+      const status = err instanceof StickerPackError ? err.status : 502;
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Sticker pack unavailable.' });
+    }
+  });
+  router.get('/stickers/pack/:packId/:file', rateLimit('sticker_pack_file', 900, 60 * 1000), async (req, res) => {
+    const id = String(req.params.packId || '');
+    const m = /^(\d{1,3})(t?)$/.exec(String(req.params.file || ''));
+    if (!isValidPackId(id) || !m) {
+      res.status(404).end();
+      return;
+    }
+    try {
+      const out = await getPackStickerFile(id, Number(m[1]), m[2] === 't');
+      res.setHeader('Content-Type', out.type);
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      res.send(out.buf);
+    } catch (err) {
+      const status = err instanceof StickerPackError ? err.status : 502;
+      res.status(status === 400 ? 404 : status).end();
+    }
+  });
+
   // Round 39: built-in animated stickers (Google Noto, CC BY 4.0). Public, read-only, strict allow-list:
   // only the exact sticker ids shipped in src/lib/stickerCatalog.ts are proxied (never an open proxy), so
   // receivers fetch the animation from us instead of a third party. Kept in memory (~72 small JSON files).
@@ -775,7 +814,18 @@ export function createApiRouter(): express.Router {
         })().finally(() => notoStickerInflight.delete(cp));
         notoStickerInflight.set(cp, job);
       }
-      const body = await job;
+      // Round 40: hard deadline. A stuck upstream socket (seen once in testing) must never leave a shared
+      // in-flight job pending forever, because every later request for that sticker would hang with it.
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      const body = await Promise.race([
+        job,
+        new Promise<null>((resolve) => {
+          deadline = setTimeout(() => {
+            if (notoStickerInflight.get(cp) === job) notoStickerInflight.delete(cp);
+            resolve(null);
+          }, 15_000);
+        }),
+      ]).finally(() => clearTimeout(deadline));
       if (!body) {
         res.status(502).json({ error: 'Sticker temporarily unavailable.' });
         return;

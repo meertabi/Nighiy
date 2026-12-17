@@ -95,6 +95,7 @@ interface EmojiPickerProps {
     onSendNoto: (cp: string) => void;
     onSendCustom: (blob: Blob) => void;
     onCreate: () => void;
+    onSendPack?: (packId: string, index: number, fmt: 'webp' | 'png' | 'tgs' | 'webm', emoji: string) => void;
   };
 }
 
@@ -206,6 +207,7 @@ export function EmojiPicker({ onSelect, onClose, stickers }: EmojiPickerProps) {
           onSendNoto={stickers.onSendNoto}
           onSendCustom={stickers.onSendCustom}
           onCreate={stickers.onCreate}
+          onSendPack={stickers.onSendPack}
         />
       ) : (
       <>

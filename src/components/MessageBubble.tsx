@@ -51,7 +51,9 @@ import {
 import { canForwardMessage, isFrequentlyForwarded, withForwardInfo } from '../lib/forwarding.ts';
 import { ExclusiveEmojiImg, RichEmojiText } from './RichEmojiText.tsx';
 import { LottieSticker } from './LottieSticker.tsx';
-import { parseStickerText, stickerAwareText } from '../lib/stickers.ts';
+import { parseStickerPackRef, parseStickerText, stickerAwareText } from '../lib/stickers.ts';
+import { PackSticker } from './PackSticker.tsx';
+import { AddStickerPackChip } from './AddStickerPackChip.tsx';
 
 
 /* ---------------- Swipe-to-reply / double-click-to-reply tuning (WhatsApp + Telegram feel) ---------------- */
@@ -349,9 +351,14 @@ function MessageBubbleView({
     classifyMediaCategory(meta?.mimeType, meta?.ext, message.attachment?.mimeCategory) === 'video';
 
   // Round 39: stickers are drawn without a bubble (Telegram style)
-  const notoSticker = !message.deletedForEveryone && !message.attachment ? parseStickerText(message.plaintext) : null;
+  const parsedSticker = !message.deletedForEveryone && !message.attachment ? parseStickerText(message.plaintext) : null;
+  const notoSticker = parsedSticker?.kind === 'noto' ? parsedSticker : null;
+  // Round 40: imported-pack sticker sent by reference (fallback when uploads are off)
+  const refSticker = parsedSticker?.kind === 'pack' ? parsedSticker : null;
   const isCustomSticker = Boolean(message.attachment && !message.deletedForEveryone && meta?.sticker && isImage);
-  const isSticker = Boolean(notoSticker) || isCustomSticker;
+  // Round 40 (hybrid): encrypted sticker image that also names its pack
+  const customPackRef = isCustomSticker ? parseStickerPackRef(meta?.stickerPack) : null;
+  const isSticker = Boolean(parsedSticker) || isCustomSticker;
 
   const canReact =
     Boolean(onReact) &&
@@ -1194,8 +1201,8 @@ function MessageBubbleView({
 
   const copyPayload = message.deletedForEveryone
     ? ''
-    : notoSticker
-      ? notoSticker.char
+    : parsedSticker
+      ? parsedSticker.char
     : message.attachment
       ? `${displayFileName}${message.plaintext ? `\n${message.plaintext}` : ''}`
       : message.plaintext || '';
@@ -1687,9 +1694,30 @@ function MessageBubbleView({
                 <div className={`absolute bottom-0 ${isMine ? 'right-0' : 'left-0'} pointer-events-none`}>{renderFooter(true)}</div>
               </div>
             )}
+            {refSticker && (
+              <div className="relative" data-no-dblclick-reply="true" data-sticker="pack">
+                <PackSticker
+                  packId={refSticker.packId}
+                  index={refSticker.index}
+                  fmt={refSticker.fmt}
+                  emoji={refSticker.char}
+                  size={152}
+                />
+                <div className={`absolute bottom-0 ${isMine ? 'right-0' : 'left-0'} pointer-events-none`}>{renderFooter(true)}</div>
+              </div>
+            )}
+            {refSticker && !isMine && <AddStickerPackChip packId={refSticker.packId} />}
             {isCustomSticker && (
               <div className="relative" style={{ width: 152, height: 152 }} data-no-dblclick-reply="true" data-sticker="custom">
-                {previewUrl ? (
+                {customPackRef && (customPackRef.fmt === 'tgs' || customPackRef.fmt === 'webm') ? (
+                  <PackSticker
+                    packId={customPackRef.packId}
+                    index={customPackRef.index}
+                    fmt={customPackRef.fmt}
+                    size={152}
+                    fallbackSrc={previewUrl}
+                  />
+                ) : previewUrl ? (
                   <img
                     src={previewUrl}
                     alt="Sticker"
@@ -1709,6 +1737,7 @@ function MessageBubbleView({
                 <div className={`absolute bottom-0 ${isMine ? 'right-0' : 'left-0'} pointer-events-none`}>{renderFooter(true)}</div>
               </div>
             )}
+            {customPackRef && !isMine && <AddStickerPackChip packId={customPackRef.packId} />}
             {message.attachment && isVisualMedia && !isCustomSticker && (albumList ? (
               <MediaAlbum
                 messages={albumList}

@@ -52,6 +52,8 @@ export interface ResumableUploadParams {
   albumId?: string;
   /** Round 39: a sticker made from a photo (drawn without a bubble; flag travels inside the E2EE meta). */
   sticker?: boolean;
+  /** Round 40: sticker from an imported pack -> "<packId>:<index>:<fmt>" so the receiver can add the pack. */
+  stickerPack?: string;
 }
 
 export class ResumableEncryptedUploader {
@@ -164,6 +166,7 @@ export class ResumableEncryptedUploader {
           ...mediaInfo,
           ...(this.params.albumId ? { album: this.params.albumId } : {}),
           ...(this.params.sticker ? { sticker: true } : {}),
+          ...(this.params.sticker && this.params.stickerPack ? { stickerPack: this.params.stickerPack } : {}),
         });
 
         const { encryptedMeta, encryptedMetaIv } = await encryptAttachmentMetadata(

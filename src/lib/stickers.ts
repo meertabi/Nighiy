@@ -44,11 +44,41 @@ function decodeId(digits: string): string {
   return out;
 }
 
-export interface ParsedSticker {
-  kind: 'noto';
-  cp: string;
-  /** Plain emoji for previews / copy / old clients. */
-  char: string;
+export type PackStickerFormat = 'webp' | 'png' | 'tgs' | 'webm';
+
+export type ParsedSticker =
+  | {
+      kind: 'noto';
+      cp: string;
+      /** Plain emoji for previews / copy / old clients. */
+      char: string;
+    }
+  | {
+      /** Round 40: sticker from an imported pack (Telegram / getstickerpack), sent by reference. */
+      kind: 'pack';
+      packId: string;
+      index: number;
+      fmt: PackStickerFormat;
+      char: string;
+    };
+
+const PACK_ID_RE = /^(tg\.[A-Za-z0-9_]{1,64}|gsp\.[a-z0-9][a-z0-9-]{0,99})$/;
+const FMT_CODE: Record<PackStickerFormat, string> = { webp: 'w', png: 'p', tgs: 't', webm: 'v' };
+const CODE_FMT: Record<string, PackStickerFormat> = { w: 'webp', p: 'png', t: 'tgs', v: 'webm' };
+const PACK_EMOJI_RE = /^[\p{Extended_Pictographic}\p{Emoji_Component}\uFE0F\u200D]{1,8}$/u;
+
+export function isValidPackId(id: unknown): id is string {
+  return typeof id === 'string' && PACK_ID_RE.test(id);
+}
+
+function safePackEmoji(e: string | null | undefined): string {
+  const v = String(e || '').trim();
+  return PACK_EMOJI_RE.test(v) ? v : '⭐';
+}
+
+/** Message text for an imported-pack sticker: emoji + invisible "pk:<pack>:<index>:<fmt>" tag. */
+export function buildPackStickerText(packId: string, index: number, fmt: PackStickerFormat, emoji: string): string {
+  return `${safePackEmoji(emoji)}${TAG_START}${encodeId(`pk:${packId}:${index}:${FMT_CODE[fmt]}`)}${TAG_END}`;
 }
 
 /** Message text for a built-in sticker: "😂" + invisible id tag. */
@@ -62,13 +92,18 @@ export function parseStickerText(text: string | null | undefined): ParsedSticker
   const m = TAG_RE.exec(text);
   if (!m) return null;
   const id = decodeId(m[1]);
+  const before = text.slice(0, m.index).replace(/^\u2063\u2064{1,9}\u2063/, '');
+  if (id.startsWith('pk:')) {
+    const pm = /^pk:([A-Za-z0-9_.-]{4,110}):(\d{1,3}):([wptv])$/.exec(id);
+    if (!pm || !isValidPackId(pm[1]) || !PACK_EMOJI_RE.test(before)) return null;
+    return { kind: 'pack', packId: pm[1], index: Number(pm[2]), fmt: CODE_FMT[pm[3]], char: before };
+  }
   if (!id.startsWith('noto:')) return null;
   const cp = id.slice(5);
   if (!isKnownNotoSticker(cp)) return null;
   const char = notoCpToChar(cp);
   // The tag must follow exactly its own emoji (optionally after a forward mark), never real text,
   // so a crafted message cannot hide words behind a sticker.
-  const before = text.slice(0, m.index).replace(/^\u2063\u2064{1,9}\u2063/, '');
   if (before !== char) return null;
   return { kind: 'noto', cp, char };
 }
@@ -77,7 +112,7 @@ export function parseStickerText(text: string | null | undefined): ParsedSticker
 export function stickerAwareText(text: string | null | undefined): string {
   const s = parseStickerText(text);
   if (s) return `${s.char} Sticker`;
-  return typeof text === 'string' ? text : '';
+  return typeof text === 'string' ? stripMikoPackTag(text) : '';
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -249,5 +284,246 @@ export async function deleteMySticker(id: string): Promise<void> {
 
 /** File name used for custom sticker uploads (also lets old app versions show it as a normal photo). */
 export function customStickerFileName(blob: Blob): string {
-  return blob.type === 'image/png' ? 'sticker.png' : 'sticker.webp';
+  if (blob.type === 'image/png') return 'sticker.png';
+  if (blob.type === 'image/jpeg') return 'sticker.jpg';
+  return 'sticker.webp';
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 40: imported sticker packs (added by asking Miko: /addpack <link>)
+// The list lives on each device (localStorage). Miko's reply carries an invisible
+// "pkadd:<pack>" / "pkdel:<pack>" tag; every device that sees that reply applies it once, so a pack
+// added on one device shows up on all of them without any new server storage.
+// ---------------------------------------------------------------------------------------------
+export interface ImportedPack {
+  id: string;
+  title: string;
+  count: number;
+  addedAt: number;
+}
+
+export interface PackMetaPublic {
+  id: string;
+  title: string;
+  source: 'telegram' | 'getstickerpack';
+  count: number;
+  stickers: { i: number; fmt: PackStickerFormat; emoji: string }[];
+}
+
+const PACKS_KEY = (owner: string) => `p2p_sticker_packs_v1:${owner}`;
+const OPS_KEY = (owner: string) => `p2p_sticker_pack_ops_v1:${owner}`;
+export const PACKS_CHANGED_EVENT = 'p2p-sticker-packs-changed';
+const MAX_IMPORTED_PACKS = 40;
+
+let currentStickerOwner = '';
+/** Set by the chat screen so leaf components (message bubbles) know whose pack list to use. */
+export function setStickerOwner(owner: string | null | undefined): void {
+  currentStickerOwner = owner || '';
+}
+export function getStickerOwner(): string {
+  return currentStickerOwner;
+}
+
+export function listImportedPacks(owner: string = currentStickerOwner): ImportedPack[] {
+  if (!owner) return [];
+  try {
+    const raw = JSON.parse(localStorage.getItem(PACKS_KEY(owner)) || '[]');
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (p): p is ImportedPack => p && isValidPackId(p.id) && typeof p.title === 'string' && Number.isFinite(p.count)
+    );
+  } catch {
+    return [];
+  }
+}
+
+function savePacks(owner: string, list: ImportedPack[]): void {
+  try {
+    localStorage.setItem(PACKS_KEY(owner), JSON.stringify(list.slice(0, MAX_IMPORTED_PACKS)));
+  } catch {
+    // storage full / private mode
+  }
+  try {
+    window.dispatchEvent(new CustomEvent(PACKS_CHANGED_EVENT));
+  } catch {
+    // ignore
+  }
+}
+
+export function hasImportedPack(id: string, owner: string = currentStickerOwner): boolean {
+  return listImportedPacks(owner).some((p) => p.id === id);
+}
+
+export function removeImportedPack(id: string, owner: string = currentStickerOwner): void {
+  if (!owner) return;
+  savePacks(
+    owner,
+    listImportedPacks(owner).filter((p) => p.id !== id)
+  );
+}
+
+const metaMemory = new Map<string, PackMetaPublic>();
+const metaInflight = new Map<string, Promise<PackMetaPublic | null>>();
+
+/** Pack details (title + sticker list) through our server. null when unavailable. */
+export function fetchPackMeta(id: string): Promise<PackMetaPublic | null> {
+  if (!isValidPackId(id)) return Promise.resolve(null);
+  const hit = metaMemory.get(id);
+  if (hit) return Promise.resolve(hit);
+  const running = metaInflight.get(id);
+  if (running) return running;
+  const job = (async () => {
+    try {
+      const { apiRequest } = await import('./api.ts');
+      const meta = await apiRequest<PackMetaPublic>(`/stickers/pack/${encodeURIComponent(id)}`);
+      if (!meta || !Array.isArray(meta.stickers)) return null;
+      metaMemory.set(id, meta);
+      return meta;
+    } catch {
+      return null;
+    }
+  })().finally(() => metaInflight.delete(id));
+  metaInflight.set(id, job);
+  return job;
+}
+
+/** Adds a pack to this device's list (fetches its title / size first). */
+export async function addImportedPack(id: string, owner: string = currentStickerOwner): Promise<PackMetaPublic | null> {
+  if (!owner || !isValidPackId(id)) return null;
+  const meta = await fetchPackMeta(id);
+  if (!meta) return null;
+  const list = listImportedPacks(owner).filter((p) => p.id !== id);
+  list.unshift({ id, title: meta.title, count: meta.count, addedAt: Date.now() });
+  savePacks(owner, list);
+  return meta;
+}
+
+export function packFileUrl(id: string, index: number, thumb = false): string {
+  return `/api/stickers/pack/${encodeURIComponent(id)}/${index}${thumb ? 't' : ''}`;
+}
+
+/** Miko's "pkadd:/pkdel:" tag inside a message text (anywhere at the end of normal text). */
+export function parseMikoPackOp(text: string | null | undefined): { op: 'add' | 'del'; packId: string } | null {
+  if (typeof text !== 'string' || text.length > 4000 || text.indexOf(TAG_START) < 0) return null;
+  const m = TAG_RE.exec(text);
+  if (!m) return null;
+  const id = decodeId(m[1]);
+  const om = /^pk(add|del):(.+)$/.exec(id);
+  if (!om || !isValidPackId(om[2])) return null;
+  return { op: om[1] === 'add' ? 'add' : 'del', packId: om[2] };
+}
+
+/** Applies Miko pack add/remove tags once per message id. Returns true when something changed. */
+export async function applyMikoPackOps(
+  owner: string,
+  messages: { id: string; plaintext?: string | null }[]
+): Promise<boolean> {
+  if (!owner || !messages.length) return false;
+  let done: string[] = [];
+  try {
+    done = JSON.parse(localStorage.getItem(OPS_KEY(owner)) || '[]');
+    if (!Array.isArray(done)) done = [];
+  } catch {
+    done = [];
+  }
+  const doneSet = new Set(done);
+  let changed = false;
+  for (const msg of messages) {
+    if (!msg?.id || doneSet.has(msg.id)) continue;
+    const op = parseMikoPackOp(msg.plaintext);
+    if (!op) continue;
+    doneSet.add(msg.id);
+    done.push(msg.id);
+    if (op.op === 'add') {
+      if (await addImportedPack(op.packId, owner)) changed = true;
+    } else {
+      removeImportedPack(op.packId, owner);
+      changed = true;
+    }
+  }
+  try {
+    localStorage.setItem(OPS_KEY(owner), JSON.stringify(done.slice(-500)));
+  } catch {
+    // ignore
+  }
+  return changed;
+}
+
+/** Text without Miko's invisible pack tag (for display / copy). */
+export function stripMikoPackTag(text: string): string {
+  if (!parseMikoPackOp(text)) return text;
+  return text.replace(TAG_RE, '');
+}
+
+// Animated Telegram stickers (.tgs = gzipped Lottie JSON)
+const tgsMemory = new Map<string, string>();
+const tgsInflight = new Map<string, Promise<string | null>>();
+
+export function loadTgsText(url: string): Promise<string | null> {
+  const hit = tgsMemory.get(url);
+  if (hit) return Promise.resolve(hit);
+  const running = tgsInflight.get(url);
+  if (running) return running;
+  const job = (async () => {
+    let cache: Cache | null = null;
+    try {
+      if (typeof caches !== 'undefined') cache = await caches.open(CACHE_NAME);
+    } catch {
+      cache = null;
+    }
+    const key = `${url}.json`;
+    if (cache) {
+      try {
+        const res = await cache.match(key);
+        if (res) {
+          const text = await res.text();
+          if (text) {
+            tgsMemory.set(url, text);
+            return text;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      if (typeof DecompressionStream === 'undefined') return null;
+      const res = await fetch(url, { credentials: 'omit' });
+      if (!res.ok || !res.body) return null;
+      const stream = res.body.pipeThrough(new DecompressionStream('gzip'));
+      const text = await new Response(stream).text();
+      if (text.length < 50 || text.length > 4_000_000 || !text.trimStart().startsWith('{')) return null;
+      tgsMemory.set(url, text);
+      if (tgsMemory.size > 120) {
+        const first = tgsMemory.keys().next().value;
+        if (first !== undefined) tgsMemory.delete(first);
+      }
+      if (cache) {
+        try {
+          await cache.put(key, new Response(text, { headers: { 'Content-Type': 'application/json' } }));
+        } catch {
+          // quota
+        }
+      }
+      return text;
+    } catch {
+      return null;
+    }
+  })().finally(() => tgsInflight.delete(url));
+  tgsInflight.set(url, job);
+  return job;
+}
+
+/** Pack reference carried inside an (encrypted) sticker upload's details. */
+export function parseStickerPackRef(
+  ref: unknown
+): { packId: string; index: number; fmt: PackStickerFormat } | null {
+  if (typeof ref !== 'string' || ref.length > 130) return null;
+  const m = /^([A-Za-z0-9_.-]{4,110}):(\d{1,3}):(webp|png|tgs|webm)$/.exec(ref);
+  if (!m || !isValidPackId(m[1])) return null;
+  return { packId: m[1], index: Number(m[2]), fmt: m[3] as PackStickerFormat };
+}
+
+export function packStickerRef(packId: string, index: number, fmt: PackStickerFormat): string {
+  return `${packId}:${index}:${fmt}`;
 }

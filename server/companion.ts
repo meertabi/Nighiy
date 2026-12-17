@@ -24,6 +24,7 @@ import {
 } from './translate.ts';
 import { onlineUserIds, sendToUser } from './ws.ts';
 import { recallUserMemory, rememberFromTurn } from './gbrain.ts';
+import { handleStickerCommand, isStickerCommand } from './stickerPacks.ts';
 
 export const COMPANION_USER_ID = 'companion-miko-001';
 export const COMPANION_USERNAME = 'miko';
@@ -982,6 +983,14 @@ export async function handleCompanionChatReply(params: {
        WHERE conversation_id = ? AND sender_id = ? AND read_at IS NULL`
     ).run(readNow, readNow, conversationId, userId);
     sendToUser(userId, 'message:read', { conversationId, readAt: readNow });
+
+    // Round 40: sticker pack commands (/addpack <link>, /removepack <link>, /stickers) are answered
+    // directly, without the AI model, so they are instant and cost no tokens.
+    if (isStickerCommand(userText)) {
+      const r = await handleStickerCommand(userText);
+      await emitCompanionTextMessage({ conversationId, userId, replyText: r.reply, emotion: r.emotion });
+      return;
+    }
 
     // Emit live typing indicator
     sendToUser(userId, 'typing:update', {

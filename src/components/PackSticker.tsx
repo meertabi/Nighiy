@@ -1,0 +1,106 @@
+import React, { useState } from 'react';
+import { LottieSticker } from './LottieSticker.tsx';
+import { packFileUrl, type PackStickerFormat } from '../lib/stickers.ts';
+
+/**
+ * Round 40: one sticker from an imported pack (Telegram / getstickerpack), loaded through our server.
+ * - webp / png: plain image.
+ * - tgs (animated Telegram sticker = gzipped Lottie): lottie-web, same play rules as built-in stickers.
+ * - webm (video sticker): muted looping inline video.
+ * - variant "thumb" (sticker panel grid): always the small still thumbnail -> dozens of cells stay light.
+ * If anything fails, `fallbackSrc` (the decrypted copy that came with the message) or the emoji is shown.
+ */
+export function PackSticker({
+  packId,
+  index,
+  fmt,
+  size,
+  emoji = '',
+  variant = 'full',
+  fallbackSrc,
+}: {
+  packId: string;
+  index: number;
+  fmt: PackStickerFormat;
+  size: number;
+  emoji?: string;
+  variant?: 'full' | 'thumb';
+  fallbackSrc?: string | null;
+}) {
+  const [failed, setFailed] = useState(false);
+  const box: React.CSSProperties = { width: size, height: size };
+  const label = emoji ? `${emoji} sticker` : 'Sticker';
+
+  const still = (src: string | null | undefined, onError?: () => void) =>
+    src ? (
+      <img
+        src={src}
+        alt={label}
+        draggable={false}
+        loading="lazy"
+        decoding="async"
+        onError={onError}
+        className="absolute inset-0 w-full h-full object-contain pointer-events-none select-none"
+      />
+    ) : (
+      <span
+        aria-hidden="true"
+        className="absolute inset-0 flex items-center justify-center leading-none pointer-events-none select-none"
+        style={{ fontSize: Math.round(size * 0.6) }}
+      >
+        {emoji || '⭐'}
+      </span>
+    );
+
+  if (failed) {
+    return (
+      <div className="relative" style={box} role="img" aria-label={label}>
+        {still(fallbackSrc)}
+      </div>
+    );
+  }
+
+  if (variant === 'thumb') {
+    return (
+      <div className="relative" style={box} role="img" aria-label={label}>
+        {still(packFileUrl(packId, index, true), () => setFailed(true))}
+      </div>
+    );
+  }
+
+  if (fmt === 'tgs') {
+    return (
+      <LottieSticker
+        tgsUrl={packFileUrl(packId, index)}
+        size={size}
+        fallback={still(fallbackSrc || packFileUrl(packId, index, true))}
+      />
+    );
+  }
+
+  if (fmt === 'webm') {
+    return (
+      <div className="relative" style={box} role="img" aria-label={label}>
+        <video
+          src={packFileUrl(packId, index)}
+          poster={fallbackSrc || undefined}
+          autoPlay
+          muted
+          loop
+          playsInline
+          disablePictureInPicture
+          onError={() => setFailed(true)}
+          className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative" style={box} role="img" aria-label={label}>
+      {fallbackSrc ? still(fallbackSrc) : still(packFileUrl(packId, index), () => setFailed(true))}
+    </div>
+  );
+}
+
+export default PackSticker;

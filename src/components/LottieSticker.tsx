@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { loadLottie, loadNotoLottieText } from '../lib/stickers.ts';
+import { loadLottie, loadNotoLottieText, loadTgsText } from '../lib/stickers.ts';
 import { notoCpToChar } from '../lib/stickerCatalog.ts';
 
 /**
@@ -16,12 +16,18 @@ import { notoCpToChar } from '../lib/stickerCatalog.ts';
 const MAX_PLAYS = 3;
 
 export function LottieSticker({
-  cp,
+  cp = '',
+  tgsUrl,
+  fallback,
   size,
   mode = 'loop',
   className = '',
 }: {
-  cp: string;
+  cp?: string;
+  /** Round 40: animated Telegram sticker (.tgs) from an imported pack instead of a Noto id. */
+  tgsUrl?: string;
+  /** Round 40: shown until the animation is ready / if it can't load (e.g. a still image). */
+  fallback?: React.ReactNode;
   size: number;
   mode?: 'loop' | 'hover';
   className?: string;
@@ -54,7 +60,10 @@ export function LottieSticker({
     })();
 
     void (async () => {
-      const [text, lottie] = await Promise.all([loadNotoLottieText(cp), loadLottie().catch(() => null)]);
+      const [text, lottie] = await Promise.all([
+        tgsUrl ? loadTgsText(tgsUrl) : loadNotoLottieText(cp),
+        loadLottie().catch(() => null),
+      ]);
       if (cancelled || !text || !lottie || !hostRef.current) return;
       let data: unknown;
       try {
@@ -117,7 +126,7 @@ export function LottieSticker({
       }
       animRef.current = null;
     };
-  }, [cp, mode]);
+  }, [cp, tgsUrl, mode]);
 
   const hoverProps =
     mode === 'hover'
@@ -138,18 +147,19 @@ export function LottieSticker({
     <div
       className={`relative select-none ${className}`}
       style={{ width: size, height: size }}
-      aria-label={`${notoCpToChar(cp)} sticker`}
+      aria-label={cp ? `${notoCpToChar(cp)} sticker` : 'Sticker'}
       role="img"
       {...hoverProps}
     >
       <div ref={hostRef} className="absolute inset-0 pointer-events-none" style={{ opacity: ready ? 1 : 0 }} />
-      {!ready && (
+      {!ready && fallback}
+      {!ready && !fallback && (
         <span
           aria-hidden="true"
           className="absolute inset-0 flex items-center justify-center leading-none pointer-events-none"
           style={{ fontSize: Math.round(size * 0.72) }}
         >
-          {notoCpToChar(cp)}
+          {cp ? notoCpToChar(cp) : ''}
         </span>
       )}
     </div>

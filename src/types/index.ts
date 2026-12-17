@@ -72,6 +72,8 @@ export interface EncryptedAttachmentMeta {
   album?: string;
   /** Round 39: sticker made from a photo (transparent WebP/PNG, shown without a bubble). */
   sticker?: boolean;
+  /** Round 40: sticker from an imported pack: "<packId>:<index>:<fmt>" (lets the receiver add the pack). */
+  stickerPack?: string;
 }
 
 export interface ChatAttachment {

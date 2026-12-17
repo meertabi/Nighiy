@@ -171,7 +171,18 @@ import {
 } from '../lib/exclusiveEmojis.ts';
 import { EmojiPicker } from './EmojiPicker.tsx';
 import { StickerMaker } from './StickerMaker.tsx';
-import { buildNotoStickerText, customStickerFileName, saveMySticker, stickerAwareText } from '../lib/stickers.ts';
+import {
+  applyMikoPackOps,
+  buildNotoStickerText,
+  buildPackStickerText,
+  customStickerFileName,
+  packFileUrl,
+  packStickerRef,
+  saveMySticker,
+  setStickerOwner,
+  stickerAwareText,
+  type PackStickerFormat,
+} from '../lib/stickers.ts';
 import { MediaLinksDocsModal } from './MediaLinksDocsModal.tsx';
 import { MessageBubble } from './MessageBubble.tsx';
 import { ForwardMessageModal, type ForwardProgressState } from './ForwardMessageModal.tsx';
@@ -580,6 +591,16 @@ export function ChatWorkspace({
     () => conversations.find((c) => c.id === activeConversationId) || null,
     [conversations, activeConversationId]
   );
+
+  // Round 40: sticker packs are added / removed by asking Miko ("/addpack <link>"). Her reply carries an
+  // invisible pack tag; applying it here (once per message) makes the pack appear in the sticker panel
+  // on every device that opens the Miko chat. Only Miko's own messages in the Miko chat count.
+  setStickerOwner(user?.id);
+  useEffect(() => {
+    if (!user?.id || activeConversation?.peer?.id !== 'companion-miko-001') return;
+    const fromMiko = messages.filter((m) => m.senderId === 'companion-miko-001' && !m.deletedForEveryone);
+    if (fromMiko.length) void applyMikoPackOps(user.id, fromMiko);
+  }, [messages, activeConversation?.peer?.id, user?.id]);
 
   // Round 36: group key generations unwrapped on this device -> re-render bubbles / viewer with them.
   const [groupKeysTick, setGroupKeysTick] = useState(0);
@@ -3131,7 +3152,7 @@ export function ChatWorkspace({
   };
 
   // Own sticker: normal encrypted upload marked as a sticker; the cloud copy is purged after delivery.
-  const handleSendCustomSticker = async (blob: Blob) => {
+  const handleSendCustomSticker = async (blob: Blob, stickerPack?: string) => {
     if (platformStatus?.attachmentsEnabled === false || platformStatus?.imageUploadsEnabled === false) {
       showToast('Image uploads are currently disabled by the administrator.', 'error');
       return;
@@ -3164,6 +3185,7 @@ export function ChatWorkspace({
       peerPublicKeyJwk: prep.peerPubKey,
       onProgress: (info) => setUploadInfo(info),
       sticker: true,
+      stickerPack,
     });
     uploaderRef.current = uploader;
     try {
@@ -3194,6 +3216,51 @@ export function ChatWorkspace({
       setUploadInfo(null);
       setUploadingFileName('');
     }
+  };
+
+  // Round 40 (hybrid send): a sticker from an imported pack travels as an end-to-end encrypted image
+  // (purged from the server after delivery, like own stickers) + the pack reference inside the
+  // encrypted details, so the receiver can see it animated and tap "Add pack". Animated (.tgs) and
+  // video (.webm) stickers send their still thumbnail as the encrypted copy. If uploads are off (or
+  // one is running) the sticker goes by reference only (tiny E2EE text, no upload).
+  const handleSendPackSticker = async (packId: string, index: number, fmt: PackStickerFormat, emoji: string) => {
+    const byReference = async () => {
+      const prep = await prepareStickerSend();
+      if (!prep) return;
+      const replyId = replyTo?.id || null;
+      setReplyTo(null);
+      await sendEncryptedTextPayload(
+        prep.convId,
+        buildPackStickerText(packId, index, fmt, emoji),
+        prep.peerPubKey,
+        crypto.randomUUID(),
+        replyId
+      );
+    };
+    if (
+      platformStatus?.attachmentsEnabled === false ||
+      platformStatus?.imageUploadsEnabled === false ||
+      uploaderRef.current
+    ) {
+      await byReference();
+      return;
+    }
+    let blob: Blob | null = null;
+    try {
+      const still = fmt === 'tgs' || fmt === 'webm';
+      const res = await fetch(packFileUrl(packId, index, still), { credentials: 'omit' });
+      if (res.ok) {
+        const b = await res.blob();
+        if (/^image\/(webp|png|jpeg)$/.test(b.type) && b.size > 0 && b.size <= 1024 * 1024) blob = b;
+      }
+    } catch {
+      blob = null;
+    }
+    if (!blob) {
+      await byReference();
+      return;
+    }
+    await handleSendCustomSticker(blob, packStickerRef(packId, index, fmt));
   };
 
   const handleStickerMade = async (blob: Blob, send: boolean) => {
@@ -4704,28 +4771,7 @@ export function ChatWorkspace({
                           </>
                         )}
 
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSidebarMenuOpen(false);
-                            setCreateGroupOpen(true);
-                          }}
-                          className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-left font-medium"
-                        >
-                          <Users className="w-4 h-4 text-[#21C063]" />
-                          New Group
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSidebarMenuOpen(false);
-                            setSettingsSheetOpen(true);
-                          }}
-                          className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-left font-medium"
-                        >
-                          <Settings className="w-4 h-4 text-slate-500 dark:text-zinc-300" />
-                          Settings
-                        </button>
+                        {/* Round 40: "New group" lives in the + sheet and Settings in the "You" tab, so they are not repeated here. */}
                         {!simpleMode && (
                         <button
                           type="button"
@@ -6505,6 +6551,8 @@ export function ChatWorkspace({
                               onSendNoto: (cp) => void handleSendNotoSticker(cp),
                               onSendCustom: (blob) => void handleSendCustomSticker(blob),
                               onCreate: () => setStickerMakerOpen(true),
+                              onSendPack: (packId, index, fmt, emoji) =>
+                                void handleSendPackSticker(packId, index, fmt, emoji),
                             }
                           : undefined
                       }
