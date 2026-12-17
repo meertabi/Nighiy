@@ -364,6 +364,10 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
   const previewHostRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  // Desktop: the full emoji picker opens where the menu card was (no jump to the screen centre).
+  const pickerRef = useRef<HTMLDivElement | null>(null);
+  const [pickerAnchor, setPickerAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [pickerPos, setPickerPos] = useState<{ left: number; top: number } | null>(null);
 
   useBackHandler('msg-action-menu', true, () => {
     if (pickerOpen) setPickerOpen(false);
@@ -465,14 +469,56 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
     setContextPos({ left, top });
   }, [mode, point, anchorEl, isMine, actions.length, reactions.length]);
 
+  useLayoutEffect(() => {
+    if (mode !== 'context' || !pickerOpen) {
+      setPickerPos(null);
+      return;
+    }
+    const el = pickerRef.current;
+    if (!el) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    const ax = pickerAnchor?.x ?? vw / 2 - w / 2;
+    const ay = pickerAnchor?.y ?? vh / 2 - h / 2;
+    setPickerPos({
+      left: Math.round(Math.max(PAD, Math.min(ax, vw - PAD - w))),
+      top: Math.round(Math.max(PAD, Math.min(ay, vh - PAD - h))),
+    });
+  }, [mode, pickerOpen, pickerAnchor]);
+
+  const openContextPicker = () => {
+    const r = cardRef.current?.getBoundingClientRect();
+    setPickerAnchor(r ? { x: r.left, y: r.top } : null);
+    setPickerOpen(true);
+  };
+
   const pick = (emoji: string) => {
     onReact(emoji);
     onClose();
   };
 
+  // The menu is a portal, but React still bubbles its events up to the message bubble / chat list
+  // (double-click = reply, touch = long-press / swipe, right-click = reopen...). Keep them inside.
+  const stopBubbling = (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+  };
+  const isolate = {
+    onClick: stopBubbling,
+    onDoubleClick: stopBubbling,
+    onMouseDown: stopBubbling,
+    onPointerDown: stopBubbling,
+    onTouchStart: stopBubbling,
+    onTouchMove: stopBubbling,
+    onTouchEnd: stopBubbling,
+    onContextMenu: stopBubbling,
+    onKeyDown: stopBubbling,
+  };
+
   const body =
     mode === 'sheet' ? (
-      <div className="fixed inset-0 z-[70]" style={{ touchAction: 'none' }} data-message-action-menu="true">
+      <div className="fixed inset-0 z-[70]" style={{ touchAction: 'none' }} data-message-action-menu="true" {...isolate}>
         <motion.div
           className="absolute inset-0 bg-black/35 dark:bg-black/55 backdrop-blur-[3px]"
           initial={{ opacity: 0 }}
@@ -568,7 +614,7 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
         )}
       </div>
     ) : (
-      <div className="fixed inset-0 z-[70]" data-message-action-menu="true">
+      <div className="fixed inset-0 z-[70]" data-message-action-menu="true" {...isolate}>
         <div
           className="absolute inset-0"
           onMouseDown={onClose}
@@ -596,7 +642,7 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
           >
             {canReact && (
               <div className="p-1.5 border-b border-black/[0.06] dark:border-white/[0.08]">
-                <ReactionStrip compact myReaction={myReaction} onPick={pick} onMore={() => setPickerOpen(true)} />
+                <ReactionStrip compact myReaction={myReaction} onPick={pick} onMore={openContextPicker} />
               </div>
             )}
             {statusLine}
@@ -609,11 +655,33 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
             <ActionList actions={actions} onClose={onClose} dense />
           </motion.div>
         ) : (
-          <div className="absolute inset-0 flex items-center justify-center p-3" onMouseDown={() => setPickerOpen(false)}>
-            <div onMouseDown={(e) => e.stopPropagation()}>
+          <>
+            <div
+              className="absolute inset-0"
+              onMouseDown={() => setPickerOpen(false)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setPickerOpen(false);
+              }}
+            />
+            <motion.div
+              ref={pickerRef}
+              className="absolute"
+              style={{
+                left: pickerPos?.left ?? 0,
+                top: pickerPos?.top ?? 0,
+                visibility: pickerPos ? 'visible' : 'hidden',
+                transformOrigin: 'top left',
+              }}
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: pickerPos ? 1 : 0, scale: pickerPos ? 1 : 0.96 }}
+              transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.preventDefault()}
+            >
               <EmojiPicker onSelect={pick} onClose={() => setPickerOpen(false)} />
-            </div>
-          </div>
+            </motion.div>
+          </>
         )}
       </div>
     );
