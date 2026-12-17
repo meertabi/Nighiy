@@ -50,8 +50,11 @@ import {
   getOfflineCachePrefs,
   getOfflineStorageBreakdown,
   requestPersistentLocalStorage,
+  KEEP_ALL_CHATS,
+  maxAllowedCacheMb,
   saveOfflineCachePrefs,
 } from '../lib/offlineStore.ts';
+import { clientPlatformLabel, getClientPlatform } from '../lib/platform.ts';
 import { formatFileSize } from '../lib/validation.ts';
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
 import { PWAInstallButton } from '../components/PWAInstallButton.tsx';
@@ -724,6 +727,13 @@ export function AccountSettingsPage({
               </div>
             </div>
 
+            <p data-storage-platform={getClientPlatform()} className="text-[11.5px] text-slate-500 dark:text-zinc-400">
+              This device: <span className="font-semibold text-slate-700 dark:text-zinc-200">{clientPlatformLabel()}</span>
+              {' · '}
+              {getClientPlatform() === 'website'
+                ? 'recent chats are kept in this browser. Install the app to keep your full history on the device.'
+                : 'your chats, photos and videos are kept on this device, so they open instantly and work offline.'}
+            </p>
             {offlineBreakdown && (
               <>
                 <div className="space-y-2">
@@ -980,6 +990,10 @@ export function AccountSettingsPage({
                     <option value={300}>300 MB</option>
                     <option value={500}>500 MB</option>
                     <option value={1024}>1 GB</option>
+                    {maxAllowedCacheMb() >= 4096 && <option value={2048}>2 GB</option>}
+                    {maxAllowedCacheMb() >= 4096 && <option value={4096}>4 GB</option>}
+                    {maxAllowedCacheMb() >= 16384 && <option value={8192}>8 GB</option>}
+                    {maxAllowedCacheMb() >= 16384 && <option value={16384}>16 GB</option>}
                   </select>
                 </div>
 
@@ -1002,6 +1016,7 @@ export function AccountSettingsPage({
                     <option value={25}>25 chats</option>
                     <option value={50}>50 chats</option>
                     <option value={100}>100 chats</option>
+                    <option value={KEEP_ALL_CHATS}>All chats</option>
                   </select>
                 </div>
               </div>

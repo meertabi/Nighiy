@@ -59,6 +59,7 @@ import { UploadProgressRing } from './UploadProgressRing.tsx';
 import { useOutgoingView } from '../lib/outgoingMedia.ts';
 import { getGroupInfo, isGroupConversationId } from '../lib/groupKeys.ts';
 import type { MentionContext } from './RichEmojiText.tsx';
+import { Avatar } from './Avatar.tsx';
 
 
 /* ---------------- Swipe-to-reply / double-click-to-reply tuning (WhatsApp + Telegram feel) ---------------- */
@@ -215,6 +216,12 @@ interface MessageBubbleProps {
   /** Round 36: group chats - name shown above incoming messages (undefined in 1-to-1 chats). */
   senderName?: string;
   senderColor?: string;
+  /**
+   * R45 (groups, Telegram style): incoming messages keep a left column for the sender's photo; the photo
+   * itself is drawn only on the LAST message of a run of messages from the same sender (show=true).
+   */
+  groupAvatar?: { src: string | null; name: string; show: boolean } | null;
+  onGroupAvatarClick?: () => void;
   currentUserId?: string;
   repliedMessage?: EncryptedMessage | null;
   myPrivateKeyJwk?: JsonWebKey | null;
@@ -285,6 +292,8 @@ function MessageBubbleView({
   isSelfChat = false,
   senderName,
   senderColor,
+  groupAvatar,
+  onGroupAvatarClick,
   currentUserId,
   repliedMessage,
   myPrivateKeyJwk,
@@ -1636,6 +1645,31 @@ function MessageBubbleView({
           style={{ opacity: 0, transform: 'translateY(-50%) scale(0.55)' }}
         >
           <Reply className="w-4 h-4" />
+        </div>
+      )}
+
+      {groupAvatar && !isMine && (
+        <div className="w-[34px] shrink-0 self-end mr-1" data-group-avatar-slot="true">
+          {groupAvatar.show && (
+            <button
+              type="button"
+              data-group-avatar="true"
+              aria-label={`Open ${groupAvatar.name}'s profile`}
+              title={groupAvatar.name}
+              className="block rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00A884] active:scale-95 transition-transform"
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              onTouchStart={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onGroupAvatarClick?.();
+              }}
+            >
+              <Avatar src={groupAvatar.src} name={groupAvatar.name} size="xs" />
+            </button>
+          )}
         </div>
       )}
 

@@ -93,6 +93,7 @@ import type {
   MikoCallStatus,
   UserStorageStatus,
   VerificationBadge,
+  GroupMember,
 } from '../types/index.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useCalls } from '../context/CallContext.tsx';
@@ -130,7 +131,9 @@ import {
   saveCachedConversationCalls,
   saveCachedConversations,
   saveCachedMessages,
+  requestPersistentLocalStorage,
 } from '../lib/offlineStore.ts';
+import { getClientPlatform } from '../lib/platform.ts';
 import { ResumableEncryptedUploader } from '../lib/upload.ts';
 import {
   readCachedConversationsList,
@@ -207,8 +210,6 @@ import {
   buildNotoStickerText,
   buildPackStickerText,
   customStickerFileName,
-  packFileUrl,
-  packStickerRef,
   saveMySticker,
   setStickerOwner,
   stickerAwareText,
@@ -289,6 +290,8 @@ function groupSenderColor(userId: string): string {
 
 /** R44: id of the "Groups" filter chip (never a valid custom list name). */
 const GROUPS_FILTER_ID = '__groups';
+/** R45: how many messages of a long on-device history are drawn when a chat opens offline. */
+const OFFLINE_OPEN_WINDOW = 80;
 
 export function ChatWorkspace({
   activeConversationId,
@@ -554,6 +557,9 @@ export function ChatWorkspace({
     setMoreSheetInitialView('menu');
   });
   useBackHandler('cw-contact-info', Boolean(contactInfoConv), () => setContactInfoConv(null));
+  // R45: profile card of a group member opened from their photo next to a message.
+  const [memberCard, setMemberCard] = useState<GroupMember | null>(null);
+  useBackHandler('cw-member-card', Boolean(memberCard), () => setMemberCard(null));
   useBackHandler('cw-media-modal', mediaModalOpen, () => setMediaModalOpen(false));
   useBackHandler('cw-safety-modal', safetyModalOpen, () => setSafetyModalOpen(false));
   useBackHandler('cw-lock-modal', lockModalState.open, () =>
@@ -1327,7 +1333,17 @@ export function ChatWorkspace({
             deliveryState: 'queued',
           }));
 
-        const combinedOffline = [...offlineEnvelopes, ...outboxForConv].map((m) =>
+        // R45: the apps keep the whole history on the device - open with the newest part (fast), older
+        // messages come from the device as the user scrolls up (handleLoadOlderMessages).
+        const offlineTail =
+          offlineEnvelopes.length > OFFLINE_OPEN_WINDOW
+            ? offlineEnvelopes.slice(offlineEnvelopes.length - OFFLINE_OPEN_WINDOW)
+            : offlineEnvelopes;
+        if (offlineEnvelopes.length > OFFLINE_OPEN_WINDOW) {
+          hasMoreOlderCacheRef.current.set(convId, true);
+          setHasMoreOlder(true);
+        }
+        const combinedOffline = [...offlineTail, ...outboxForConv].map((m) =>
           applyCachedDecryptionSync(m)
         );
         if (combinedOffline.length > 0 || offlineCalls.length > 0) {
@@ -1427,7 +1443,11 @@ export function ChatWorkspace({
         setCacheVersion((v) => v + 1);
 
         if (user?.id) {
-          void saveCachedMessages(user.id, convId, data.messages, true);
+          void saveCachedMessages(user.id, convId, data.messages, true).then(() => {
+            if (data.hasMoreOlder && data.messages.length > 0) {
+              void fillHistoryGapRef.current(convId, data.messages[0].createdAt);
+            }
+          });
         }
 
         // Decrypt uncached messages asynchronously in background (UI stays completely responsive!)
@@ -1513,6 +1533,50 @@ export function ChatWorkspace({
     };
   }, [loadConversations, loadMessages]);
 
+  // R45: WhatsApp / Telegram keep the whole chat on the phone. The installed apps (APK / EXE / PWA) fill
+  // the device copy in the background: when more messages arrived while the app was closed than the
+  // first page shows, the missing ones are fetched (quietly, page by page) until they meet the history
+  // already on the device. A chat that has no device copy yet gets its recent history (10 pages).
+  // Only encrypted envelopes are stored - exactly what the server holds - and nothing is shown or
+  // decrypted until the user scrolls there.
+  const gapFilledRef = useRef<Set<string>>(new Set());
+  const fillHistoryGapRef = useRef<(convId: string, oldestFetchedAt: string) => Promise<void>>(async () => {});
+  fillHistoryGapRef.current = async (convId: string, oldestFetchedAt: string) => {
+    if (!user?.id || getClientPlatform() === 'website') return;
+    if (gapFilledRef.current.has(convId)) return;
+    gapFilledRef.current.add(convId);
+    try {
+      const convMeta = conversationsRef.current.find((c) => c.id === convId);
+      const local = await loadCachedMessages(user.id, convId, convMeta?.clearedBeforeAt);
+      let newestOlder = '';
+      for (const m of local) {
+        if (m.createdAt < oldestFetchedAt && m.createdAt > newestOlder) newestOlder = m.createdAt;
+      }
+      const maxPages = newestOlder ? 25 : 10;
+      let before = oldestFetchedAt;
+      for (let page = 0; page < maxPages; page += 1) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+        // Yield to the UI between pages (the user's own actions always go first).
+        await new Promise((r) => window.setTimeout(r, page === 0 ? 1500 : 400));
+        const data = await apiRequest<{ messages: EncryptedMessage[]; hasMoreOlder?: boolean }>(
+          `/conversations/${convId}/messages?limit=40&before=${encodeURIComponent(before)}`
+        );
+        if (!data.messages.length) return;
+        const from = data.hasMoreOlder ? data.messages[0].createdAt : '';
+        await saveCachedMessages(user.id, convId, data.messages, { from, to: before });
+        before = data.messages[0].createdAt;
+        if (!data.hasMoreOlder || (newestOlder && before <= newestOlder)) return;
+      }
+    } catch {
+      gapFilledRef.current.delete(convId); // try again on the next open
+    }
+  };
+
+  useEffect(() => {
+    // R45: ask the browser / WebView never to clear this app's on-device chats (installed apps only).
+    if (getClientPlatform() !== 'website') void requestPersistentLocalStorage().catch(() => false);
+  }, []);
+
   const handleLoadOlderMessages = async () => {
     if (!activeConversationId || loadingOlder || !hasMoreOlder || messages.length === 0) return;
     const oldest = messages[0];
@@ -1523,9 +1587,24 @@ export function ChatWorkspace({
 
     setLoadingOlder(true);
     try {
-      const data = await apiRequest<{ messages: EncryptedMessage[]; hasMoreOlder?: boolean }>(
-        `/conversations/${activeConversationId}/messages?limit=40&before=${encodeURIComponent(oldest.createdAt)}`
-      );
+      let data: { messages: EncryptedMessage[]; hasMoreOlder?: boolean };
+      const offlineNow = isOffline || (typeof navigator !== 'undefined' && navigator.onLine === false);
+      if (offlineNow && user?.id) {
+        // R45: offline - older messages come from this device's copy of the chat.
+        const convMeta = conversationsRef.current.find((c) => c.id === activeConversationId);
+        const local = await loadCachedMessages(user.id, activeConversationId, convMeta?.clearedBeforeAt);
+        const older = local.filter((m) => m.createdAt < oldest.createdAt);
+        data = { messages: older.slice(Math.max(0, older.length - 40)), hasMoreOlder: older.length > 40 };
+      } else {
+        data = await apiRequest<{ messages: EncryptedMessage[]; hasMoreOlder?: boolean }>(
+          `/conversations/${activeConversationId}/messages?limit=40&before=${encodeURIComponent(oldest.createdAt)}`
+        );
+        if (user?.id) {
+          // R45: keep every page the user scrolls through on the device (WhatsApp / Telegram style).
+          const from = data.hasMoreOlder && data.messages[0] ? data.messages[0].createdAt : '';
+          void saveCachedMessages(user.id, activeConversationId, data.messages, { from, to: oldest.createdAt });
+        }
+      }
       if (activeConvIdRef.current !== activeConversationId) return;
 
       const conv = conversationsRef.current.find((c) => c.id === activeConversationId);
@@ -3603,49 +3682,25 @@ export function ChatWorkspace({
     });
   };
 
-  // Round 40 (hybrid send): a sticker from an imported pack travels as an end-to-end encrypted image
-  // (purged from the server after delivery, like own stickers) + the pack reference inside the
-  // encrypted details, so the receiver can see it animated and tap "Add pack". Animated (.tgs) and
-  // video (.webm) stickers send their still thumbnail as the encrypted copy. If uploads are off the
-  // sticker goes by reference only (tiny E2EE text, no upload).
+  // R45: a sticker from an imported pack is sent the way Telegram sends stickers - by reference. Only the
+  // pack id + sticker number travel (a tiny end-to-end encrypted text, same path as a normal message), so
+  // it is delivered in one round trip. The receiver draws it from the shared, cacheable sticker files (the
+  // still preview first, then the animation) - nothing is downloaded, re-encoded or uploaded on send.
+  // (R40-R44 fetched the sticker, encrypted it and uploaded it before it could be delivered: 2-15 s on a
+  // mobile network.) Own stickers (made in the app, not from a pack) still go as an encrypted upload.
   const handleSendPackSticker = async (packId: string, index: number, fmt: PackStickerFormat, emoji: string) => {
-    const byReference = async () => {
-      const prep = await prepareStickerSend();
-      if (!prep) return;
-      const replyId = replyTo?.id || null;
-      setReplyTo(null);
-      await sendEncryptedTextPayload(
-        prep.convId,
-        buildPackStickerText(packId, index, fmt, emoji),
-        prep.peerPubKey,
-        crypto.randomUUID(),
-        replyId
-      );
-    };
-    if (
-      platformStatus?.attachmentsEnabled === false ||
-      platformStatus?.imageUploadsEnabled === false
-    ) {
-      await byReference();
-      return;
-    }
-    let blob: Blob | null = null;
-    try {
-      // R43: animated GIF stickers (1-4 MB) also send the small still as the encrypted copy.
-      const still = fmt === 'tgs' || fmt === 'webm' || fmt === 'gif';
-      const res = await fetch(packFileUrl(packId, index, still), { credentials: 'omit' });
-      if (res.ok) {
-        const b = await res.blob();
-        if (/^image\/(webp|png|jpeg)$/.test(b.type) && b.size > 0 && b.size <= 1024 * 1024) blob = b;
-      }
-    } catch {
-      blob = null;
-    }
-    if (!blob) {
-      await byReference();
-      return;
-    }
-    await handleSendCustomSticker(blob, packStickerRef(packId, index, fmt));
+    const prep = await prepareStickerSend();
+    if (!prep) return;
+    const replyId = replyTo?.id || null;
+    setReplyTo(null);
+    setEmojiOpen(false);
+    await sendEncryptedTextPayload(
+      prep.convId,
+      buildPackStickerText(packId, index, fmt, emoji),
+      prep.peerPubKey,
+      crypto.randomUUID(),
+      replyId
+    );
   };
 
   const handleStickerMade = async (blob: Blob, send: boolean) => {
@@ -4538,6 +4593,15 @@ export function ChatWorkspace({
     () => conversations.filter((c) => Boolean(c.isArchived)).length,
     [conversations]
   );
+  // R45 (Telegram style): the Archived row shows a number only when archived chats have unread
+  // messages - the number of such chats - never the total of archived chats.
+  const archivedUnreadChats = useMemo(
+    () =>
+      conversations.filter(
+        (c) => Boolean(c.isArchived) && ((c.unreadCount || 0) > 0 || Boolean(c.isMarkedUnread))
+      ).length,
+    [conversations]
+  );
 
   const unreadChatsCount = useMemo(
     () =>
@@ -4810,6 +4874,53 @@ export function ChatWorkspace({
     flush();
     return { leaders, followers };
   }, [timelineItems]);
+
+  // R45 (Telegram style, groups only): messages from the same person back to back form a run. The
+  // sender's name is drawn on the FIRST message of the run and their photo next to the LAST one, so when
+  // they send another message right below, the photo moves down to it. A call, another person's message
+  // or a new day ends the run.
+  const groupRuns = useMemo(() => {
+    const runs = new Map<string, { first: boolean; last: boolean }>();
+    if (!activeIsGroup) return runs;
+    type Vis = { id: string; senderId: string; day: string } | null;
+    const seq: Vis[] = [];
+    for (const entry of timelineItems) {
+      if (entry.kind === 'call') {
+        seq.push(null);
+        continue;
+      }
+      const m = entry.message;
+      if (albumGroups.followers.has(m.id)) continue;
+      const d = new Date(m.createdAt);
+      seq.push({ id: m.id, senderId: m.senderId, day: `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}` });
+    }
+    for (let k = 0; k < seq.length; k += 1) {
+      const cur = seq[k];
+      if (!cur) continue;
+      const prev = k > 0 ? seq[k - 1] : null;
+      const next = k + 1 < seq.length ? seq[k + 1] : null;
+      const same = (o: Vis) => Boolean(o && o.senderId === cur.senderId && o.day === cur.day);
+      runs.set(cur.id, { first: !same(prev), last: !same(next) });
+    }
+    return runs;
+  }, [activeIsGroup, albumGroups, timelineItems]);
+
+  const handleOpenMemberProfile = useCallback(
+    (memberId: string) => {
+      if (!memberId || memberId === user?.id) return;
+      // A 1:1 chat with this person already exists: open its full contact info (like Telegram's profile).
+      const direct = conversations.find(
+        (c) => !c.isGroup && !c.isSelfChat && c.peer?.id === memberId
+      );
+      if (direct) {
+        setContactInfoConv(direct);
+        return;
+      }
+      const member = activeConversation?.group?.members.find((gm) => gm.id === memberId);
+      if (member) setMemberCard(member);
+    },
+    [activeConversation, conversations, user?.id]
+  );
 
   viewerReactRef.current = {
     messages,
@@ -5954,8 +6065,16 @@ export function ChatWorkspace({
                                 </span>
                                 Archived
                               </span>
-                              <span className="flex items-center gap-1.5 text-xs font-mono font-semibold text-[#21C063]">
-                                {archivedCount}
+                              <span className="flex items-center gap-1.5">
+                                {archivedUnreadChats > 0 && (
+                                  <span
+                                    data-archived-unread="true"
+                                    aria-label={`${archivedUnreadChats} unread archived ${archivedUnreadChats === 1 ? 'chat' : 'chats'}`}
+                                    className="min-w-[20px] h-5 px-1.5 rounded-full bg-slate-400/90 dark:bg-zinc-500 text-white text-[11.5px] font-semibold leading-5 text-center tabular-nums"
+                                  >
+                                    {archivedUnreadChats > 99 ? '99+' : archivedUnreadChats}
+                                  </span>
+                                )}
                                 <ChevronRight className="w-4 h-4 text-slate-400" />
                               </span>
                             </button>
@@ -6850,12 +6969,25 @@ export function ChatWorkspace({
                       isMine={msg.senderId === user?.id}
                       isSelfChat={Boolean(activeConversation.isSelfChat)}
                       senderName={
-                        activeIsGroup && msg.senderId !== user?.id
+                        activeIsGroup && msg.senderId !== user?.id && groupRuns.get(msg.id)?.first !== false
                           ? activeConversation.group?.members.find((gm) => gm.id === msg.senderId)?.displayName ||
                             'Former member'
                           : undefined
                       }
                       senderColor={activeIsGroup ? groupSenderColor(msg.senderId) : undefined}
+                      groupAvatar={
+                        activeIsGroup && msg.senderId !== user?.id
+                          ? (() => {
+                              const gm = activeConversation.group?.members.find((x) => x.id === msg.senderId);
+                              return {
+                                src: gm?.avatarUrl || null,
+                                name: gm?.displayName || 'Former member',
+                                show: groupRuns.get(msg.id)?.last !== false,
+                              };
+                            })()
+                          : null
+                      }
+                      onGroupAvatarClick={() => handleOpenMemberProfile(msg.senderId)}
                       currentUserId={user?.id}
                       repliedMessage={msg.replyToId ? msgMap.get(msg.replyToId) || null : null}
                       myPrivateKeyJwk={viewPrivateKey || undefined}
@@ -7797,6 +7929,53 @@ export function ChatWorkspace({
           onNavigate('/login', { replace: true, resetStack: true });
         }}
       />
+
+      {memberCard && (
+        <div
+          className="fixed inset-0 z-[120] flex items-end sm:items-center justify-center bg-black/40"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${memberCard.displayName} profile`}
+          data-member-card="true"
+          onClick={() => setMemberCard(null)}
+        >
+          <div
+            className="w-full sm:w-[340px] rounded-t-[22px] sm:rounded-[22px] bg-white dark:bg-[#1C1C1E] px-6 pt-6 pb-[max(20px,env(safe-area-inset-bottom))] flex flex-col items-center text-center shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Avatar src={memberCard.avatarUrl} name={memberCard.displayName} size="xl" />
+            <p className="mt-3 text-[18px] font-semibold text-slate-900 dark:text-white truncate max-w-full">
+              {memberCard.displayName}
+            </p>
+            <p className="text-[13px] text-slate-500 dark:text-zinc-400 truncate max-w-full">@{memberCard.username}</p>
+            {(memberCard.isOwner || memberCard.isAdmin) && (
+              <span className="mt-1.5 px-2 py-0.5 rounded-full bg-[#00A884]/10 text-[#00A884] text-[11px] font-semibold">
+                {memberCard.isOwner ? 'Group owner' : 'Group admin'}
+              </span>
+            )}
+            <div className="mt-5 w-full flex gap-2">
+              <button
+                type="button"
+                className="flex-1 h-11 rounded-full bg-[#00A884] text-white text-[14px] font-semibold active:scale-[0.98]"
+                onClick={() => {
+                  const id = memberCard.id;
+                  setMemberCard(null);
+                  void handleStartChatWithUser(id);
+                }}
+              >
+                Message
+              </button>
+              <button
+                type="button"
+                className="flex-1 h-11 rounded-full bg-black/[0.05] dark:bg-white/[0.08] text-slate-800 dark:text-zinc-100 text-[14px] font-semibold active:scale-[0.98]"
+                onClick={() => setMemberCard(null)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <IosContactInfoSheet
         open={Boolean(contactInfoConv)}

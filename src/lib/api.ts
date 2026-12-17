@@ -64,7 +64,13 @@ export async function apiRequest<T>(
     headers.set('Authorization', `Bearer ${authToken}`);
   }
 
+  const method = String(options.method || 'GET').toUpperCase();
   const res = await fetch(`/api${path}`, {
+    // R45: API answers are live data - never served from an HTTP cache (the Android WebView switches to a
+    // cache-first mode while offline). Sends (POST/PUT/...) go ahead of images and stickers that are
+    // still downloading, so a message is never stuck behind them on a slow connection.
+    cache: 'no-store',
+    ...(method !== 'GET' ? ({ priority: 'high' } as RequestInit) : {}),
     ...options,
     headers,
     credentials: 'include',

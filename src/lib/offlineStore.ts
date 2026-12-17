@@ -6,6 +6,7 @@ import type {
   OfflineMediaCategory,
   OfflineStorageBreakdown,
 } from '../types/index.ts';
+import { getClientPlatform } from './platform.ts';
 
 const OFFLINE_DB_NAME = 'p2p_chats_offline_v1';
 const OFFLINE_DB_VERSION = 3;
@@ -28,6 +29,45 @@ export const DEFAULT_OFFLINE_CACHE_PREFS: OfflineCachePreferences = {
   autoCacheAttachments: false,
   offlineAccessEnabled: true,
 };
+
+/** R45: "keep every chat" value for keepRecentChats (shown as "All chats"). */
+export const KEEP_ALL_CHATS = 100000;
+
+/**
+ * R45: on-device storage policy per app (WhatsApp / Telegram keep the whole history on the phone).
+ *  - Android APK / Windows EXE: every chat, every message, photos + videos + files (up to 4 GB, more if set).
+ *  - Installed web app (PWA): every chat and message, photos + videos (1 GB; the browser asks to keep it).
+ *  - Browser tab: the small cache as before (a browser may clear site data at any time).
+ */
+export function platformOfflineDefaults(): OfflineCachePreferences {
+  const p = getClientPlatform();
+  if (p === 'android-app' || p === 'windows-app') {
+    return {
+      ...DEFAULT_OFFLINE_CACHE_PREFS,
+      maxCacheMb: 4096,
+      keepRecentChats: KEEP_ALL_CHATS,
+      autoCacheImages: true,
+      autoCacheVideos: true,
+      autoCacheAttachments: true,
+    };
+  }
+  if (p === 'pwa') {
+    return {
+      ...DEFAULT_OFFLINE_CACHE_PREFS,
+      maxCacheMb: 1024,
+      keepRecentChats: KEEP_ALL_CHATS,
+      autoCacheImages: true,
+      autoCacheVideos: true,
+    };
+  }
+  return DEFAULT_OFFLINE_CACHE_PREFS;
+}
+
+/** Largest cache size the settings accept on this app. */
+export function maxAllowedCacheMb(): number {
+  const p = getClientPlatform();
+  return p === 'android-app' || p === 'windows-app' ? 16384 : p === 'pwa' ? 4096 : 2048;
+}
 
 interface CachedConversationRow {
   key: string;
@@ -244,15 +284,23 @@ export function stripPlaintextFromConversation(conv: ConversationSummary): Conve
 }
 
 export async function getOfflineCachePrefs(userId: string): Promise<OfflineCachePreferences> {
-  if (!userId) return DEFAULT_OFFLINE_CACHE_PREFS;
+  const base = platformOfflineDefaults();
+  if (!userId) return base;
   try {
     const db = await openOfflineDb();
     const tx = db.transaction(STORE_PREFS, 'readonly');
     const row = await getOne<CachePrefsRow>(tx.objectStore(STORE_PREFS), userId);
-    if (!row?.prefs) return DEFAULT_OFFLINE_CACHE_PREFS;
-    return { ...DEFAULT_OFFLINE_CACHE_PREFS, ...row.prefs };
+    if (!row?.prefs) return base;
+    const merged = { ...base, ...row.prefs };
+    // R45: settings saved earlier (or in a browser) never shrink the app's storage while "Auto-manage"
+    // is on - the installed apps keep the full history. Turning Auto-manage off gives full manual control.
+    if (merged.autoManage && base !== DEFAULT_OFFLINE_CACHE_PREFS) {
+      merged.maxCacheMb = Math.max(merged.maxCacheMb, base.maxCacheMb);
+      merged.keepRecentChats = Math.max(merged.keepRecentChats, base.keepRecentChats);
+    }
+    return merged;
   } catch {
-    return DEFAULT_OFFLINE_CACHE_PREFS;
+    return base;
   }
 }
 
@@ -264,8 +312,11 @@ export async function saveOfflineCachePrefs(
   const next: OfflineCachePreferences = {
     ...current,
     ...partial,
-    maxCacheMb: Math.max(25, Math.min(2048, Number(partial.maxCacheMb ?? current.maxCacheMb) || 150)),
-    keepRecentChats: Math.max(5, Math.min(200, Number(partial.keepRecentChats ?? current.keepRecentChats) || 25)),
+    maxCacheMb: Math.max(25, Math.min(maxAllowedCacheMb(), Number(partial.maxCacheMb ?? current.maxCacheMb) || 150)),
+    keepRecentChats: Math.max(
+      5,
+      Math.min(KEEP_ALL_CHATS, Number(partial.keepRecentChats ?? current.keepRecentChats) || 25)
+    ),
   };
   try {
     const db = await openOfflineDb();
@@ -346,7 +397,8 @@ export async function saveCachedMessages(
   userId: string,
   conversationId: string,
   msgs: EncryptedMessage[],
-  replaceLatestWindow = false
+  /** true = `msgs` is the latest page; {from,to} = `msgs` is everything the server has in that range. */
+  replaceLatestWindow: boolean | { from: string; to: string } = false
 ): Promise<void> {
   if (!userId || !conversationId) return;
   const prefs = await getOfflineCachePrefs(userId);
@@ -363,8 +415,19 @@ export async function saveCachedMessages(
         [userId, conversationId]
       );
       const keepIds = new Set(msgs.map((m) => m.id));
+      // R45: the server page only covers the latest messages. Rows OLDER than that page are history this
+      // device already has (WhatsApp / Telegram keep it all) - only rows inside the page's time range that
+      // the server no longer returns (deleted, expired) are removed. An empty page = the chat is empty.
+      let windowStart = '';
+      for (const m of msgs) {
+        if (m.createdAt && (!windowStart || m.createdAt < windowStart)) windowStart = m.createdAt;
+      }
+      const range = typeof replaceLatestWindow === 'object' ? replaceLatestWindow : null;
       for (const row of existing) {
-        if ((row.expiresAt && row.expiresAt <= nowIso) || !keepIds.has(row.messageId)) {
+        const inWindow = range
+          ? row.createdAt >= range.from && row.createdAt < range.to
+          : msgs.length === 0 || (windowStart !== '' && row.createdAt >= windowStart);
+        if ((row.expiresAt && row.expiresAt <= nowIso) || (inWindow && !keepIds.has(row.messageId))) {
           store.delete(row.key);
         }
       }

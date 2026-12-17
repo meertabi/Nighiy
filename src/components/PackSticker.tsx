@@ -91,7 +91,7 @@ export function PackSticker({
       <div className="relative" style={box} role="img" aria-label={label}>
         <video
           src={packFileUrl(packId, index)}
-          poster={fallbackSrc || 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'}
+          poster={fallbackSrc || packFileUrl(packId, index, true)}
           autoPlay
           muted
           loop
@@ -134,6 +134,8 @@ function GifPackSticker({
         aria-hidden="true"
         draggable={false}
         decoding="async"
+        // R45: the big animated GIF loads after messages / stills (its still preview is already showing).
+        fetchPriority="low"
         onLoad={() => setLoaded(true)}
         onError={() => {
           if (!loaded) onFail();

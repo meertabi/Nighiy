@@ -763,7 +763,9 @@ export function createApiRouter(): express.Router {
     try {
       const out = await getPackStickerFile(id, Number(m[1]), m[2] === 't');
       res.setHeader('Content-Type', out.type);
-      res.setHeader('Cache-Control', 'public, max-age=604800');
+      // R45: a pack sticker file never changes (pack id + number), so browsers / WebViews / CDNs may keep
+      // it for a year without asking again - stickers sent by reference then show instantly.
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
       res.send(out.buf);
