@@ -31,6 +31,23 @@ export const sheetFromBottom: Preset = {
   exit: { transform: 'translateY(100%)', transition: { duration: 0.2, ease: IOS_EASE_IN } },
 };
 
+/**
+ * Round 39: modal scrim (dim background) WITHOUT animating opacity on a parent of glass.
+ *
+ * Why: per the Filter Effects 2 "Backdrop Root" rule (implemented in Chromium / WebView2 / Android
+ * WebView), any ancestor with opacity < 1 becomes the backdrop root, so a backdrop-filter element
+ * inside it blurs NOTHING while the parent fades, then the blur suddenly "pops" on when the fade
+ * reaches 1 -> a visible blink when opening the profile / menus. Animating the scrim colour instead
+ * keeps every ancestor at opacity 1, so the blur is there from the first frame.
+ */
+export function scrimFade(alpha: number = 0.55): Preset {
+  return {
+    initial: { backgroundColor: 'rgba(0, 0, 0, 0)' },
+    animate: { backgroundColor: `rgba(0, 0, 0, ${alpha})` },
+    exit: { backgroundColor: 'rgba(0, 0, 0, 0)' },
+  };
+}
+
 /** In-place view switch (tabs, sub-views): instant swap + tiny slide, never a cross-fade. */
 export function viewSwap(direction: number = 1): Preset {
   const dir = direction < 0 ? -1 : 1;

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { sheetFromBottom } from '../lib/motionPresets.ts';
+import { sheetFromBottom, scrimFade } from '../lib/motionPresets.ts';
 import {
   Bookmark,
   ChevronRight,
@@ -123,11 +123,9 @@ export function IosNewChatSheet({
     <AnimatePresence>
       {open && (
         <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
+          {...scrimFade(0.55)}
           transition={{ duration: 0.11 }}
-          className="fixed inset-0 z-50 bg-black/55 flex items-end sm:items-center justify-center sm:p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4"
           onClick={onClose}
           role="dialog"
           aria-modal="true"

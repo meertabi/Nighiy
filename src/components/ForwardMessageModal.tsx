@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ConversationSummary, EncryptedMessage } from '../types/index.ts';
-import { sheetFromBottom } from '../lib/motionPresets.ts';
+import { sheetFromBottom, scrimFade } from '../lib/motionPresets.ts';
 import { classifyMediaCategory } from '../lib/validation.ts';
 import { MAX_FORWARD_TARGETS, isFrequentlyForwarded } from '../lib/forwarding.ts';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
@@ -166,11 +166,9 @@ export function ForwardMessageModal({
       {open && message && (
         <motion.div
           key="forward-sheet"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
+          {...scrimFade(0.55)}
           transition={{ duration: 0.12 }}
-          className="fixed inset-0 z-[60] bg-black/55 flex items-end sm:items-center justify-center sm:p-4"
+          className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center sm:p-4"
           onClick={requestClose}
           role="dialog"
           aria-modal="true"

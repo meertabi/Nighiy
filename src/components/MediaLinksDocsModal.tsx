@@ -158,6 +158,7 @@ export function MediaLinksDocsModal({
 
     for (const m of ordered) {
       if (m.deletedForEveryone) continue;
+      if (m.attachment?.decryptedMeta?.sticker) continue; // Round 39: stickers are not gallery media
 
       if (m.messageType === 'file' && m.attachment) {
         const meta = m.attachment.decryptedMeta;

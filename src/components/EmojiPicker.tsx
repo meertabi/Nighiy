@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Search, Sparkles, X } from 'lucide-react';
+import { Search, Sparkles, Sticker, X } from 'lucide-react';
 import { fetchExclusiveCatalog, useExclusiveEmojis } from '../lib/exclusiveEmojis.ts';
+import { StickerPanel } from './StickerPanel.tsx';
 
 interface StandardEmojiEntry {
   char: string;
@@ -87,11 +88,19 @@ const STANDARD_EMOJI_GROUPS: { label: string; emojis: StandardEmojiEntry[] }[] =
 interface EmojiPickerProps {
   onSelect: (emoji: string) => void;
   onClose: () => void;
+  /** Round 39: when given, a "Stickers" tab is shown (composer only). */
+  stickers?: {
+    userId: string;
+    refreshKey?: number;
+    onSendNoto: (cp: string) => void;
+    onSendCustom: (blob: Blob) => void;
+    onCreate: () => void;
+  };
 }
 
-export function EmojiPicker({ onSelect, onClose }: EmojiPickerProps) {
+export function EmojiPicker({ onSelect, onClose, stickers }: EmojiPickerProps) {
   const { emojis: exclusiveEmojis } = useExclusiveEmojis();
-  const [activeCollection, setActiveCollection] = useState<'exclusives' | 'standard'>('exclusives');
+  const [activeCollection, setActiveCollection] = useState<'exclusives' | 'standard' | 'stickers'>('exclusives');
   const [exclusiveCategory, setExclusiveCategory] = useState<string>('All');
   const [standardGroupIdx, setStandardGroupIdx] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
@@ -163,6 +172,21 @@ export function EmojiPicker({ onSelect, onClose }: EmojiPickerProps) {
           >
             Standard
           </button>
+          {stickers && (
+            <button
+              type="button"
+              onClick={() => setActiveCollection('stickers')}
+              aria-label="Stickers"
+              className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                activeCollection === 'stickers'
+                  ? 'bg-slate-900 dark:bg-slate-700 text-white shadow-2xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-700/70'
+              }`}
+            >
+              <Sticker className="w-3.5 h-3.5 shrink-0" />
+              <span>Stickers</span>
+            </button>
+          )}
         </div>
 
         <button
@@ -175,6 +199,16 @@ export function EmojiPicker({ onSelect, onClose }: EmojiPickerProps) {
         </button>
       </div>
 
+      {activeCollection === 'stickers' && stickers ? (
+        <StickerPanel
+          userId={stickers.userId}
+          refreshKey={stickers.refreshKey}
+          onSendNoto={stickers.onSendNoto}
+          onSendCustom={stickers.onSendCustom}
+          onCreate={stickers.onCreate}
+        />
+      ) : (
+      <>
       {/* SEARCH INPUT */}
       <div className="px-2.5 pt-2">
         <div className="relative flex items-center">
@@ -342,6 +376,8 @@ export function EmojiPicker({ onSelect, onClose }: EmojiPickerProps) {
           </div>
         )}
       </div>
+      </>
+      )}
     </div>
   );
 }

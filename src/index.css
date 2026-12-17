@@ -140,8 +140,8 @@
 /* iOS 26 Liquid Glass Utilities (Light & Dark Mode Paired, GPU-fast on mobile) */
 .ios-glass-bar {
   background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(8px) saturate(125%);
   -webkit-backdrop-filter: blur(8px) saturate(125%);
+  backdrop-filter: blur(8px) saturate(125%);
   border-color: rgba(0, 0, 0, 0.08);
 }
 .dark .ios-glass-bar {
@@ -151,8 +151,8 @@
 
 .ios-glass-pill {
   background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: blur(10px) saturate(130%);
   -webkit-backdrop-filter: blur(10px) saturate(130%);
+  backdrop-filter: blur(10px) saturate(130%);
   border: 1px solid rgba(0, 0, 0, 0.08);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.9),
@@ -1019,4 +1019,108 @@ html.lg-on:not(.dark) .lg-strip {
 .p2p-heart-burst { animation: p2p-heart-burst 0.85s ease-out forwards; filter: drop-shadow(0 4px 10px rgba(0,0,0,.25)); }
 @media (prefers-reduced-motion: reduce) {
   .p2p-reaction-pop, .p2p-heart-burst { animation-duration: 0.01s; }
+}
+
+/* =====================================================================================================
+   Round 39: floating chat stage (Telegram-iOS style frosted bars).
+   The message list fills the whole chat panel and scrolls UNDER the header and the composer.
+   - ONE backdrop-filter surface per bar (a ::before layer that is a sibling of the pills, never their
+     parent), with a soft fade at the inner edge. Inside the bars the pills drop their own blur, so the
+     GPU never composites stacked / nested blurs (the main cause of Chromium + WebView2 flicker).
+   - Lightning CSS keeps only the LAST of the two prefixes, so -webkit- is always written first.
+   - Empty gaps let pointer / wheel events through to the chat; only real controls catch them.
+   ===================================================================================================== */
+.p2p-chat-scroll {
+  padding-top: calc(var(--p2p-chat-top, 64px) + 6px);
+  padding-bottom: calc(var(--p2p-chat-bottom, 72px) + 6px);
+  scroll-padding-top: calc(var(--p2p-chat-top, 64px) + 8px);
+  scroll-padding-bottom: calc(var(--p2p-chat-bottom, 72px) + 8px);
+  overscroll-behavior-y: contain;
+}
+.p2p-float-layer {
+  pointer-events: none;
+}
+.p2p-float-layer::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: rgba(246, 246, 248, 0.6);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(20px) saturate(160%);
+}
+.dark .p2p-float-layer::before {
+  background: rgba(12, 12, 14, 0.55);
+}
+.p2p-float-layer.top-0::before {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent);
+}
+.p2p-float-layer.bottom-0::before {
+  -webkit-mask-image: linear-gradient(to top, #000 calc(100% - 12px), transparent);
+  mask-image: linear-gradient(to top, #000 calc(100% - 12px), transparent);
+}
+.p2p-float-pass {
+  pointer-events: none;
+}
+.p2p-float-layer > :not(.p2p-float-pass),
+.p2p-float-pass > :not(.p2p-float-pass) {
+  pointer-events: auto;
+}
+/* Pills sitting on the frosted bar: no second blur, just a slightly denser tint (looks identical, no flicker) */
+.p2p-float-layer :is(.ios-glass-btn, .ios-glass-pill) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+/* Liquid Glass on: the pills lost their own blur, so give them a touch more body (readable names / icons) */
+html.lg-on .p2p-float-layer .ios-glass-pill {
+  background:
+    linear-gradient(rgba(255, 255, 255, 0.74), rgba(255, 255, 255, 0.74)) padding-box,
+    linear-gradient(140deg, #fff, rgba(255, 255, 255, 0.35) 35%, rgba(255, 255, 255, 0.15) 60%, rgba(255, 255, 255, 0.8)) border-box;
+}
+html.lg-on.dark .p2p-float-layer .ios-glass-pill {
+  background:
+    linear-gradient(rgba(32, 32, 36, 0.7), rgba(32, 32, 36, 0.7)) padding-box,
+    linear-gradient(140deg, rgba(255, 255, 255, 0.4), rgba(255, 255, 255, 0.07) 35%, rgba(255, 255, 255, 0.03) 60%, rgba(255, 255, 255, 0.25)) border-box;
+}
+html.lg-on .p2p-float-layer .ios-glass-btn { background: rgba(255, 255, 255, 0.64); }
+html.lg-on .p2p-float-layer .ios-glass-btn:hover { background: rgba(255, 255, 255, 0.78); }
+html.lg-on.dark .p2p-float-layer .ios-glass-btn { background: rgba(255, 255, 255, 0.14); }
+html.lg-on.dark .p2p-float-layer .ios-glass-btn:hover { background: rgba(255, 255, 255, 0.2); }
+/* Potato mode (no blur anywhere) -> near-solid bars so text never shows through */
+html.perf-lite .p2p-float-layer::before { background: rgba(246, 246, 248, 0.95); }
+html.perf-lite.dark .p2p-float-layer::before { background: rgba(12, 12, 14, 0.94); }
+/* No backdrop-filter support (old WebViews) -> solid bars so text stays readable */
+@supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  .p2p-float-layer::before {
+    background: rgba(246, 246, 248, 0.96);
+  }
+  .dark .p2p-float-layer::before {
+    background: rgba(12, 12, 14, 0.95);
+  }
+}
+
+/* =====================================================================================================
+   Round 39: flicker hardening, applied app-wide (web, PWA, Android WebView, Windows WebView2).
+   - No glass inside glass. A blurred button or pill sitting on an already-blurred sheet or bar adds a
+     second backdrop-filter surface; that nesting is the main trigger of Chromium compositor blinking
+     (anki #4470, Chromium "backdrop root" rules). The outer surface is already frosted, so a slightly
+     denser tint on the inner element looks the same.
+   - Every modal scrim animates its colour, never its opacity (see scrimFade in lib/motionPresets.ts),
+     so no glass ever sits inside a fading parent; that would make the blur pop on at the end of the fade.
+   ===================================================================================================== */
+:is(.ios-glass-sheet, .ios-glass-bar) :is(.ios-glass-btn, .ios-glass-pill, .ios-glass-sheet) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+html.lg-on :is(.ios-glass-sheet, .ios-glass-bar) .ios-glass-btn { background: rgba(255, 255, 255, 0.66); }
+html.lg-on.dark :is(.ios-glass-sheet, .ios-glass-bar) .ios-glass-btn { background: rgba(255, 255, 255, 0.13); }
+html.lg-on :is(.ios-glass-sheet, .ios-glass-bar) .ios-glass-btn:hover { background: rgba(255, 255, 255, 0.8); }
+html.lg-on.dark :is(.ios-glass-sheet, .ios-glass-bar) .ios-glass-btn:hover { background: rgba(255, 255, 255, 0.19); }
+/* The moving dock lens sat on the blurred dock (blur inside blur, animated on every tab switch). It keeps its
+   gradient highlight, but no longer runs a second backdrop-filter. */
+html.lg-on .lg-dock .lg-lens-dock {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }

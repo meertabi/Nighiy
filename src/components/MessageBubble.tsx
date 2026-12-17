@@ -50,6 +50,8 @@ import {
 } from '../lib/gestureGuard.ts';
 import { canForwardMessage, isFrequentlyForwarded, withForwardInfo } from '../lib/forwarding.ts';
 import { ExclusiveEmojiImg, RichEmojiText } from './RichEmojiText.tsx';
+import { LottieSticker } from './LottieSticker.tsx';
+import { parseStickerText, stickerAwareText } from '../lib/stickers.ts';
 
 
 /* ---------------- Swipe-to-reply / double-click-to-reply tuning (WhatsApp + Telegram feel) ---------------- */
@@ -345,6 +347,11 @@ function MessageBubbleView({
   const isVideo =
     !isImage &&
     classifyMediaCategory(meta?.mimeType, meta?.ext, message.attachment?.mimeCategory) === 'video';
+
+  // Round 39: stickers are drawn without a bubble (Telegram style)
+  const notoSticker = !message.deletedForEveryone && !message.attachment ? parseStickerText(message.plaintext) : null;
+  const isCustomSticker = Boolean(message.attachment && !message.deletedForEveryone && meta?.sticker && isImage);
+  const isSticker = Boolean(notoSticker) || isCustomSticker;
 
   const canReact =
     Boolean(onReact) &&
@@ -1186,7 +1193,9 @@ function MessageBubbleView({
   };
 
   const copyPayload = message.deletedForEveryone
-    ? 'This message was deleted'
+    ? ''
+    : notoSticker
+      ? notoSticker.char
     : message.attachment
       ? `${displayFileName}${message.plaintext ? `\n${message.plaintext}` : ''}`
       : message.plaintext || '';
@@ -1200,7 +1209,11 @@ function MessageBubbleView({
   const isAutoCaption = (text: string) => !text.trim() || /^Shared file: /.test(text);
   const hasRealCaption = isVisualMedia && !isAutoCaption(message.plaintext || '');
   // Photos / videos never show the automatic "Shared file: name" text (Telegram shows no caption).
-  const bodyText = isVisualMedia ? (hasRealCaption ? message.plaintext || '' : '') : message.plaintext || '';
+  const bodyText = isSticker
+    ? ''
+    : isVisualMedia
+      ? (hasRealCaption ? message.plaintext || '' : '')
+      : message.plaintext || '';
   const albumList = isVisualMedia && albumMessages && albumMessages.length > 1 ? albumMessages : null;
   const mediaKeyCtx = {
     currentUserId: currentUserId || '',
@@ -1255,7 +1268,8 @@ function MessageBubbleView({
     if (!disableReply && !t.deletedForEveryone && !tFailed) {
       list.push({ key: 'reply', label: 'Reply', icon: <Reply className={iconCls} />, onSelect: () => onReply(t) });
     }
-    if (!t.deletedForEveryone && !t.isDecrypting && !tFailed) {
+    const tSticker = Boolean(parseStickerText(t.plaintext)) || Boolean(tMeta?.sticker);
+    if (!t.deletedForEveryone && !t.isDecrypting && !tFailed && !tSticker) {
       const text = t.plaintext || '';
       const payload = t.attachment
         ? tVisual
@@ -1279,6 +1293,7 @@ function MessageBubbleView({
       !t.deletedForEveryone &&
       t.messageType === 'text' &&
       !tFailed &&
+      !tSticker &&
       !(t.forwardHops ?? 0)
     ) {
       list.push({ key: 'edit', label: 'Edit', icon: <Edit3 className={iconCls} />, onSelect: () => onEdit(t) });
@@ -1555,7 +1570,12 @@ function MessageBubbleView({
         onTouchCancel={handleTouchCancel}
         onClickCapture={handleClickCapture}
         onContextMenu={handleBubbleContextMenu}
-        className={`relative max-w-[85%] sm:max-w-[70%] rounded-[20px] ${
+        className={
+          isSticker
+            ? `relative max-w-[85%] sm:max-w-[70%] p-0 rounded-[20px] transition-all [@media(pointer:coarse)]:select-none [-webkit-touch-callout:none] text-slate-900 dark:text-slate-100 ${
+                isSearchFocused ? 'ring-2 ring-amber-400 dark:ring-amber-300' : ''
+              } ${isFailedSend ? 'ring-2 ring-red-400 dark:ring-red-500/80' : ''}`
+            : `relative max-w-[85%] sm:max-w-[70%] rounded-[20px] ${
           isVisualMedia ? 'p-[3px]' : 'px-3.5 py-2'
         } shadow-xs border transition-all [@media(pointer:coarse)]:select-none [-webkit-touch-callout:none] ${
           isSearchFocused
@@ -1565,9 +1585,18 @@ function MessageBubbleView({
           isMine
             ? 'bg-[#D9FDD3] dark:bg-[#144D37] border-[#c2ecc0] dark:border-[#1E6A4C]/80 text-slate-900 dark:text-slate-50 rounded-tr-[6px]'
             : 'bg-white/95 dark:bg-[#1F1F23]/95 border-black/[0.06] dark:border-white/[0.08] text-slate-900 dark:text-slate-100 rounded-tl-[6px]'
-        } ${isFailedSend ? 'border-red-400 dark:border-red-500/80' : ''}`}
+        } ${isFailedSend ? 'border-red-400 dark:border-red-500/80' : ''}`
+        }
       >
-        <div className={isVisualMedia ? 'px-2 pt-1' : undefined}>
+        <div
+          className={
+            isSticker
+              ? 'mb-1 px-2.5 py-1.5 rounded-2xl bg-white/95 dark:bg-[#1F1F23]/95 shadow-xs max-w-[260px] empty:hidden'
+              : isVisualMedia
+                ? 'px-2 pt-1'
+                : undefined
+          }
+        >
         {senderName && !isMine && (
           <div
             className="mb-0.5 pr-6 text-[12.5px] font-semibold truncate select-none"
@@ -1622,13 +1651,15 @@ function MessageBubbleView({
             <div className="text-slate-600 dark:text-slate-300 truncate">
               {repliedMessage.deletedForEveryone
                 ? 'This message was deleted'
+                : repliedMessage.attachment?.decryptedMeta?.sticker
+                  ? 'Sticker'
                 : repliedMessage.attachment
                   ? `Attachment: ${repliedMessage.attachment.decryptedMeta?.fileName || 'File'}`
                 : repliedMessage.isDecrypting
                   ? 'Decrypting message...'
                   : (
                     <RichEmojiText
-                      text={repliedMessage.plaintext || 'Encrypted message'}
+                      text={stickerAwareText(repliedMessage.plaintext) || 'Encrypted message'}
                       size="sm"
                       plainLinks
                     />
@@ -1649,7 +1680,36 @@ function MessageBubbleView({
           <>
             {/* Attachment rendering */}
             {/* Round 37: photos & videos - Telegram-style sized box (aspect ratio kept, never stretched) */}
-            {message.attachment && isVisualMedia && (albumList ? (
+            {/* Round 39: built-in animated sticker (only the id travelled, E2EE) */}
+            {notoSticker && (
+              <div className="relative" data-no-dblclick-reply="true" data-sticker="noto">
+                <LottieSticker cp={notoSticker.cp} size={152} />
+                <div className={`absolute bottom-0 ${isMine ? 'right-0' : 'left-0'} pointer-events-none`}>{renderFooter(true)}</div>
+              </div>
+            )}
+            {isCustomSticker && (
+              <div className="relative" style={{ width: 152, height: 152 }} data-no-dblclick-reply="true" data-sticker="custom">
+                {previewUrl ? (
+                  <img
+                    src={previewUrl}
+                    alt="Sticker"
+                    draggable={false}
+                    className="w-full h-full object-contain pointer-events-none"
+                  />
+                ) : message.attachment?.cloud === 'removed' || downloadState === 'error' ? (
+                  // Not on this device and already purged from the server (by design) -> quiet placeholder
+                  <span className="absolute inset-3 rounded-full bg-black/[0.06] dark:bg-white/[0.08] flex items-center justify-center text-[12px] text-slate-500 dark:text-slate-400 select-none">
+                    Sticker
+                  </span>
+                ) : (
+                  <span className="absolute inset-0 m-auto w-10 h-10 flex items-center justify-center rounded-full bg-black/25">
+                    <Loader2 className="w-5 h-5 text-white animate-spin" />
+                  </span>
+                )}
+                <div className={`absolute bottom-0 ${isMine ? 'right-0' : 'left-0'} pointer-events-none`}>{renderFooter(true)}</div>
+              </div>
+            )}
+            {message.attachment && isVisualMedia && !isCustomSticker && (albumList ? (
               <MediaAlbum
                 messages={albumList}
                 keyCtx={mediaKeyCtx}
@@ -1812,7 +1872,7 @@ function MessageBubbleView({
         )}
 
         {/* Footer metadata: Disappearing timer + Edited + Timestamp + Delivery State / Ticks */}
-        {!(isVisualMedia && !hasRealCaption) && renderFooter(false)}
+        {!isSticker && !(isVisualMedia && !hasRealCaption) && renderFooter(false)}
 
         {/* Aggregated emoji reactions */}
         {aggregatedReactions.length > 0 && (
@@ -1857,7 +1917,7 @@ function MessageBubbleView({
               aria-haspopup="menu"
               aria-expanded={menuOpen}
               className={`p-1 rounded-md opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity ${
-                isVisualMedia
+                isVisualMedia || isSticker
                   ? 'bg-black/35 text-white hover:bg-black/50 z-[2]'
                   : 'hover:bg-black/10 dark:hover:bg-white/10'
               }`}

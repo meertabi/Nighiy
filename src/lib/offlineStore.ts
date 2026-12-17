@@ -371,6 +371,11 @@ export async function saveCachedMessages(
     }
 
     for (const msg of msgs) {
+      // Round 39: deleted for everyone = gone from this device too (Telegram style, no tombstone kept)
+      if (msg.deletedForEveryone) {
+        store.delete(`${userId}:${msg.id}`);
+        continue;
+      }
       if (msg.expiresAt && msg.expiresAt <= nowIso) continue;
       if (msg.deliveryState === 'queued') continue;
       const sanitized = stripPlaintextFromMessage(msg);
@@ -415,6 +420,10 @@ export async function loadCachedMessages(
         continue;
       }
       if (clearedBeforeAt && row.createdAt <= clearedBeforeAt) {
+        expiredKeys.push(row.key);
+        continue;
+      }
+      if (row.envelope?.deletedForEveryone) {
         expiredKeys.push(row.key);
         continue;
       }

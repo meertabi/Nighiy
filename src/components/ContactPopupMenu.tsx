@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { viewSwap } from '../lib/motionPresets.ts';
+import { viewSwap, scrimFade } from '../lib/motionPresets.ts';
 import {
   ArrowLeft,
   Bell,
@@ -114,11 +114,9 @@ export function ContactPopupMenu({
     <AnimatePresence>
       {open && (
         <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
+          {...scrimFade(0.5)}
           transition={{ duration: 0.11 }}
-          className="fixed inset-0 z-50 bg-black/50 flex items-start justify-center sm:justify-start p-3 pt-16 sm:pl-[388px] lg:pl-[424px]"
+          className="fixed inset-0 z-50 flex items-start justify-center sm:justify-start p-3 pt-16 sm:pl-[388px] lg:pl-[424px]"
           onClick={onClose}
           role="dialog"
           aria-modal="true"

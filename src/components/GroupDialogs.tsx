@@ -21,7 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ConversationSummary, GroupInfo } from '../types/index.ts';
-import { sheetFromBottom } from '../lib/motionPresets.ts';
+import { sheetFromBottom, scrimFade } from '../lib/motionPresets.ts';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
 import { Avatar } from './Avatar.tsx';
 import { GROUP_MAX_MEMBERS } from '../lib/groupApi.ts';
@@ -98,11 +98,9 @@ function Sheet({
       {open && (
         <motion.div
           key={backKey}
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
+          {...scrimFade(0.55)}
           transition={{ duration: 0.12 }}
-          className="fixed inset-0 z-[60] bg-black/55 flex items-end sm:items-center justify-center sm:p-4"
+          className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center sm:p-4"
           onClick={onClose}
           role="dialog"
           aria-modal="true"

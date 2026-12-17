@@ -170,6 +170,8 @@ import {
   setExclusiveCatalogFromWs,
 } from '../lib/exclusiveEmojis.ts';
 import { EmojiPicker } from './EmojiPicker.tsx';
+import { StickerMaker } from './StickerMaker.tsx';
+import { buildNotoStickerText, customStickerFileName, saveMySticker, stickerAwareText } from '../lib/stickers.ts';
 import { MediaLinksDocsModal } from './MediaLinksDocsModal.tsx';
 import { MessageBubble } from './MessageBubble.tsx';
 import { ForwardMessageModal, type ForwardProgressState } from './ForwardMessageModal.tsx';
@@ -398,9 +400,14 @@ export function ChatWorkspace({
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [replyTo, setReplyTo] = useState<EncryptedMessage | null>(null);
   const [editingMsg, setEditingMsg] = useState<EncryptedMessage | null>(null);
+  const editingMsgRef = useRef<EncryptedMessage | null>(null);
+  editingMsgRef.current = editingMsg;
   const [forwardSource, setForwardSource] = useState<EncryptedMessage | null>(null);
   const [forwardProgress, setForwardProgress] = useState<ForwardProgressState | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
+  // Round 39: stickers (built-in animated packs + own stickers made from photos)
+  const [stickerMakerOpen, setStickerMakerOpen] = useState(false);
+  const [stickerRefreshKey, setStickerRefreshKey] = useState(0);
 
   const [userStorage, setUserStorage] = useState<UserStorageStatus | null>(null);
   const [uploadInfo, setUploadInfo] = useState<ResumableUploadProgress | null>(null);
@@ -528,6 +535,10 @@ export function ChatWorkspace({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  // Round 39: floating stage refs (header + composer overlay the scrolling chat)
+  const chatStageRef = useRef<HTMLDivElement | null>(null);
+  const chatTopLayerRef = useRef<HTMLDivElement | null>(null);
+  const chatBottomLayerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const typingTimeoutRef = useRef<number | null>(null);
   const shownTrustedPeersRef = useRef<Set<string>>(new Set());
@@ -1658,10 +1669,12 @@ export function ChatWorkspace({
         conversationKnown = true;
         const target = prev[idx];
         const previewText = decrypted.deletedForEveryone
-          ? 'This message was deleted'
+          ? '\u00a0'
+          : decrypted.attachment?.decryptedMeta?.sticker
+            ? 'Sticker'
           : decrypted.attachment
             ? decrypted.attachment.decryptedMeta?.fileName || decrypted.plaintext || 'Encrypted file'
-            : decrypted.plaintext || 'Encrypted message';
+            : stickerAwareText(decrypted.plaintext) || 'Encrypted message';
 
         const nextUnreadCount = target.isSelfChat
           ? 0
@@ -1729,11 +1742,13 @@ export function ChatWorkspace({
 
         const isFocused = typeof document !== 'undefined' && document.hasFocus();
         const senderName = conv?.peer.displayName || conv?.peer.username || 'New message';
-        const rawPreviewBody = decrypted.attachment
+        const rawPreviewBody = decrypted.attachment?.decryptedMeta?.sticker
+          ? 'Sticker'
+          : decrypted.attachment
           ? decrypted.attachment.decryptedMeta?.fileName ||
             decrypted.plaintext ||
             'Sent an encrypted attachment'
-          : decrypted.plaintext || 'New encrypted message';
+          : stickerAwareText(decrypted.plaintext) || 'New encrypted message';
         const previewBody = formatTextForPlainNotification(rawPreviewBody);
 
         if (!isActive || !isViewingTab || !isFocused) {
@@ -1790,76 +1805,35 @@ export function ChatWorkspace({
         void removeCachedMessage(user.id, messageId);
       }
 
-      // Update in-memory conversation cache immediately
+      // Round 39 (Telegram style): "delete for everyone" removes the message from every device as if it was
+      // never sent: out of memory, out of the offline cache, out of replies / previews. No "deleted" notice.
+      if (user?.id && scope === 'everyone') void removeCachedMessage(user.id, messageId);
+
       const cached = messagesCacheRef.current.get(conversationId);
-      if (cached) {
-        const nextCached =
-          scope === 'self'
-            ? cached.filter((m) => m.id !== messageId)
-            : cached.map((m) =>
-                m.id === messageId
-                  ? {
-                      ...m,
-                      deletedForEveryone: true,
-                      plaintext: '',
-                      ciphertext: '',
-                      iv: '',
-                      editedAt: null,
-                      attachment: null,
-                    }
-                  : m
-              );
-        messagesCacheRef.current.set(conversationId, nextCached);
-        if (user?.id && scope === 'everyone') {
-          const updatedTarget = nextCached.find((m) => m.id === messageId);
-          if (updatedTarget) void saveCachedMessages(user.id, conversationId, [updatedTarget], false);
-        }
+      if (cached && cached.some((m) => m.id === messageId)) {
+        messagesCacheRef.current.set(
+          conversationId,
+          cached.filter((m) => m.id !== messageId)
+        );
+        setCacheVersion((v) => v + 1);
       }
 
       if (conversationId === activeConvIdRef.current) {
         shouldScrollToBottomRef.current = false;
-        setMessages((prev) =>
-          scope === 'self'
-            ? prev.filter((m) => m.id !== messageId)
-            : prev.map((m) =>
-                m.id === messageId
-                  ? {
-                      ...m,
-                      deletedForEveryone: true,
-                      plaintext: '',
-                      ciphertext: '',
-                      iv: '',
-                      editedAt: null,
-                      attachment: null,
-                    }
-                  : m
-              )
-        );
+        setMessages((prev) => (prev.some((m) => m.id === messageId) ? prev.filter((m) => m.id !== messageId) : prev));
+        // A reply / edit that was being written for this message is cancelled with it.
+        setReplyTo((r) => (r && r.id === messageId ? null : r));
+        if (editingMsgRef.current?.id === messageId) {
+          setEditingMsg(null);
+          setComposerText('');
+        }
       }
 
-      // Update sidebar preview immediately, or refetch if last message was deleted for self
-      if (scope === 'everyone') {
-        setConversations((prev) =>
-          prev.map((c) =>
-            c.id === conversationId && c.lastMessage?.id === messageId
-              ? {
-                  ...c,
-                  lastMessage: {
-                    ...c.lastMessage,
-                    deletedForEveryone: true,
-                    ciphertext: '',
-                    iv: '',
-                    previewText: 'This message was deleted',
-                  },
-                }
-              : c
-          )
-        );
-      } else {
-        loadConversations();
-      }
+      // The chat list now shows the message before it (fetched from the server, which skips revoked ones),
+      // and the unread badge drops if the revoked message was unread.
+      loadConversations();
     },
-    [loadConversations]
+    [loadConversations, user?.id]
   );
 
   // Keep latest handlers in a ref so subscribeWs never unsubscribes/resubscribes on every render
@@ -2217,6 +2191,37 @@ export function ChatWorkspace({
     el.style.height = `${nextHeight}px`;
     el.style.overflowY = scrollHeight > maxHeight ? 'auto' : 'hidden';
   }, []);
+
+  // Round 39: measure the floating header / composer layers and expose their heights as CSS variables on
+  // the stage. The message list uses them as top / bottom padding, so the first and the last message can
+  // always be scrolled fully clear of the glass, while everything in between scrolls underneath it.
+  // If the composer grows (multi-line text, reply bar) while the user is at the bottom, stay pinned there.
+  useLayoutEffect(() => {
+    const stage = chatStageRef.current;
+    const top = chatTopLayerRef.current;
+    const bottom = chatBottomLayerRef.current;
+    if (!stage || !top || !bottom) return;
+    let lastTop = -1;
+    let lastBottom = -1;
+    const apply = () => {
+      const t = Math.round(top.getBoundingClientRect().height);
+      const b = Math.round(bottom.getBoundingClientRect().height);
+      if (t === lastTop && b === lastBottom) return;
+      const sc = messagesScrollRef.current;
+      const wasAtBottom = sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight < 48 : false;
+      lastTop = t;
+      lastBottom = b;
+      stage.style.setProperty('--p2p-chat-top', `${t}px`);
+      stage.style.setProperty('--p2p-chat-bottom', `${b}px`);
+      if (sc && wasAtBottom) sc.scrollTop = sc.scrollHeight;
+    };
+    apply();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(apply);
+    ro.observe(top);
+    ro.observe(bottom);
+    return () => ro.disconnect();
+  }, [activeConversation?.id, activeConversation?.isBlocked]);
 
   useLayoutEffect(() => {
     adjustComposerHeight();
@@ -3083,6 +3088,126 @@ export function ChatWorkspace({
     }
   };
 
+  // ======================= Round 39: stickers =======================
+  // Same checks as a normal send; returns the keys to encrypt with, or null (a toast explains why).
+  const prepareStickerSend = async () => {
+    if (!activeConversation || !identityKeys) return null;
+    if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      showToast("You're offline. Messages can't be sent right now.", 'error');
+      return null;
+    }
+    if (platformStatus?.maintenanceMode) {
+      showToast(platformStatus.maintenanceBanner || 'Platform is temporarily in maintenance mode.', 'error');
+      return null;
+    }
+    if (platformStatus?.messagingEnabled === false) {
+      showToast('Private messaging is currently paused by the administrator.', 'error');
+      return null;
+    }
+    if (activeConversation.isBlocked) {
+      showToast('Messaging is blocked for this conversation.', 'error');
+      return null;
+    }
+    const peerPubKey = await ensurePeerPublicKey();
+    if (!peerPubKey) {
+      showToast('Recipient has not initialized an E2EE device key yet. Ask them to sign in first.', 'error');
+      return null;
+    }
+    const keys = sendKeysFor(activeConversation.id);
+    if (!keys) {
+      showToast('Group keys are still loading on this device. Try again in a moment.', 'error');
+      return null;
+    }
+    return { convId: activeConversation.id, peerPubKey, keys };
+  };
+
+  // Built-in sticker: only the sticker id travels (E2EE inside the text). No file, no server storage.
+  const handleSendNotoSticker = async (cp: string) => {
+    const prep = await prepareStickerSend();
+    if (!prep) return;
+    const replyId = replyTo?.id || null;
+    setReplyTo(null);
+    await sendEncryptedTextPayload(prep.convId, buildNotoStickerText(cp), prep.peerPubKey, crypto.randomUUID(), replyId);
+  };
+
+  // Own sticker: normal encrypted upload marked as a sticker; the cloud copy is purged after delivery.
+  const handleSendCustomSticker = async (blob: Blob) => {
+    if (platformStatus?.attachmentsEnabled === false || platformStatus?.imageUploadsEnabled === false) {
+      showToast('Image uploads are currently disabled by the administrator.', 'error');
+      return;
+    }
+    if (uploaderRef.current) {
+      showToast('Please wait until the current upload finishes.', 'info');
+      return;
+    }
+    const prep = await prepareStickerSend();
+    if (!prep) return;
+    const file = new File([blob], customStickerFileName(blob), { type: blob.type || 'image/webp' });
+    const check = validateUploadFile(file, effectiveMaxFileSizeMb, effectiveTierLabel);
+    if (!check.valid) {
+      showToast(check.error || 'Invalid sticker.', 'error');
+      return;
+    }
+    const replyId = replyTo?.id || null;
+    setReplyTo(null);
+    setEmojiOpen(false);
+    setUploadingFileName('Sticker');
+    const uploader = new ResumableEncryptedUploader({
+      file,
+      conversationId: prep.convId,
+      caption: 'Sticker',
+      originalExt: check.ext,
+      mimeCategory: 'image',
+      replyToId: replyId,
+      myPrivateKeyJwk: prep.keys.priv,
+      myPublicKeyJwk: prep.keys.pub,
+      peerPublicKeyJwk: prep.peerPubKey,
+      onProgress: (info) => setUploadInfo(info),
+      sticker: true,
+    });
+    uploaderRef.current = uploader;
+    try {
+      const msg = await uploader.start();
+      if (msg) {
+        // Like finalizeUploadedMessage, but the composer text the user may be typing is kept.
+        const hydrated = await decryptMessageItem(msg, prep.peerPubKey);
+        if (activeConvIdRef.current === prep.convId) {
+          scrollBehaviorModeRef.current = 'smooth';
+          shouldScrollToBottomRef.current = true;
+          setMessages((prev) => {
+            if (prev.some((m) => m.id === hydrated.id)) return prev;
+            const next = [...prev, { ...hydrated, deliveryState: 'sent' as const }];
+            messagesCacheRef.current.set(prep.convId, next);
+            return next;
+          });
+        } else {
+          messagesCacheRef.current.delete(prep.convId);
+        }
+        if (realtimeTransport === 'metered') sendRealtimeEncryptedMessage(msg);
+        loadConversations();
+        refreshUserStorage();
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Sticker upload failed.', 'error');
+    } finally {
+      if (uploaderRef.current === uploader) uploaderRef.current = null;
+      setUploadInfo(null);
+      setUploadingFileName('');
+    }
+  };
+
+  const handleStickerMade = async (blob: Blob, send: boolean) => {
+    const saved = user?.id ? await saveMySticker(user.id, blob) : null;
+    if (!saved && !send) {
+      showToast('Could not save the sticker on this device.', 'error');
+      return;
+    }
+    setStickerRefreshKey((k) => k + 1);
+    setStickerMakerOpen(false);
+    if (send) await handleSendCustomSticker(blob);
+    else showToast('Sticker saved to My stickers.', 'success');
+  };
+
   const sendMessageNow = async () => {
     if (!activeConversation || !identityKeys) return;
 
@@ -3332,8 +3457,7 @@ export function ChatWorkspace({
       }
 
       if (msg.deletedForEveryone) {
-        lines.push(`[${timeStr}] ${senderLabel}: [Message deleted]`);
-        continue;
+        continue; // Round 39: revoked messages are not part of the chat any more
       }
 
       if (msg.attachment) {
@@ -4012,6 +4136,8 @@ export function ChatWorkspace({
     const nowIso = new Date().toISOString();
     return messages.filter(
       (m) =>
+        // Round 39: messages deleted for everyone are never shown (no "This message was deleted" row)
+        !m.deletedForEveryone &&
         (!m.expiresAt || m.expiresAt > nowIso) &&
         !(m.decryptionError && !m.deletedForEveryone && !m.plaintext && !m.attachment?.decryptedMeta)
     );
@@ -4031,7 +4157,7 @@ export function ChatWorkspace({
       if (!conv || !user?.id) return;
       const myId = user.id;
       const media = displayedMessages
-        .filter((m) => m.attachment && !m.deletedForEveryone)
+        .filter((m) => m.attachment && !m.deletedForEveryone && !m.attachment.decryptedMeta?.sticker)
         .map((m) => {
           const att = m.attachment!;
           const meta = att.decryptedMeta;
@@ -4274,7 +4400,7 @@ export function ChatWorkspace({
 
   const msgMap = useMemo(() => {
     const map = new Map<string, EncryptedMessage>();
-    for (const m of messages) map.set(m.id, m);
+    for (const m of messages) if (!m.deletedForEveryone) map.set(m.id, m);
     return map;
   }, [messages]);
 
@@ -4408,7 +4534,7 @@ export function ChatWorkspace({
                     typing...
                   </span>
                 ) : conv.lastMessage?.deletedForEveryone ? (
-                  <span className="italic">This message was deleted</span>
+                  <span>&nbsp;</span>
                 ) : conv.lastMessage ? (
                   <>
                     {showLastTicks && (
@@ -4433,7 +4559,7 @@ export function ChatWorkspace({
                         </span>
                       )}
                       <RichEmojiText
-                        text={stripForwardMark(conv.lastMessage.previewText) || 'Encrypted message'}
+                        text={stickerAwareText(stripForwardMark(conv.lastMessage.previewText)) || 'Encrypted message'}
                         size="sm"
                         plainLinks
                       />
@@ -5628,10 +5754,16 @@ export function ChatWorkspace({
           )
         ) : (
           <>
+            {/* Round 39: floating chat stage. The messages fill the WHOLE panel and scroll underneath the
+                header and the composer (Telegram style): every empty gap around the floating pills shows the
+                chat, and the pills themselves are frosted glass. The two layers are measured with a
+                ResizeObserver -> CSS variables, so the list always has exactly enough top / bottom room. */}
+            <div ref={chatStageRef} className="relative flex-1 min-h-0" data-chat-stage="true">
+            <div ref={chatTopLayerRef} className="p2p-float-layer absolute inset-x-0 top-0 z-20">
             {/* Floating Chat Header: no outer bar background; the back button, profile pill and
                 round buttons keep their own glass and float over the chat wallpaper */}
-            <header className="bg-transparent px-2.5 sm:px-4 pb-2.5 pt-[max(0.6rem,env(safe-area-inset-top))] flex items-center justify-between gap-2 shrink-0 z-20">
-              <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
+            <header className="p2p-float-pass bg-transparent px-2.5 sm:px-4 pb-2.5 pt-[max(0.6rem,env(safe-area-inset-top))] flex items-center justify-between gap-2">
+              <div className="p2p-float-pass flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
                 <button
                   type="button"
                   onClick={() =>
@@ -5741,7 +5873,7 @@ export function ChatWorkspace({
                 </button>
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0 relative">
+              <div className="p2p-float-pass flex items-center gap-1.5 shrink-0 relative">
                 {!activeConversation.isSelfChat && !activeIsGroup &&
                   (activeConversation.peer.id === 'companion-miko-001' ||
                   activeConversation.peer.username === 'miko' ? (
@@ -6072,21 +6204,9 @@ export function ChatWorkspace({
               </div>
             )}
 
-            {/* E2EE Encryption Notice Banner */}
-            <div className="px-4 py-2 flex justify-center">
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white/85 dark:bg-[#182229]/90 border border-slate-200/80 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300 shadow-2xs text-center">
-                <Lock className="w-3 h-3 text-[#00A884] shrink-0" />
-                {activeConversation.isSelfChat
-                  ? 'Saved Messages — end-to-end encrypted with your personal account key.'
-                  : activeIsGroup
-                    ? 'Messages and files are end-to-end encrypted. Only members of this group can read them.'
-                    : `Messages and files are end-to-end encrypted. Only you and @${activeConversation.peer.username} can read them.`}
-              </div>
-            </div>
-
             {/* 1-Week Verified Active User Popup */}
             {trustedPopupPeer && (
-              <div className="px-4 pb-1.5 flex justify-center">
+              <div className="p2p-float-pass px-4 pb-1.5 flex justify-center">
                 <div
                   role="status"
                   className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/90 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-900 dark:text-emerald-100 shadow-sm max-w-md"
@@ -6108,10 +6228,13 @@ export function ChatWorkspace({
               </div>
             )}
 
-            {/* Messages Scroll Area */}
+            </div>
+
+            {/* Messages Scroll Area (fills the stage; scrolls under the floating header + composer) */}
             <div
               ref={messagesScrollRef}
-              className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 sm:px-6 py-3 p2p-scroll"
+              data-chat-scroll="true"
+              className="absolute inset-0 z-0 overflow-y-auto overflow-x-hidden px-3 sm:px-6 p2p-scroll p2p-chat-scroll"
             >
               {hasMoreOlder && !msgSearchQuery && (
                 <div className="flex justify-center pb-3">
@@ -6290,7 +6413,7 @@ export function ChatWorkspace({
                           open: true,
                           title: 'Delete message for everyone?',
                           description:
-                            'This permanently deletes the message and any encrypted attachment for both participants in this conversation.',
+                            'The message and any attachment will be removed from every device in this chat, as if it was never sent.',
                           confirmLabel: 'Delete for everyone',
                           destructive: true,
                           onConfirm: async () => {
@@ -6331,9 +6454,10 @@ export function ChatWorkspace({
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Composer Area */}
+            {/* Composer Area (floating layer at the bottom of the stage) */}
+            <div ref={chatBottomLayerRef} className="p2p-float-layer absolute inset-x-0 bottom-0 z-20">
             {activeConversation.isBlocked ? (
-              <div className="bg-transparent px-2.5 sm:px-3 pt-1 pb-[max(0.625rem,env(safe-area-inset-bottom))] shrink-0">
+              <div className="p2p-float-pass bg-transparent px-2.5 sm:px-3 pt-1 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
                 <div className="px-4 py-3 rounded-2xl ios-glass-pill flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
                     <ShieldAlert className="w-4 h-4 text-red-500 shrink-0" />
@@ -6351,7 +6475,7 @@ export function ChatWorkspace({
             ) : (
               <div
                 data-buddy-composer-bar="true"
-                className="relative bg-transparent p-2.5 sm:p-3 pb-[max(0.625rem,env(safe-area-inset-bottom))] shrink-0"
+                className="p2p-float-pass relative bg-transparent p-2.5 sm:p-3 pb-[max(0.625rem,env(safe-area-inset-bottom))]"
               >
                 {/* Emoji Picker Popover */}
                 {emojiOpen && (
@@ -6373,9 +6497,25 @@ export function ChatWorkspace({
                         }
                       }}
                       onClose={() => setEmojiOpen(false)}
+                      stickers={
+                        user?.id
+                          ? {
+                              userId: user.id,
+                              refreshKey: stickerRefreshKey,
+                              onSendNoto: (cp) => void handleSendNotoSticker(cp),
+                              onSendCustom: (blob) => void handleSendCustomSticker(blob),
+                              onCreate: () => setStickerMakerOpen(true),
+                            }
+                          : undefined
+                      }
                     />
                   </div>
                 )}
+                <StickerMaker
+                  open={stickerMakerOpen}
+                  onClose={() => setStickerMakerOpen(false)}
+                  onDone={handleStickerMade}
+                />
 
                 {/* Inline preview when composing with P2P Exclusives */}
                 {containsExclusiveShortcode(composerText) && (
@@ -6399,9 +6539,11 @@ export function ChatWorkspace({
                           <p className="text-slate-600 dark:text-slate-300 truncate">
                             {replyTo.deletedForEveryone
                               ? 'This message was deleted'
+                              : replyTo.attachment?.decryptedMeta?.sticker
+                                ? 'Sticker'
                               : replyTo.attachment
                                 ? replyTo.attachment.decryptedMeta?.fileName || 'Attachment'
-                                : <RichEmojiText text={replyTo.plaintext || 'Message'} size="sm" plainLinks />}
+                                : <RichEmojiText text={stickerAwareText(replyTo.plaintext) || 'Message'} size="sm" plainLinks />}
                           </p>
                         </div>
                         <button
@@ -6653,6 +6795,8 @@ export function ChatWorkspace({
                 )}
               </div>
             )}
+            </div>
+            </div>
           </>
         )}
       </main>

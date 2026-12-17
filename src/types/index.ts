@@ -70,6 +70,8 @@ export interface EncryptedAttachmentMeta {
   thumb?: string;
   /** Round 37: random id shared by photos / videos sent together (drawn as one album). */
   album?: string;
+  /** Round 39: sticker made from a photo (transparent WebP/PNG, shown without a bubble). */
+  sticker?: boolean;
 }
 
 export interface ChatAttachment {

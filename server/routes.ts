@@ -6,6 +6,11 @@ import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import express from 'express';
 import multer from 'multer';
 import { AVATARS_DIR, UPLOADS_DIR, db } from './db.ts';
+import { isKnownNotoSticker, notoLottieCdnUrl } from '../src/lib/stickerCatalog.ts';
+
+// Round 39: in-memory cache for the built-in sticker animations (allow-listed ids only)
+const notoStickerCache = new Map<string, string>();
+const notoStickerInflight = new Map<string, Promise<string | null>>();
 import {
   deleteFileVersionFromB2,
   downloadFileFromB2ById,
@@ -727,6 +732,58 @@ export function createApiRouter(): express.Router {
   // Public health endpoint (must respond immediately for Cloud Run / startup probes)
   router.get('/health', (_req, res) => {
     res.json({ ok: true, service: 'p2p chats', timestamp: new Date().toISOString() });
+  });
+
+  // Round 39: built-in animated stickers (Google Noto, CC BY 4.0). Public, read-only, strict allow-list:
+  // only the exact sticker ids shipped in src/lib/stickerCatalog.ts are proxied (never an open proxy), so
+  // receivers fetch the animation from us instead of a third party. Kept in memory (~72 small JSON files).
+  router.get('/stickers/noto/:file', async (req, res) => {
+    const m = /^([0-9a-f_]{2,40})\.json$/.exec(String(req.params.file || ''));
+    const cp = m ? m[1] : '';
+    if (!isKnownNotoSticker(cp)) {
+      res.status(404).json({ error: 'Unknown sticker.' });
+      return;
+    }
+    const send = (body: string) => {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(body);
+    };
+    const hit = notoStickerCache.get(cp);
+    if (hit) {
+      send(hit);
+      return;
+    }
+    try {
+      let job = notoStickerInflight.get(cp);
+      if (!job) {
+        job = (async () => {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 12_000);
+          try {
+            const r = await fetch(notoLottieCdnUrl(cp), { signal: ctrl.signal });
+            if (!r.ok) return null;
+            const text = await r.text();
+            if (text.length < 50 || text.length > 600_000) return null;
+            JSON.parse(text); // must be valid JSON
+            notoStickerCache.set(cp, text);
+            return text;
+          } finally {
+            clearTimeout(timer);
+          }
+        })().finally(() => notoStickerInflight.delete(cp));
+        notoStickerInflight.set(cp, job);
+      }
+      const body = await job;
+      if (!body) {
+        res.status(502).json({ error: 'Sticker temporarily unavailable.' });
+        return;
+      }
+      send(body);
+    } catch {
+      res.status(502).json({ error: 'Sticker temporarily unavailable.' });
+    }
   });
 
   // Explicit HTTP 404 block on /api/admin/* (admin console lives strictly at /khuljasimsim)
@@ -2949,6 +3006,8 @@ export function createApiRouter(): express.Router {
           }[];
 
           const visibleRecent = recentMsgs.filter((m) => {
+            // Round 39: a message deleted for everyone is gone as if never sent (no "deleted" preview)
+            if (m.deleted_for_everyone) return false;
             try {
               const deletedBy: string[] = JSON.parse(m.deleted_by_users_json || '[]');
               return !Array.isArray(deletedBy) || !deletedBy.includes(req.userId!);
@@ -4293,6 +4352,16 @@ export function createApiRouter(): express.Router {
     }
 
     if (scope === 'everyone') {
+      // Round 39 (Telegram style "revoke"): no time limit. In a 1:1 chat either participant may revoke
+      // any message (like Telegram private chats); in a group only the sender or a group admin may.
+      if (
+        msg.sender_id !== req.userId! &&
+        isGroupConversation(msg.conversation_id) &&
+        !getGroupMeta(msg.conversation_id)?.admins.includes(req.userId!)
+      ) {
+        res.status(403).json({ error: 'Only the sender or a group admin can delete this message for everyone.' });
+        return;
+      }
       const att = db
         .prepare('SELECT id, storage_path, b2_file_id, b2_file_name FROM attachments WHERE message_id = ?')
         .get(msg.id) as AttachmentCleanupRef | undefined;
@@ -4301,9 +4370,16 @@ export function createApiRouter(): express.Router {
         db.prepare('DELETE FROM attachments WHERE id = ?').run(att.id);
       }
 
+      // The row stays only as a content-free marker (no text, no file, no reactions) so devices that were
+      // offline learn to drop their cached copy on the next sync. Clients never render it.
       db.prepare(
         "UPDATE messages SET deleted_for_everyone = 1, ciphertext = '', iv = '', recovery_ciphertext = NULL, edited_at = NULL WHERE id = ?"
       ).run(msg.id);
+      try {
+        db.prepare('DELETE FROM message_reactions WHERE message_id = ?').run(msg.id);
+      } catch {
+        // reactions table is optional on very old databases
+      }
       void persistMessageToCloud(msg.id).catch(() => {});
 
       const members = db

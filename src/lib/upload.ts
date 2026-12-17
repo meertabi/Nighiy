@@ -50,6 +50,8 @@ export interface ResumableUploadParams {
   onProgress: (info: ResumableUploadProgress) => void;
   /** Round 37: photos / videos picked together share this id (inside the E2EE meta) -> one album. */
   albumId?: string;
+  /** Round 39: a sticker made from a photo (drawn without a bubble; flag travels inside the E2EE meta). */
+  sticker?: boolean;
 }
 
 export class ResumableEncryptedUploader {
@@ -161,6 +163,7 @@ export class ResumableEncryptedUploader {
           ext: this.params.originalExt,
           ...mediaInfo,
           ...(this.params.albumId ? { album: this.params.albumId } : {}),
+          ...(this.params.sticker ? { sticker: true } : {}),
         });
 
         const { encryptedMeta, encryptedMetaIv } = await encryptAttachmentMetadata(

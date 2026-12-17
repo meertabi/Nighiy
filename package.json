@@ -37,6 +37,7 @@
     "express": "^4.21.2",
     "firebase-admin": "^14.5.1",
     "jszip": "^3.10.2",
+    "lottie-web": "^5.13.0",
     "multer": "^2.5.0",
     "pg": "^8.23.1",
     "web-push": "^4.0.0",

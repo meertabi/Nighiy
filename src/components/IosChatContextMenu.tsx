@@ -1,5 +1,7 @@
 import React, { useEffect } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { scrimFade } from '../lib/motionPresets.ts';
+import { stickerAwareText } from '../lib/stickers.ts';
 import {
   Archive,
   ArchiveRestore,
@@ -72,26 +74,24 @@ export function IosChatContextMenu({
     <AnimatePresence>
       {conversation && (
         <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
+          {...scrimFade(0.55)}
           transition={{ duration: 0.1 }}
           onClick={onClose}
           role="dialog"
           aria-modal="true"
           aria-label="Conversation quick actions"
-          className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
         >
           <motion.div
-            initial={{ scale: 0.96, opacity: 0, y: 6 }}
-            animate={{ scale: 1, opacity: 1, y: 0 }}
-            exit={{ scale: 0.97, opacity: 0, y: 4 }}
+            initial={{ scale: 0.94, y: 8 }}
+            animate={{ scale: 1, y: 0 }}
+            exit={{ scale: 0.96, y: 6 }}
             transition={{ duration: 0.11, ease: [0.22, 1, 0.36, 1] }}
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-[300px] space-y-2.5"
           >
             {/* Compact Highlighted Chat Row Preview */}
-            <div className="p-3 rounded-2xl ios-glass-sheet flex items-center gap-3">
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.11 }} className="p-3 rounded-2xl ios-glass-sheet flex items-center gap-3">
               {conversation.isSelfChat ? (
                 <div className="w-10 h-10 rounded-full bg-[#21C063] text-white flex items-center justify-center shrink-0">
                   <Bookmark className="w-5 h-5" />
@@ -130,18 +130,18 @@ export function IosChatContextMenu({
                   {conversation.isLocked
                     ? 'Locked chat'
                     : conversation.lastMessage?.deletedForEveryone
-                      ? 'This message was deleted'
+                      ? '\u00a0'
                       : conversation.lastMessage?.previewText
-                        ? formatLinkDisplayText(stripForwardMark(conversation.lastMessage.previewText))
+                        ? formatLinkDisplayText(stickerAwareText(stripForwardMark(conversation.lastMessage.previewText)))
                         : conversation.isSelfChat
                           ? 'Saved notes & encrypted files'
                           : `@${conversation.peer.username}`}
                 </p>
               </div>
-            </div>
+            </motion.div>
 
             {/* Frosted Action Menu */}
-            <div className="rounded-2xl ios-glass-sheet overflow-hidden divide-y divide-black/[0.06] dark:divide-white/[0.08] text-slate-900 dark:text-white">
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.11 }} className="rounded-2xl ios-glass-sheet overflow-hidden divide-y divide-black/[0.06] dark:divide-white/[0.08] text-slate-900 dark:text-white">
               <button
                 type="button"
                 onClick={() => {
@@ -277,7 +277,7 @@ export function IosChatContextMenu({
                 <span>Delete chat</span>
                 <Trash2 className="w-4 h-4" />
               </button>
-            </div>
+            </motion.div>
           </motion.div>
         </motion.div>
       )}
