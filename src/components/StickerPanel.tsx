@@ -98,7 +98,7 @@ export function StickerPanel({
   onSendNoto: (cp: string) => void;
   onSendCustom: (blob: Blob) => void;
   onCreate: () => void;
-  /** Round 40: packs imported by asking Miko ("/addpack <link>") or (R42) by tapping a sticker. */
+  /** Round 40: packs imported by asking Miko ("/add stickers <link>") or (R42) by tapping a sticker. */
   onSendPack?: (packId: string, index: number, fmt: PackStickerFormat, emoji: string) => void;
 }) {
   const [mine, setMine] = useState<MySticker[]>([]);

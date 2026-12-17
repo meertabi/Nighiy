@@ -1818,7 +1818,7 @@ function MessageBubbleView({
                     : undefined
                 }
               >
-                {customPackRef && (customPackRef.fmt === 'tgs' || customPackRef.fmt === 'webm') ? (
+                {customPackRef && (customPackRef.fmt === 'tgs' || customPackRef.fmt === 'webm' || customPackRef.fmt === 'gif') ? (
                   <PackSticker
                     packId={customPackRef.packId}
                     index={customPackRef.index}

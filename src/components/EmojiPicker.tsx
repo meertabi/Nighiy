@@ -128,8 +128,25 @@ function applyTone(base: string, tone: number): string {
 type Support = { maxVer: number; flags: boolean };
 let supportMemo: Support | null = null;
 
+/**
+ * Round 43: everywhere except Apple devices the app ships its own Apple-style emoji font
+ * (src/appleEmoji.css: macOS 26 glyphs, Emoji 17), so every emoji in the list can be drawn and nothing
+ * has to be hidden. Apple devices use their built-in font, which may be older (e.g. an old iPhone),
+ * so the canvas test below still runs there.
+ */
+function usesBundledAppleEmoji(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const touchMac = /Macintosh/.test(ua) && (navigator.maxTouchPoints || 0) > 1;
+  return !(/iPhone|iPad|iPod|Macintosh|Mac OS X/.test(ua) || touchMac);
+}
+
 function detectSupport(cats: EmojiCategoryData[]): Support {
   if (supportMemo) return supportMemo;
+  if (usesBundledAppleEmoji()) {
+    supportMemo = { maxVer: 999, flags: true };
+    return supportMemo;
+  }
   const uaKey = typeof navigator !== 'undefined' ? navigator.userAgent : '';
   try {
     const cached = JSON.parse(localStorage.getItem(SUPPORT_KEY) || 'null');
@@ -147,7 +164,7 @@ function detectSupport(cats: EmojiCategoryData[]): Support {
     canvas.height = 32;
     const ctx = canvas.getContext('2d', { willReadFrequently: true } as CanvasRenderingContext2DSettings);
     if (ctx) {
-      ctx.font = '24px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji","Segoe UI Symbol",sans-serif';
+      ctx.font = '24px "Apple Color Emoji","P2P Apple Emoji","Segoe UI Emoji","Noto Color Emoji","Segoe UI Symbol",sans-serif';
       ctx.textBaseline = 'top';
       const refW = ctx.measureText('😀').width || 24;
       // An emoji the font can draw is ONE coloured glyph; a missing one is a black box / letters,

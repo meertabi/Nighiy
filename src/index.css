@@ -3,8 +3,10 @@
 
 @layer base {
   :root {
-    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-    --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
+    /* Round 43: 'P2P Apple Emoji' (src/appleEmoji.css) only covers emoji code points, so ordinary text
+       still uses the text fonts while every emoji is drawn in the Apple style on all platforms. */
+    --font-display: 'P2P Apple Emoji', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-sans: 'P2P Apple Emoji', 'DM Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   }
 
@@ -1190,7 +1192,7 @@ html.p2p-media-focus #root {
   border-radius: 12px;
   font-size: 28px;
   line-height: 1;
-  font-family: 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Segoe UI Symbol', sans-serif;
+  font-family: 'P2P Apple Emoji', 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Segoe UI Symbol', sans-serif;
   -webkit-tap-highlight-color: transparent;
   transition: transform 0.12s ease, background-color 0.12s ease;
 }

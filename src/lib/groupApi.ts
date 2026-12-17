@@ -57,16 +57,22 @@ export async function createGroup(me: MyKeys, name: string, memberIds: string[])
   return res.conversationId;
 }
 
+/** Round 43: who actually got in, plus the group's welcome text (admins see it; '' = none). */
+export interface AddMembersResult {
+  added: { id: string; username: string }[];
+  welcome: string;
+}
+
 export async function addGroupMembers(
   me: MyKeys,
   conversationId: string,
   userIds: string[],
   opts: { fromRequests?: boolean } = {}
-): Promise<void> {
+): Promise<AddMembersResult> {
   const current = await fetchGroup(conversationId, me);
   const existing = current.members.map((m) => m.id);
   const add = [...new Set(userIds)].filter((id) => !existing.includes(id));
-  if (add.length === 0) return;
+  if (add.length === 0) return { added: [], welcome: '' };
   if (existing.length + add.length > GROUP_MAX_MEMBERS) {
     throw new Error(`A group can have at most ${GROUP_MAX_MEMBERS} members.`);
   }
@@ -77,7 +83,27 @@ export async function addGroupMembers(
     method: 'POST',
     body: JSON.stringify({ userIds: add, keyBundle, fromRequests: opts.fromRequests === true }),
   });
-  await fetchGroup(conversationId, me).catch(() => {});
+  // Refresh = unwrap the new key generation, so a welcome sent right after is readable by the newcomers.
+  const after = await fetchGroup(conversationId, me).catch(() => null);
+  const src = after || current;
+  const added = add
+    .map((id) => (after?.members || []).find((m) => m.id === id))
+    .filter((m): m is GroupInfo['members'][number] => Boolean(m))
+    .map((m) => ({ id: m.id, username: m.username }));
+  return { added, welcome: after ? (src.welcome || '').trim() : '' };
+}
+
+/** Round 43: admins set the welcome message ('' turns it off). */
+export async function setGroupWelcome(conversationId: string, welcome: string): Promise<void> {
+  await apiRequest(`/groups/${conversationId}`, { method: 'PATCH', body: JSON.stringify({ welcome }) });
+}
+
+/** Round 43: "{user}" in the text becomes the @mention(s); otherwise the mentions go first ("@sara Welcome!"). */
+export function buildWelcomeText(welcome: string, usernames: string[]): string {
+  const w = welcome.trim();
+  if (!w || usernames.length === 0) return '';
+  const tags = usernames.map((u) => `@${u}`).join(' ');
+  return /\{user\}/i.test(w) ? w.replace(/\{user\}/gi, tags) : `${tags} ${w}`;
 }
 
 /** Remove someone (admin) or leave the group (targetId = me). */
@@ -137,9 +163,9 @@ export async function declineJoinRequest(conversationId: string, userId: string)
 }
 
 /** Let waiting people in: one new key generation wrapped for everyone (same as Add people). */
-export async function approveJoinRequests(me: MyKeys, conversationId: string, userIds: string[]): Promise<void> {
-  if (userIds.length === 0) return;
-  await addGroupMembers(me, conversationId, userIds, { fromRequests: true });
+export async function approveJoinRequests(me: MyKeys, conversationId: string, userIds: string[]): Promise<AddMembersResult> {
+  if (userIds.length === 0) return { added: [], welcome: '' };
+  return addGroupMembers(me, conversationId, userIds, { fromRequests: true });
 }
 
 export interface InvitePreview {

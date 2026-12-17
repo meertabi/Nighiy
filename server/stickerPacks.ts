@@ -6,6 +6,8 @@
  *    (official Bot API getStickerSet + getFile; needs the TELEGRAM_BOT_TOKEN server secret).
  *    Formats: static .webp, animated .tgs (gzipped Lottie), video .webm.
  *  - getstickerpack.com/stickers/<slug> (public page; images on s3.getstickerpack.com).
+ *    Static packs are .png / .webp, animated packs (R43) are .gif (512 px, 1-4 MB each): the sticker
+ *    grid gets a small still PNG of the first frame (gifThumb.ts), chats get the full animation.
  *
  * Nothing is stored on disk or in the database. Pack metadata and files are kept in small in-memory
  * LRU caches and re-fetched from the source on a miss, so there is no storage cost or risk.
@@ -14,7 +16,9 @@
  * hosts are ever contacted (no SSRF). The bot token never leaves the server.
  */
 
-export type StickerFormat = 'webp' | 'png' | 'tgs' | 'webm';
+import { gifFirstFramePng, isGif } from './gifThumb.ts';
+
+export type StickerFormat = 'webp' | 'png' | 'tgs' | 'webm' | 'gif';
 
 export interface PackSticker {
   fmt: StickerFormat;
@@ -56,6 +60,8 @@ const META_TTL_MS = 6 * 60 * 60 * 1000;
 const META_MAX = 300;
 const FILE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const FILE_MAX_BYTES = 1024 * 1024;
+/** Round 43: animated getstickerpack stickers are 512 px GIFs (seen up to ~4 MB). */
+const GIF_MAX_BYTES = 8 * 1024 * 1024;
 const TG_PATH_TTL_MS = 50 * 60 * 1000;
 
 const PACK_ID_RE = /^(tg\.[A-Za-z0-9_]{1,64}|gsp\.[a-z0-9][a-z0-9-]{0,99})$/;
@@ -86,10 +92,10 @@ function tgToken(): string {
   return t;
 }
 
-async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Response> {
+async function fetchWithTimeout(url: string, init?: RequestInit, timeoutMs = FETCH_TIMEOUT_MS): Promise<Response> {
   // The deadline also covers reading the body (arrayBuffer/json/text), not only the headers, so a
   // stalled upstream socket can never leave a request (or a shared in-flight job) hanging.
-  return fetch(url, { ...init, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), redirect: 'follow' });
+  return fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs), redirect: 'follow' });
 }
 
 async function readLimited(res: Response, max: number): Promise<Buffer> {
@@ -156,17 +162,28 @@ function decodeHtml(s: string): string {
     .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)));
 }
 
-function gspImageUrl(slug: string, n: number, ext: 'png' | 'webp' = 'png'): string {
+type GspExt = 'png' | 'webp' | 'gif';
+const GSP_EXTS: GspExt[] = ['png', 'webp', 'gif'];
+
+function gspImageUrl(slug: string, n: number, ext: GspExt = 'png'): string {
   return `https://s3.getstickerpack.com/storage/uploads/sticker-pack/${slug}/sticker_${n}.${ext}`;
 }
 
-async function gspImageExists(slug: string, n: number): Promise<boolean> {
+async function gspImageExists(slug: string, n: number, ext: GspExt = 'png'): Promise<boolean> {
   try {
-    const res = await fetchWithTimeout(gspImageUrl(slug, n), { method: 'HEAD' });
+    const res = await fetchWithTimeout(gspImageUrl(slug, n, ext), { method: 'HEAD' });
     return res.ok && (res.headers.get('content-type') || '').startsWith('image/');
   } catch {
     return false;
   }
+}
+
+/** Round 43: static packs store sticker_N.png (or .webp), animated packs sticker_N.gif. */
+async function gspDetectExt(slug: string, n: number): Promise<GspExt | null> {
+  for (const ext of GSP_EXTS) {
+    if (await gspImageExists(slug, n, ext)) return ext;
+  }
+  return null;
 }
 
 /**
@@ -175,14 +192,23 @@ async function gspImageExists(slug: string, n: number): Promise<boolean> {
  * first gap (probed in small parallel batches, max MAX_STICKERS).
  */
 async function probeGetStickerPack(slug: string, id: string): Promise<PackMeta> {
-  if (!(await gspImageExists(slug, 1))) throw new StickerPackError('That sticker pack was not found.', 404);
+  const ext = await gspDetectExt(slug, 1);
+  if (!ext) throw new StickerPackError('That sticker pack was not found.', 404);
+  const exts: GspExt[] = [ext];
   let count = 1;
   const BATCH = 10;
   outer: for (let start = 2; start <= MAX_STICKERS; start += BATCH) {
     const nums = Array.from({ length: Math.min(BATCH, MAX_STICKERS - start + 1) }, (_v, k) => start + k);
-    const found = await Promise.all(nums.map((n) => gspImageExists(slug, n)));
+    const found = await Promise.all(nums.map((n) => gspImageExists(slug, n, ext)));
     for (let k = 0; k < nums.length; k++) {
-      if (!found[k]) break outer;
+      if (!found[k]) {
+        // A pack that mixes formats is rare; check the other formats once before calling it the end.
+        const other = await gspDetectExt(slug, nums[k]);
+        if (!other) break outer;
+        exts[nums[k] - 1] = other;
+      } else {
+        exts[nums[k] - 1] = ext;
+      }
       count = nums[k];
     }
   }
@@ -196,7 +222,10 @@ async function probeGetStickerPack(slug: string, id: string): Promise<PackMeta> 
     id,
     title: (title || slug).slice(0, 80),
     source: 'getstickerpack',
-    stickers: Array.from({ length: count }, (_v, k) => ({ fmt: 'png' as const, emoji: '⭐', url: gspImageUrl(slug, k + 1) })),
+    stickers: Array.from({ length: count }, (_v, k) => {
+      const e = exts[k] || ext;
+      return { fmt: e as StickerFormat, emoji: '⭐', url: gspImageUrl(slug, k + 1, e) };
+    }),
   };
 }
 
@@ -214,7 +243,7 @@ async function resolveGetStickerPack(slug: string, id: string): Promise<PackMeta
   const html = (await readLimited(res, 3 * 1024 * 1024)).toString('utf8');
   const esc = slug.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
   const re = new RegExp(
-    `https://s3\\.getstickerpack\\.com/storage/uploads/sticker-pack/${esc}/sticker_(\\d{1,3})\\.(png|webp)`,
+    `https://s3\\.getstickerpack\\.com/storage/uploads/sticker-pack/${esc}/sticker_(\\d{1,3})\\.(png|webp|gif)`,
     'g'
   );
   const seen = new Map<number, PackSticker>();
@@ -222,7 +251,7 @@ async function resolveGetStickerPack(slug: string, id: string): Promise<PackMeta
     const n = Number(m[1]);
     if (seen.has(n)) continue;
     seen.set(n, {
-      fmt: m[2] === 'webp' ? 'webp' : 'png',
+      fmt: m[2] === 'webp' ? 'webp' : m[2] === 'gif' ? 'gif' : 'png',
       emoji: '⭐',
       url: `https://s3.getstickerpack.com/storage/uploads/sticker-pack/${slug}/sticker_${n}.${m[2]}`,
     });
@@ -287,6 +316,7 @@ const MIME: Record<StickerFormat, string> = {
   png: 'image/png',
   tgs: 'application/x-tgsticker',
   webm: 'video/webm',
+  gif: 'image/gif',
 };
 
 async function tgDownload(fileId: string): Promise<Buffer> {
@@ -314,6 +344,7 @@ function sniffOk(buf: Buffer, fmt: StickerFormat): boolean {
   if (fmt === 'png') return buf[0] === 0x89 && buf.toString('ascii', 1, 4) === 'PNG';
   if (fmt === 'tgs') return buf[0] === 0x1f && buf[1] === 0x8b; // gzip
   if (fmt === 'webm') return buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3; // EBML
+  if (fmt === 'gif') return isGif(buf);
   return false;
 }
 
@@ -327,7 +358,8 @@ export async function getPackStickerFile(
   if (!Number.isInteger(index) || index < 0 || index >= meta.stickers.length) {
     throw new StickerPackError('Sticker not found.', 404);
   }
-  const key = `${id}/${index}${thumb && meta.source === 'telegram' ? 't' : ''}`;
+  const gifThumb = thumb && meta.source === 'getstickerpack' && meta.stickers[index]?.fmt === 'gif';
+  const key = `${id}/${index}${(thumb && meta.source === 'telegram') || gifThumb ? 't' : ''}`;
   const hit = fileCache.get(key);
   if (hit) {
     fileCache.delete(key);
@@ -356,16 +388,33 @@ export async function getPackStickerFile(
       // The site's resized thumbnails are JPEG on a dark background, so the original (transparent) PNG is used.
       const url = String(s.url || '');
       if (!url.startsWith('https://s3.getstickerpack.com/')) throw new StickerPackError('Sticker file is not available.', 502);
-      const res = await fetchWithTimeout(url, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; P2PChatsStickerImport/1.0)' },
-      });
+      // R43: animated GIFs are 1.5-4 MB, so they get a longer deadline than the small PNG/WebP files.
+      const res = await fetchWithTimeout(
+        url,
+        { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; P2PChatsStickerImport/1.0)' } },
+        s.fmt === 'gif' ? 30_000 : FETCH_TIMEOUT_MS
+      );
       if (!res.ok) throw new StickerPackError('Sticker file is not available.', 502);
-      const buf = await readLimited(res, FILE_MAX_BYTES);
+      const buf = await readLimited(res, s.fmt === 'gif' ? GIF_MAX_BYTES : FILE_MAX_BYTES);
       const isPng = buf[0] === 0x89 && buf.toString('ascii', 1, 4) === 'PNG';
       const isWebp = buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP';
       const isJpeg = buf[0] === 0xff && buf[1] === 0xd8;
-      if (!isPng && !isWebp && !isJpeg) throw new StickerPackError('Sticker file is not valid.', 502);
-      out = { buf, type: isPng ? 'image/png' : isWebp ? 'image/webp' : 'image/jpeg' };
+      if (isGif(buf)) {
+        if (gifThumb) {
+          let png: Buffer;
+          try {
+            png = gifFirstFramePng(buf, 192);
+          } catch {
+            throw new StickerPackError('Sticker preview is not available.', 502);
+          }
+          out = { buf: png, type: 'image/png' };
+        } else {
+          out = { buf, type: 'image/gif' };
+        }
+      } else {
+        if (!isPng && !isWebp && !isJpeg) throw new StickerPackError('Sticker file is not valid.', 502);
+        out = { buf, type: isPng ? 'image/png' : isWebp ? 'image/webp' : 'image/jpeg' };
+      }
     }
     fileCache.set(key, out);
     fileCacheBytes += out.buf.length;
@@ -398,22 +447,40 @@ function encodeTag(id: string): string {
   return `${TAG_START}${out}${TAG_END}`;
 }
 
+/**
+ * Round 43: Miko's slash commands. The same list is shown in the app when the user types "/" in the
+ * Miko chat (src/lib/mikoCommands.ts). "/add stickers" is the main name; the older "/add pack",
+ * "/addpack", "/removepack" ... spellings keep working.
+ */
+const HELP_RE = /^\/(help|commands|start|menu)(?:@\w+)?\s*$/i;
+const REMOVE_RE = /^\/(remove\s*stickers?|removestickers?|remove\s*pack|removepack|delpack|deletepack|delete\s*stickers?)\b/i;
+
 export function isStickerCommand(text: string): boolean {
   const t = (text || '').trim();
-  return /^\/(add\s*pack|addpack|add\s*stickers?|addsticker|stickers?|packs?|remove\s*pack|removepack|delpack|deletepack)\b/i.test(t);
+  if (HELP_RE.test(t)) return true;
+  return /^\/(add\s*pack|addpack|add\s*stickers?|addstickers?|stickers?|packs?|remove\s*stickers?|removestickers?|delete\s*stickers?|remove\s*pack|removepack|delpack|deletepack)\b/i.test(t);
 }
+
+const COMMANDS_HELP =
+  'Here is what you can type to me ✨\n\n' +
+  '• /add stickers <link> - add a sticker pack (Telegram or getstickerpack.com, animated packs too)\n' +
+  '• /remove stickers <link> - remove a sticker pack\n' +
+  '• /stickers - how sticker packs work\n' +
+  '• /help - this list\n\n' +
+  'Tip: type / to see these commands, or just chat with me normally ♡';
 
 /** Returns Miko's reply text for a sticker command (with the invisible add/remove tag), never throws. */
 export async function handleStickerCommand(text: string): Promise<{ reply: string; emotion: 'happy' | 'sad' | 'excited' | 'curious' }> {
   const t = (text || '').trim();
+  if (HELP_RE.test(t)) return { reply: COMMANDS_HELP, emotion: 'happy' };
   const link = parsePackLink(t);
-  const isRemove = /^\/(remove\s*pack|removepack|delpack|deletepack)\b/i.test(t);
+  const isRemove = REMOVE_RE.test(t);
   const help =
     'Send me a sticker pack link and I will add it for you ✨\n\n' +
-    '• /addpack https://t.me/addstickers/HotCherry\n' +
-    '• /addpack https://getstickerpack.com/stickers/anime-21\n' +
-    '• /removepack <same link>\n\n' +
-    'Your packs show up in 😊 → Stickers, on all your devices.';
+    '• /add stickers https://t.me/addstickers/HotCherry\n' +
+    '• /add stickers https://getstickerpack.com/stickers/anime-21\n' +
+    '• /remove stickers <same link>\n\n' +
+    'Animated packs work too. Your packs show up in 😊 → Stickers, on all your devices.';
   if (!link) {
     return { reply: help, emotion: 'curious' };
   }
@@ -428,7 +495,7 @@ export async function handleStickerCommand(text: string): Promise<{ reply: strin
   }
   try {
     const meta = await resolvePack(link);
-    const animated = meta.stickers.some((s) => s.fmt === 'tgs' || s.fmt === 'webm');
+    const animated = meta.stickers.some((s) => s.fmt === 'tgs' || s.fmt === 'webm' || s.fmt === 'gif');
     return {
       reply:
         `Added “${meta.title}” (${meta.stickers.length} ${animated ? 'animated ' : ''}stickers) 🎉\n` +

@@ -166,6 +166,9 @@ import {
 import {
   addGroupMembers,
   approveJoinRequests,
+  buildWelcomeText,
+  setGroupWelcome,
+  type AddMembersResult,
   createGroup,
   declineJoinRequest,
   extractMentionIds,
@@ -183,6 +186,8 @@ import {
   findMentionQuery,
   type MentionQuery,
 } from './MentionSuggestions.tsx';
+import { CommandSuggestions } from './CommandSuggestions.tsx';
+import { findMikoCommandSuggestions, type MikoCommand } from '../lib/mikoCommands.ts';
 import { IosSettingsSheet } from './IosSettingsSheet.tsx';
 import { IosYouTab } from './IosYouTab.tsx';
 import { LiquidGlassDock, type SidebarTabId } from './LiquidGlassDock.tsx';
@@ -431,6 +436,9 @@ export function ChatWorkspace({
   // Round 41: @mention picker (groups)
   const [mentionQ, setMentionQ] = useState<MentionQuery | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
+  // Round 43: "/" command list in the Miko chat (Telegram bot-command style)
+  const [cmdItems, setCmdItems] = useState<MikoCommand[]>([]);
+  const [cmdIdx, setCmdIdx] = useState(0);
   // Send: one tap = one message (double taps while the first send is starting are ignored).
   const sendLockRef = useRef<string | null>(null);
   const composerConsumedRef = useRef(false);
@@ -617,7 +625,7 @@ export function ChatWorkspace({
     [conversations, activeConversationId]
   );
 
-  // Round 40: sticker packs are added / removed by asking Miko ("/addpack <link>"). Her reply carries an
+  // Round 40: sticker packs are added / removed by asking Miko ("/add stickers <link>"). Her reply carries an
   // invisible pack tag; applying it here (once per message) makes the pack appear in the sticker panel
   // on every device that opens the Miko chat. Only Miko's own messages in the Miko chat count.
   setStickerOwner(user?.id);
@@ -644,11 +652,26 @@ export function ChatWorkspace({
   );
   useEffect(() => {
     setMentionQ(null);
+    setCmdItems([]);
   }, [activeConversationId]);
   useEffect(() => {
-    if (!composerText) setMentionQ(null);
+    if (!composerText) {
+      setMentionQ(null);
+      setCmdItems([]);
+    }
   }, [composerText]);
+  const activeIsMiko = Boolean(
+    activeConversation && !activeConversation.isGroup && activeConversation.peer?.id === 'companion-miko-001'
+  );
+  const updateCommandQuery = (el: HTMLTextAreaElement) => {
+    if (!activeIsMiko) return;
+    const next = el.selectionStart === el.selectionEnd ? findMikoCommandSuggestions(el.value, el.selectionStart) : [];
+    if (cmdItems.length === next.length && cmdItems.every((c, i) => c.command === next[i].command)) return;
+    setCmdIdx(0);
+    setCmdItems(next);
+  };
   const updateMentionQuery = (el: HTMLTextAreaElement) => {
+    updateCommandQuery(el);
     if (!activeIsGroup) return;
     const next = el.selectionStart === el.selectionEnd ? findMentionQuery(el.value, el.selectionStart) : null;
     const prev = mentionQ;
@@ -2353,6 +2376,31 @@ export function ChatWorkspace({
   ]);
 
   // Real-time Supabase Realtime subscription (dynamically loaded only when Supabase is explicitly enabled)
+  // Round 43: picking a Miko command. Like Telegram, a command without arguments is sent at once;
+  // one that needs a link ("/add stickers <link>") is put into the box so the link can follow.
+  const pickCommand = (c: MikoCommand) => {
+    const input = composerInputRef.current;
+    if (!input) return;
+    setCmdItems([]);
+    if (c.arg) {
+      const text = `${c.command} `;
+      handleTypingChange(text);
+      window.requestAnimationFrame(() => {
+        input.focus();
+        input.setSelectionRange(text.length, text.length);
+        adjustComposerHeight(input);
+      });
+      return;
+    }
+    handleTypingChange(c.command);
+    // Two frames: the composer state must be rendered before the form reads it on submit.
+    window.requestAnimationFrame(() =>
+      window.requestAnimationFrame(() => {
+        input.form?.requestSubmit();
+      })
+    );
+  };
+
   const pickMention = (m: { username: string }) => {
     const q = mentionQ;
     const input = composerInputRef.current;
@@ -3202,6 +3250,41 @@ export function ChatWorkspace({
     await deliverForwardedMessage({ ...res.message, clientId });
   };
 
+  // Round 43: group welcome message. The server never sees group text (E2EE), so the admin device that
+  // let the newcomer in posts "@newcomer <welcome>" with the NEW key generation - the newcomer can read
+  // it and gets a mention ping. A lost approve race throws before this runs, so it is never sent twice.
+  const sendGroupWelcome = async (convId: string, r: AddMembersResult | null | undefined) => {
+    if (!r || !r.welcome || r.added.length === 0 || !identityKeys) return;
+    const text = buildWelcomeText(r.welcome, r.added.map((a) => a.username));
+    if (!text) return;
+    try {
+      await waitGroupKeys(convId);
+      const keys = sendKeysFor(convId);
+      if (!keys) return;
+      const { ciphertext, iv } = await encryptTextForPeer(text, keys.priv, keys.pub);
+      const clientId = crypto.randomUUID();
+      const res = await apiRequest<{ message: EncryptedMessage }>(`/conversations/${convId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ciphertext,
+          iv,
+          senderPublicKey: keys.pub,
+          replyToId: null,
+          clientMessageId: clientId,
+          recoveryPlaintext: text,
+          mentions: r.added.map((a) => a.id),
+        }),
+      });
+      setCachedDecryptedMessage(
+        buildMessageDecryptCacheKey(res.message.id, null, res.message.ciphertext, res.message.iv),
+        { plaintext: text }
+      );
+      await deliverForwardedMessage({ ...res.message, clientId });
+    } catch {
+      /* best effort: joining must never fail because of the greeting */
+    }
+  };
+
   const handleForwardSubmit = async (targetIds: string[], note: string) => {
     const source = forwardSource;
     if (!source || !identityKeys || !user || forwardProgress) return;
@@ -3488,7 +3571,8 @@ export function ChatWorkspace({
     }
     let blob: Blob | null = null;
     try {
-      const still = fmt === 'tgs' || fmt === 'webm';
+      // R43: animated GIF stickers (1-4 MB) also send the small still as the encrypted copy.
+      const still = fmt === 'tgs' || fmt === 'webm' || fmt === 'gif';
       const res = await fetch(packFileUrl(packId, index, still), { credentials: 'omit' });
       if (res.ok) {
         const b = await res.blob();
@@ -3894,13 +3978,23 @@ export function ChatWorkspace({
               const room = Math.max(0, 50 - fresh.members.length);
               const ids = (fresh.pending || []).map((p) => p.id).slice(0, room);
               if (ids.length === 0) return;
+              const welcomed: AddMembersResult = { added: [], welcome: '' };
               try {
-                await approveJoinRequests(me, convId, ids);
+                const r = await approveJoinRequests(me, convId, ids);
+                welcomed.added = r.added;
+                welcomed.welcome = r.welcome;
               } catch {
                 // One person who can't be added (blocked, no key) must not hold up the others.
-                for (const id of ids) await approveJoinRequests(me, convId, [id]).catch(() => {});
+                for (const id of ids) {
+                  const r = await approveJoinRequests(me, convId, [id]).catch(() => null);
+                  if (r) {
+                    welcomed.added.push(...r.added);
+                    welcomed.welcome = r.welcome || welcomed.welcome;
+                  }
+                }
               }
               await loadConversations();
+              await sendGroupWelcome(convId, welcomed);
             } catch {
               /* another admin got there first, or offline: the next refresh tries again */
             }
@@ -6152,6 +6246,11 @@ export function ChatWorkspace({
                         <BellOff className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-label="Muted" />
                       )}
                     </div>
+                    {/* Round 43: a group header shows only the group name (no member list under it);
+                        the line below appears only while someone in the group is typing. */}
+                    {(!activeIsGroup ||
+                      peerTyping[activeConversation.id] ||
+                      (activeConversation.disappearingSeconds || 0) > 0) && (
                     <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate flex items-center gap-1.5">
                       {activeConversation.isSelfChat ? (
                         <span className="truncate">Personal notes & encrypted files</span>
@@ -6166,14 +6265,7 @@ export function ChatWorkspace({
                               return nm ? `${nm} is typing...` : 'typing...';
                             })()}
                           </span>
-                        ) : (
-                          <span className="truncate">
-                            {(activeConversation.group?.members || [])
-                              .map((gm) => (gm.id === user?.id ? 'You' : gm.displayName))
-                              .slice(0, 6)
-                              .join(', ') || `${activeConversation.group?.memberCount || 0} members`}
-                          </span>
-                        )
+                        ) : null
                       ) : peerTyping[activeConversation.id] ? (
                         <span className="text-[#1DA855] dark:text-[#25D366] font-medium">
                           typing...
@@ -6199,6 +6291,7 @@ export function ChatWorkspace({
                         </span>
                       )}
                     </p>
+                    )}
                   </div>
                 </button>
               </div>
@@ -6821,6 +6914,14 @@ export function ChatWorkspace({
                 data-buddy-composer-bar="true"
                 className="p2p-float-pass relative bg-transparent p-2.5 sm:p-3 pb-[max(0.625rem,env(safe-area-inset-bottom))]"
               >
+                {activeIsMiko && cmdItems.length > 0 && !emojiOpen && (
+                  <CommandSuggestions
+                    items={cmdItems}
+                    activeIndex={Math.min(cmdIdx, cmdItems.length - 1)}
+                    onHover={setCmdIdx}
+                    onPick={pickCommand}
+                  />
+                )}
                 {mentionItems.length > 0 && !emojiOpen && (
                   <MentionSuggestions
                     items={mentionItems}
@@ -7021,9 +7122,36 @@ export function ChatWorkspace({
                           updateMentionQuery(e.target);
                         }}
                         onSelect={(e) => updateMentionQuery(e.currentTarget)}
-                        onBlur={() => setMentionQ(null)}
+                        onBlur={() => {
+                          setMentionQ(null);
+                          setCmdItems([]);
+                        }}
+                        onFocus={(e) => updateCommandQuery(e.currentTarget)}
                         onInput={(e) => adjustComposerHeight(e.currentTarget)}
                         onKeyDown={(e) => {
+                          if (activeIsMiko && cmdItems.length > 0 && !e.nativeEvent.isComposing) {
+                            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              const n = cmdItems.length;
+                              setCmdIdx((i) => (e.key === 'ArrowDown' ? (i + 1) % n : (i - 1 + n) % n));
+                              return;
+                            }
+                            if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                              const c = cmdItems[Math.min(cmdIdx, cmdItems.length - 1)];
+                              // "/add stickers" typed in full + Enter: nothing to complete, normal Enter.
+                              const typed = e.currentTarget.value.trim().toLowerCase().replace(/\s+/g, ' ');
+                              if (!(e.key === 'Enter' && c.arg && typed === c.command)) {
+                                e.preventDefault();
+                                pickCommand(c);
+                                return;
+                              }
+                            }
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setCmdItems([]);
+                              return;
+                            }
+                          }
                           if (mentionItems.length > 0 && !e.nativeEvent.isComposing) {
                             if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                               e.preventDefault();
@@ -7061,6 +7189,29 @@ export function ChatWorkspace({
                         }
                         className="flex-1 min-w-0 w-full bg-transparent text-[16px] md:text-sm leading-[22px] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none resize-none py-[5px] min-h-[32px] max-h-[176px] box-border break-words whitespace-pre-wrap p2p-scroll"
                       />
+                      {activeIsMiko && !composerText && (
+                        // Round 43: Telegram's "/" button in bot chats - opens Miko's command list.
+                        <button
+                          type="button"
+                          onPointerDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            const input = composerInputRef.current;
+                            handleTypingChange('/');
+                            setEmojiOpen(false);
+                            window.requestAnimationFrame(() => {
+                              if (!input) return;
+                              input.focus();
+                              input.setSelectionRange(1, 1);
+                              updateCommandQuery(input);
+                            });
+                          }}
+                          aria-label="Miko commands"
+                          title="Commands"
+                          className="w-8 h-8 mb-[1px] rounded-full text-slate-500 dark:text-zinc-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.1] flex items-center justify-center shrink-0 text-[17px] font-semibold leading-none"
+                        >
+                          <span aria-hidden="true" className="-mt-px">/</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setEmojiOpen((v) => !v)}
@@ -7464,9 +7615,11 @@ export function ChatWorkspace({
           contacts={groupContacts}
           onClose={() => setGroupInfoOpen(false)}
           onAddMembers={async (ids) => {
-            await addGroupMembers(requireMyKeys(), activeConversation.id, ids);
+            const convId = activeConversation.id;
+            const r = await addGroupMembers(requireMyKeys(), convId, ids);
             await loadConversations();
             showToast('Added to the group.', 'success');
+            void sendGroupWelcome(convId, r);
           }}
           onRemoveMember={async (id) => {
             await removeGroupMember(requireMyKeys(), activeConversation.id, id);
@@ -7503,15 +7656,22 @@ export function ChatWorkspace({
             if (action === 'revoke') showToast('Invite link revoked.', 'info');
           }}
           onApproveRequests={async (ids) => {
-            await approveJoinRequests(requireMyKeys(), activeConversation.id, ids);
+            const convId = activeConversation.id;
+            const r = await approveJoinRequests(requireMyKeys(), convId, ids);
             await loadConversations();
             showToast(ids.length > 1 ? 'Requests approved.' : 'Request approved.', 'success');
+            void sendGroupWelcome(convId, r);
           }}
           onDeclineRequest={async (id) => {
             await declineJoinRequest(activeConversation.id, id);
             await loadConversations();
           }}
           onNotice={(text) => showToast(text, 'info')}
+          onSaveWelcome={async (text) => {
+            await setGroupWelcome(activeConversation.id, text);
+            await loadConversations();
+            showToast(text.trim() ? 'Welcome message saved.' : 'Welcome message turned off.', 'success');
+          }}
         />
       )}
 

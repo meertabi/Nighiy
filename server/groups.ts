@@ -72,6 +72,8 @@ export interface GroupMeta {
   approveJoins?: boolean;
   /** Round 41: people who opened the invite link and wait for an admin device to wrap the next key. */
   pending?: GroupJoinRequest[];
+  /** Round 43: admin-written greeting; an admin device posts "@new_member <welcome>" (E2EE) on every join. */
+  welcome?: string;
 }
 
 const INVITE_PREFIX = 'group_invite:';
@@ -213,6 +215,20 @@ function parseKeyBundle(
   return { ok: true, pub, byPub, wrapped };
 }
 
+const MAX_WELCOME = 500;
+/** Round 43: welcome text - keeps line breaks, drops other control chars; '' turns it off. */
+function cleanWelcome(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (s.length > MAX_WELCOME) return null;
+  return s;
+}
+
 function cleanName(v: unknown): string | null {
   if (typeof v !== 'string') return null;
   const s = v.replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
@@ -304,6 +320,7 @@ export function buildGroupViewForUser(conversationId: string, userId: string, me
     invite: isAdmin ? (m.invite ? { token: m.invite.token, createdAt: m.invite.createdAt } : null) : undefined,
     approveJoins: isAdmin ? Boolean(m.approveJoins) : undefined,
     pending,
+    welcome: isAdmin ? m.welcome || '' : undefined,
     memberCount: members.length,
     members,
     keys: m.keys
@@ -500,10 +517,28 @@ export function registerGroupRoutes(router: Router): void {
     res.json({ conversationId: g.convId, group: buildGroupViewForUser(g.convId, req.userId!, g.meta) });
   });
 
-  // Rename (admins only): { name }
+  // Rename (admins only): { name }  |  Round 43: welcome message (admins only): { welcome }
   router.patch('/groups/:id', requireAuth, rateLimit('group_edit', 60, 60 * 60 * 1000), (req: AuthedRequest, res) => {
     const g = requireGroupMember(req, res);
     if (!g) return;
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (body.name === undefined && body.welcome !== undefined) {
+      if (!isGroupAdmin(g.meta, g.convId, req.userId!)) {
+        res.status(403).json({ error: 'Only group admins can change the welcome message.' });
+        return;
+      }
+      const welcome = cleanWelcome(body.welcome);
+      if (welcome === null) {
+        res.status(400).json({ error: `The welcome message can be at most ${MAX_WELCOME} characters.` });
+        return;
+      }
+      if (welcome) g.meta.welcome = welcome;
+      else delete g.meta.welcome;
+      saveGroupMeta(g.convId, g.meta);
+      notifyGroupChanged(g.convId, g.meta.admins, 'welcome');
+      res.json({ ok: true, group: buildGroupViewForUser(g.convId, req.userId!, g.meta) });
+      return;
+    }
     if (!isGroupAdmin(g.meta, g.convId, req.userId!)) {
       res.status(403).json({ error: 'Only group admins can change the group name.' });
       return;

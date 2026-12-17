@@ -3,6 +3,7 @@ import './lib/polyfills.ts';
 import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
+import './appleEmoji.css';
 import './index.css';
 import { initLiquidGlass } from './lib/liquidGlass.ts';
 import { initPerf } from './lib/perf.ts';
@@ -40,6 +41,22 @@ if (typeof window !== 'undefined') {
   if ('serviceWorker' in navigator) {
     registerSW({ immediate: true });
   }
+
+  // Round 43: warm the Apple-style emoji chunks of the most used emoji once the app is idle, so the
+  // first chat / emoji panel shows them at once instead of swapping from the system emoji.
+  const warmEmojiFont = () => {
+    try {
+      void document.fonts?.load('16px "P2P Apple Emoji"', '😂❤️👍🙏😍🔥😭🥰😊✨').catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  };
+  window.setTimeout(() => {
+    const ric = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number })
+      .requestIdleCallback;
+    if (ric) ric(warmEmojiFont, { timeout: 6000 });
+    else warmEmojiFont();
+  }, 2500);
 
   // Strictly block iOS/Safari pinch-zoom gestures and double-tap zoom
   const preventGesture = (e: Event) => {

@@ -7,6 +7,7 @@ import { packFileUrl, type PackStickerFormat } from '../lib/stickers.ts';
  * - webp / png: plain image.
  * - tgs (animated Telegram sticker = gzipped Lottie): lottie-web, same play rules as built-in stickers.
  * - webm (video sticker): muted looping inline video.
+ * - gif (R43, animated getstickerpack.com sticker): animated image over its still preview.
  * - variant "thumb" (sticker panel grid): always the small still thumbnail -> dozens of cells stay light.
  * If anything fails, `fallbackSrc` (the decrypted copy that came with the message) or the emoji is shown.
  */
@@ -78,6 +79,13 @@ export function PackSticker({
     );
   }
 
+  if (fmt === 'gif') {
+    // R43: animated getstickerpack sticker (512 px GIF, 1-4 MB). The light still (the encrypted copy
+    // that came with the message, or the server's first-frame PNG) shows at once; the animation
+    // fades in over it as soon as it has loaded, so there is never an empty box or a half-drawn GIF.
+    return <GifPackSticker src={packFileUrl(packId, index)} box={box} label={label} still={still(fallbackSrc || packFileUrl(packId, index, true))} onFail={() => setFailed(true)} />;
+  }
+
   if (fmt === 'webm') {
     return (
       <div className="relative" style={box} role="img" aria-label={label}>
@@ -99,6 +107,40 @@ export function PackSticker({
   return (
     <div className="relative" style={box} role="img" aria-label={label}>
       {fallbackSrc ? still(fallbackSrc) : still(packFileUrl(packId, index), () => setFailed(true))}
+    </div>
+  );
+}
+
+function GifPackSticker({
+  src,
+  box,
+  label,
+  still,
+  onFail,
+}: {
+  src: string;
+  box: React.CSSProperties;
+  label: string;
+  still: React.ReactNode;
+  onFail: () => void;
+}) {
+  const [loaded, setLoaded] = useState(false);
+  return (
+    <div className="relative" style={box} role="img" aria-label={label}>
+      {!loaded && still}
+      <img
+        src={src}
+        alt=""
+        aria-hidden="true"
+        draggable={false}
+        decoding="async"
+        onLoad={() => setLoaded(true)}
+        onError={() => {
+          if (!loaded) onFail();
+        }}
+        className="absolute inset-0 w-full h-full object-contain pointer-events-none select-none transition-opacity duration-200"
+        style={{ opacity: loaded ? 1 : 0 }}
+      />
     </div>
   );
 }

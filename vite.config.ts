@@ -158,6 +158,16 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/admin/, /^\/khuljasimsim/],
           runtimeCaching: [
             {
+              // Round 43: Apple-style emoji font chunks (server/appleEmojiFont.ts), cached on first use.
+              urlPattern: ({ url }) => url.pathname.startsWith('/fonts/apple-emoji/'),
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'p2p-apple-emoji-v1',
+                expiration: { maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 365 },
+                cacheableResponse: { statuses: [200] },
+              },
+            },
+            {
               // P2P Books: the PDF engine worker (1.2 MB) is cached on first use instead of precached.
               urlPattern: ({ url }) => url.pathname.startsWith('/assets/pdf.worker'),
               handler: 'CacheFirst',

@@ -13,6 +13,7 @@ import { attachMikoVoiceServer } from './server/mikoVoice.ts';
 
 import { applyAdminSecretOverrides } from './server/adminSecrets.ts';
 import { serveBuddyModel, serveMateClips } from './server/buddyModelMirror.ts';
+import { serveAppleEmojiFont } from './server/appleEmojiFont.ts';
 import { serveAdminBuddyModel, serveBuddyVoice, serveSharedBuddyClips } from './server/buddyModels.ts';
 import {
   createLimiter,
@@ -244,6 +245,25 @@ async function startServer() {
   // Voice lines of buddy models (per animation + tap lines), added by the admin.
   app.get('/buddy/voices/:file', (req, res) => {
     void serveBuddyVoice(req, res);
+  });
+
+  // Round 43: Apple-style emoji font chunks (unicode-range). Immutable, cached by browsers + the PWA,
+  // so a device asks for each chunk at most once; the limiter only stops abuse.
+  const emojiFontLimiter = createLimiter({
+    name: 'emoji_font',
+    capacity: 240,
+    refillPerSec: 240 / (10 * 60),
+  });
+  app.get('/fonts/apple-emoji/v1/:file', (req, res) => {
+    const ip = extractClientIp(req);
+    const userId = getSessionUserIdFast(req);
+    const hit = emojiFontLimiter.take(userId ? `u:${userId}` : `ip:${ip}`, 1);
+    if (!hit.ok) {
+      recordSecurityBlock('429', ip);
+      sendRateLimit429(res, hit.retryAfterSec);
+      return;
+    }
+    void serveAppleEmojiFont(req, res);
   });
 
   const httpServer = http.createServer(app);

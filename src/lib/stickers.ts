@@ -44,7 +44,8 @@ function decodeId(digits: string): string {
   return out;
 }
 
-export type PackStickerFormat = 'webp' | 'png' | 'tgs' | 'webm';
+/** R43: 'gif' = animated getstickerpack.com sticker. */
+export type PackStickerFormat = 'webp' | 'png' | 'tgs' | 'webm' | 'gif';
 
 export type ParsedSticker =
   | {
@@ -63,8 +64,8 @@ export type ParsedSticker =
     };
 
 const PACK_ID_RE = /^(tg\.[A-Za-z0-9_]{1,64}|gsp\.[a-z0-9][a-z0-9-]{0,99})$/;
-const FMT_CODE: Record<PackStickerFormat, string> = { webp: 'w', png: 'p', tgs: 't', webm: 'v' };
-const CODE_FMT: Record<string, PackStickerFormat> = { w: 'webp', p: 'png', t: 'tgs', v: 'webm' };
+const FMT_CODE: Record<PackStickerFormat, string> = { webp: 'w', png: 'p', tgs: 't', webm: 'v', gif: 'g' };
+const CODE_FMT: Record<string, PackStickerFormat> = { w: 'webp', p: 'png', t: 'tgs', v: 'webm', g: 'gif' };
 const PACK_EMOJI_RE = /^[\p{Extended_Pictographic}\p{Emoji_Component}\uFE0F\u200D]{1,8}$/u;
 
 export function isValidPackId(id: unknown): id is string {
@@ -94,7 +95,7 @@ export function parseStickerText(text: string | null | undefined): ParsedSticker
   const id = decodeId(m[1]);
   const before = text.slice(0, m.index).replace(/^\u2063\u2064{1,9}\u2063/, '');
   if (id.startsWith('pk:')) {
-    const pm = /^pk:([A-Za-z0-9_.-]{4,110}):(\d{1,3}):([wptv])$/.exec(id);
+    const pm = /^pk:([A-Za-z0-9_.-]{4,110}):(\d{1,3}):([wptvg])$/.exec(id);
     if (!pm || !isValidPackId(pm[1]) || !PACK_EMOJI_RE.test(before)) return null;
     return { kind: 'pack', packId: pm[1], index: Number(pm[2]), fmt: CODE_FMT[pm[3]], char: before };
   }
@@ -297,7 +298,7 @@ export function customStickerFileName(blob: Blob): string {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Round 40: imported sticker packs (added by asking Miko: /addpack <link>)
+// Round 40: imported sticker packs (added by asking Miko: /add stickers <link>)
 // The list lives on each device (localStorage). Miko's reply carries an invisible
 // "pkadd:<pack>" / "pkdel:<pack>" tag; every device that sees that reply applies it once, so a pack
 // added on one device shows up on all of them without any new server storage.
@@ -529,7 +530,7 @@ export function parseStickerPackRef(
   ref: unknown
 ): { packId: string; index: number; fmt: PackStickerFormat } | null {
   if (typeof ref !== 'string' || ref.length > 130) return null;
-  const m = /^([A-Za-z0-9_.-]{4,110}):(\d{1,3}):(webp|png|tgs|webm)$/.exec(ref);
+  const m = /^([A-Za-z0-9_.-]{4,110}):(\d{1,3}):(webp|png|tgs|webm|gif)$/.exec(ref);
   if (!m || !isValidPackId(m[1])) return null;
   return { packId: m[1], index: Number(m[2]), fmt: m[3] as PackStickerFormat };
 }
@@ -551,7 +552,7 @@ const FAVS_KEY = (owner: string) => `p2p_sticker_favs_v1:${owner}`;
 const RECENT_KEY = (owner: string) => `p2p_sticker_recent_v1:${owner}`;
 export const MAX_FAV_STICKERS = 40;
 const MAX_RECENT_STICKERS = 24;
-const FMTS: PackStickerFormat[] = ['webp', 'png', 'tgs', 'webm'];
+const FMTS: PackStickerFormat[] = ['webp', 'png', 'tgs', 'webm', 'gif'];
 
 export function stickerRefKey(r: StickerRef): string {
   return r.k === 'noto' ? `n:${r.cp}` : `p:${r.packId}:${r.i}`;

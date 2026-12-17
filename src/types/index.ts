@@ -166,6 +166,8 @@ export interface GroupInfo {
   invite?: { token: string; createdAt: string } | null;
   approveJoins?: boolean;
   pending?: GroupJoinRequestView[];
+  /** Round 43: welcome message for new members (admins only; '' = off). */
+  welcome?: string;
   memberCount: number;
   members: GroupMember[];
   keys: GroupWrappedKey[];

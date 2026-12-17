@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Share2,
   LogOut,
+  Megaphone,
   Pencil,
   Search,
   ShieldCheck,
@@ -405,6 +406,7 @@ export function GroupInfoSheet({
   onApproveRequests,
   onDeclineRequest,
   onNotice,
+  onSaveWelcome,
 }: {
   open: boolean;
   group: GroupInfo | null;
@@ -424,8 +426,11 @@ export function GroupInfoSheet({
   onApproveRequests?: (ids: string[]) => Promise<void>;
   onDeclineRequest?: (id: string) => Promise<void>;
   onNotice?: (text: string) => void;
+  /** Round 43: admins save the welcome message ('' = off). */
+  onSaveWelcome?: (text: string) => Promise<void>;
 }) {
   const [mode, setMode] = useState<'info' | 'add'>('info');
+  const [welcomeDraft, setWelcomeDraft] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [editingName, setEditingName] = useState(false);
@@ -446,6 +451,7 @@ export function GroupInfoSheet({
       setMenuFor(null);
       setConfirmLeave(false);
       setConfirmRevoke(null);
+      setWelcomeDraft(null);
     }
   }, [open, conversationId]);
 
@@ -743,6 +749,97 @@ export function GroupInfoSheet({
                         className="relative w-10 h-6 rounded-full bg-black/15 dark:bg-white/20 peer-checked:bg-[#00A884] transition-colors shrink-0 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-5 after:h-5 after:rounded-full after:bg-white after:shadow after:transition-transform peer-checked:after:translate-x-4"
                       />
                     </label>
+                  </div>
+                )}
+
+                {isAdmin && onSaveWelcome && (
+                  // Round 43: "publish box" - only the owner and admins see it (the server sends `welcome`
+                  // to admins only). An admin device posts it, with the newcomer's @mention, on every join.
+                  <div className="mx-0.5 my-1.5 p-3 rounded-2xl bg-black/[0.035] dark:bg-white/[0.05]" data-group-welcome="true">
+                    <div className="flex items-center gap-2.5">
+                      <span className="w-9 h-9 rounded-full bg-[#00A884]/15 text-[#00A884] flex items-center justify-center shrink-0">
+                        <Megaphone className="w-4 h-4" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold">Welcome message</p>
+                        <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                          {(group.welcome || '').trim() ? 'Sent automatically when someone joins' : 'Off · greet new members automatically'}
+                        </p>
+                      </div>
+                      {busyId === 'welcome' && <Loader2 className="w-4 h-4 animate-spin text-slate-400" />}
+                    </div>
+                    {welcomeDraft === null ? (
+                      <>
+                        {(group.welcome || '').trim() && (
+                          <p className="mt-2.5 px-3 py-2 rounded-xl bg-white/70 dark:bg-white/[0.06] text-[13px] whitespace-pre-wrap break-words text-left" data-welcome-preview="true">
+                            <span className="text-[#00A884] font-medium">@new_member</span>{' '}
+                            {/\{user\}/i.test(group.welcome || '')
+                              ? (group.welcome || '').replace(/\{user\}\s*/gi, '')
+                              : group.welcome}
+                          </p>
+                        )}
+                        <div className="mt-2.5 flex gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busyId !== null}
+                            onClick={() => setWelcomeDraft(group.welcome || '')}
+                            className="flex-1 h-8 rounded-full ios-glass-btn text-xs font-semibold inline-flex items-center justify-center gap-1"
+                          >
+                            <Pencil className="w-3.5 h-3.5" /> {(group.welcome || '').trim() ? 'Edit' : 'Write message'}
+                          </button>
+                          {(group.welcome || '').trim() && (
+                            <button
+                              type="button"
+                              disabled={busyId !== null}
+                              onClick={() => void run('welcome', () => onSaveWelcome(''))}
+                              className="px-3 h-8 rounded-full ios-glass-btn text-xs font-semibold text-red-500"
+                            >
+                              Turn off
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="mt-2.5 flex flex-col gap-2">
+                        <textarea
+                          autoFocus
+                          value={welcomeDraft}
+                          maxLength={500}
+                          rows={3}
+                          onChange={(e) => setWelcomeDraft(e.target.value)}
+                          placeholder="Welcome to the group! Please read the pinned rules."
+                          aria-label="Welcome message"
+                          className="w-full rounded-xl px-3 py-2 text-sm bg-white dark:bg-white/[0.08] border border-black/10 dark:border-white/10 outline-none focus:border-[#00A884] resize-none"
+                        />
+                        <p className="text-[11px] text-slate-500 dark:text-zinc-400 text-left">
+                          New members are tagged first, e.g. “@sara Welcome…”. Put {'{user}'} where the name should go instead.
+                          <span className="float-right tabular-nums">{welcomeDraft.length}/500</span>
+                        </p>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setWelcomeDraft(null)}
+                            className="flex-1 h-8 rounded-full ios-glass-btn text-xs font-semibold"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyId !== null}
+                            onClick={() => {
+                              const text = welcomeDraft;
+                              void run('welcome', async () => {
+                                await onSaveWelcome(text.trim());
+                                setWelcomeDraft(null);
+                              });
+                            }}
+                            className="flex-1 h-8 rounded-full bg-[#00A884] text-white text-xs font-semibold disabled:opacity-40"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 

@@ -984,7 +984,7 @@ export async function handleCompanionChatReply(params: {
     ).run(readNow, readNow, conversationId, userId);
     sendToUser(userId, 'message:read', { conversationId, readAt: readNow });
 
-    // Round 40: sticker pack commands (/addpack <link>, /removepack <link>, /stickers) are answered
+    // Round 40: sticker pack commands (/add stickers <link>, /remove stickers <link>, /stickers, /help) are answered
     // directly, without the AI model, so they are instant and cost no tokens.
     if (isStickerCommand(userText)) {
       const r = await handleStickerCommand(userText);
