@@ -194,6 +194,7 @@ import {
   setExclusiveCatalogFromWs,
 } from '../lib/exclusiveEmojis.ts';
 import { EmojiPicker } from './EmojiPicker.tsx';
+import { StickerPackSheetHost } from './StickerPackSheet.tsx';
 import { StickerMaker } from './StickerMaker.tsx';
 import {
   applyMikoPackOps,
@@ -6869,6 +6870,14 @@ export function ChatWorkspace({
                   onClose={() => setStickerMakerOpen(false)}
                   onDone={handleStickerMade}
                 />
+                {/* Round 42: tap a sticker in the chat -> its pack (Add / Remove / Favourites) */}
+                {user?.id && (
+                  <StickerPackSheetHost
+                    userId={user.id}
+                    onSendNoto={(cp) => void handleSendNotoSticker(cp)}
+                    onSendPack={(packId, index, fmt, emoji) => void handleSendPackSticker(packId, index, fmt, emoji)}
+                  />
+                )}
 
                 {/* Inline preview when composing with P2P Exclusives */}
                 {containsExclusiveShortcode(composerText) && (

@@ -1153,3 +1153,60 @@ html.p2p-media-focus #root {
   visibility: hidden;
 }
 
+
+/* R42: Android WebView (APK) starts a native drag of an <img> on long-press, which cancels the touch
+   before the message long-press sheet opens. Bubbles never drag their media. */
+[data-message-bubble] img,
+[data-message-bubble] video,
+[data-message-bubble] canvas {
+  -webkit-user-drag: none;
+}
+
+/* R42: emoji panel (EmojiPicker.tsx) - plain CSS so ~2,000 cells stay cheap */
+.p2p-emo-grid {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+}
+.p2p-emo-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 8px 8px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: rgb(100 116 139);
+  background: #fff;
+}
+.dark .p2p-emo-head {
+  color: rgb(148 163 184);
+  background: #1c262c;
+}
+.p2p-emo-cell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 42px;
+  border-radius: 12px;
+  font-size: 28px;
+  line-height: 1;
+  font-family: 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Segoe UI Symbol', sans-serif;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+.p2p-emo-cell:hover {
+  background: rgba(0, 0, 0, 0.05);
+}
+.dark .p2p-emo-cell:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+.p2p-emo-cell:active {
+  transform: scale(0.88);
+}
+@media (max-width: 380px) {
+  .p2p-emo-cell {
+    font-size: 25px;
+    height: 38px;
+  }
+}
+

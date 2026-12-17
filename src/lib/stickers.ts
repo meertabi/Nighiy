@@ -307,6 +307,8 @@ export interface ImportedPack {
   title: string;
   count: number;
   addedAt: number;
+  /** R42: index of the sticker used as the pack's icon in the sticker panel. */
+  thumbI?: number;
 }
 
 export interface PackMetaPublic {
@@ -320,7 +322,8 @@ export interface PackMetaPublic {
 const PACKS_KEY = (owner: string) => `p2p_sticker_packs_v1:${owner}`;
 const OPS_KEY = (owner: string) => `p2p_sticker_pack_ops_v1:${owner}`;
 export const PACKS_CHANGED_EVENT = 'p2p-sticker-packs-changed';
-const MAX_IMPORTED_PACKS = 40;
+// R42: every pack stays its own folder; Telegram allows ~200 installed sets, keep a generous limit.
+const MAX_IMPORTED_PACKS = 120;
 
 let currentStickerOwner = '';
 /** Set by the chat screen so leaf components (message bubbles) know whose pack list to use. */
@@ -400,7 +403,7 @@ export async function addImportedPack(id: string, owner: string = currentSticker
   const meta = await fetchPackMeta(id);
   if (!meta) return null;
   const list = listImportedPacks(owner).filter((p) => p.id !== id);
-  list.unshift({ id, title: meta.title, count: meta.count, addedAt: Date.now() });
+  list.unshift({ id, title: meta.title, count: meta.count, addedAt: Date.now(), thumbI: meta.stickers[0]?.i ?? 0 });
   savePacks(owner, list);
   return meta;
 }
@@ -533,4 +536,120 @@ export function parseStickerPackRef(
 
 export function packStickerRef(packId: string, index: number, fmt: PackStickerFormat): string {
   return `${packId}:${index}:${fmt}`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 42: favourite + recently used stickers (Telegram style). Kept per account on this device
+// (localStorage), by reference only (pack id + index / Noto id) - no image data is stored.
+// ---------------------------------------------------------------------------------------------
+export type StickerRef =
+  | { k: 'noto'; cp: string }
+  | { k: 'pack'; packId: string; i: number; fmt: PackStickerFormat; emoji: string };
+
+export const STICKER_FAVS_CHANGED_EVENT = 'p2p-sticker-favs-changed';
+const FAVS_KEY = (owner: string) => `p2p_sticker_favs_v1:${owner}`;
+const RECENT_KEY = (owner: string) => `p2p_sticker_recent_v1:${owner}`;
+export const MAX_FAV_STICKERS = 40;
+const MAX_RECENT_STICKERS = 24;
+const FMTS: PackStickerFormat[] = ['webp', 'png', 'tgs', 'webm'];
+
+export function stickerRefKey(r: StickerRef): string {
+  return r.k === 'noto' ? `n:${r.cp}` : `p:${r.packId}:${r.i}`;
+}
+
+function cleanRef(x: unknown): StickerRef | null {
+  if (!x || typeof x !== 'object') return null;
+  const o = x as Record<string, unknown>;
+  if (o.k === 'noto' && typeof o.cp === 'string' && isKnownNotoSticker(o.cp)) return { k: 'noto', cp: o.cp };
+  if (
+    o.k === 'pack' &&
+    isValidPackId(o.packId) &&
+    Number.isInteger(o.i) &&
+    (o.i as number) >= 0 &&
+    (o.i as number) < 1000 &&
+    FMTS.includes(o.fmt as PackStickerFormat)
+  ) {
+    return { k: 'pack', packId: o.packId, i: o.i as number, fmt: o.fmt as PackStickerFormat, emoji: safePackEmoji(o.emoji as string) };
+  }
+  return null;
+}
+
+function readRefs(key: string): StickerRef[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) || '[]');
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const out: StickerRef[] = [];
+    for (const item of raw) {
+      const r = cleanRef(item);
+      if (!r) continue;
+      const k = stickerRefKey(r);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(r);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function writeRefs(key: string, list: StickerRef[]): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(list));
+  } catch {
+    // storage full / private mode
+  }
+  try {
+    window.dispatchEvent(new CustomEvent(STICKER_FAVS_CHANGED_EVENT));
+  } catch {
+    // ignore
+  }
+}
+
+export function listFavStickers(owner: string = currentStickerOwner): StickerRef[] {
+  return owner ? readRefs(FAVS_KEY(owner)) : [];
+}
+
+export function isFavSticker(ref: StickerRef, owner: string = currentStickerOwner): boolean {
+  const k = stickerRefKey(ref);
+  return listFavStickers(owner).some((r) => stickerRefKey(r) === k);
+}
+
+/** Adds / removes a favourite. Returns the new state (true = now a favourite). */
+export function toggleFavSticker(ref: StickerRef, owner: string = currentStickerOwner): boolean {
+  if (!owner) return false;
+  const k = stickerRefKey(ref);
+  const list = listFavStickers(owner);
+  const had = list.some((r) => stickerRefKey(r) === k);
+  const next = had ? list.filter((r) => stickerRefKey(r) !== k) : [ref, ...list].slice(0, MAX_FAV_STICKERS);
+  writeRefs(FAVS_KEY(owner), next);
+  return !had;
+}
+
+export function listRecentStickers(owner: string = currentStickerOwner): StickerRef[] {
+  return owner ? readRefs(RECENT_KEY(owner)) : [];
+}
+
+export function pushRecentSticker(ref: StickerRef, owner: string = currentStickerOwner): void {
+  if (!owner) return;
+  const k = stickerRefKey(ref);
+  const next = [ref, ...listRecentStickers(owner).filter((r) => stickerRefKey(r) !== k)].slice(0, MAX_RECENT_STICKERS);
+  writeRefs(RECENT_KEY(owner), next);
+}
+
+export function clearRecentStickers(owner: string = currentStickerOwner): void {
+  if (owner) writeRefs(RECENT_KEY(owner), []);
+}
+
+/** Round 42: tap on a sticker inside a chat -> the app opens that sticker's pack (Telegram style). */
+export const OPEN_STICKER_PACK_EVENT = 'p2p-open-sticker-pack';
+export type OpenStickerPackDetail = { kind: 'pack'; packId: string; focus?: number } | { kind: 'noto'; packId: string; focus?: string };
+
+export function openStickerPack(detail: OpenStickerPackDetail): void {
+  try {
+    window.dispatchEvent(new CustomEvent<OpenStickerPackDetail>(OPEN_STICKER_PACK_EVENT, { detail }));
+  } catch {
+    // ignore
+  }
 }

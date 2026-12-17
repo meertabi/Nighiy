@@ -49,7 +49,8 @@ export class StickerPackError extends Error {
   }
 }
 
-const MAX_STICKERS = 200;
+// R42: packs are never cut short (Telegram sets hold up to 120 stickers / 200 emoji).
+const MAX_STICKERS = 300;
 const FETCH_TIMEOUT_MS = 12_000;
 const META_TTL_MS = 6 * 60 * 60 * 1000;
 const META_MAX = 300;

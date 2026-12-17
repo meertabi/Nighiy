@@ -52,9 +52,9 @@ import {
 import { canForwardMessage, isFrequentlyForwarded, withForwardInfo } from '../lib/forwarding.ts';
 import { ExclusiveEmojiImg, RichEmojiText } from './RichEmojiText.tsx';
 import { LottieSticker } from './LottieSticker.tsx';
-import { parseStickerPackRef, parseStickerText, stickerAwareText } from '../lib/stickers.ts';
+import { openStickerPack, parseStickerPackRef, parseStickerText, stickerAwareText } from '../lib/stickers.ts';
+import { NOTO_STICKER_PACKS } from '../lib/stickerCatalog.ts';
 import { PackSticker } from './PackSticker.tsx';
-import { AddStickerPackChip } from './AddStickerPackChip.tsx';
 import { UploadProgressRing } from './UploadProgressRing.tsx';
 import { useOutgoingView } from '../lib/outgoingMedia.ts';
 import { getGroupInfo, isGroupConversationId } from '../lib/groupKeys.ts';
@@ -80,6 +80,10 @@ const SWIPE_SPRING_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
 const SWIPE_SKIP_SELECTOR =
   'a, button, input, textarea, select, video, audio, [contenteditable="true"], [data-no-swipe-reply="true"]';
 /** Double-click never replies on controls, media or the reply quote (Telegram Desktop rules). */
+/** R42: long-press must beat Android's native long-press (400 ms on Android 12+, 500 ms before). */
+const LONG_PRESS_MS = 380;
+/** A `touchcancel` after this long with a still finger is treated as the long-press itself (Android WebView). */
+const LONG_PRESS_CANCEL_MIN_MS = 260;
 const DBLCLICK_SKIP_SELECTOR = `${SWIPE_SKIP_SELECTOR}, img, svg, [data-reply-quote="true"], [data-no-dblclick-reply="true"]`;
 
 function swipeRubberBand(distance: number): number {
@@ -335,6 +339,7 @@ function MessageBubbleView({
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const downloadDoneTimerRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
+  const pressStartRef = useRef<{ t: number; target: Element | null } | null>(null);
   const touchOriginRef = useRef<{ x: number; y: number } | null>(null);
   const pinchStartDistRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
@@ -402,6 +407,7 @@ function MessageBubbleView({
       longPressTimerRef.current = null;
     }
     touchOriginRef.current = null;
+    pressStartRef.current = null;
   };
 
   useEffect(
@@ -652,20 +658,44 @@ function MessageBubbleView({
     if (e.touches.length !== 1) return;
     pinchStartDistRef.current = null;
     longPressTriggeredRef.current = false;
+    // R42 root cause of "long-press does nothing in the APK": clearLongPress() used to run AFTER the
+    // origin was stored and wiped it, so the very first touchmove (finger jitter, always present on a
+    // real phone) cancelled the hold. Chrome / the PWA hid this through its native `contextmenu`
+    // event; Android WebView doesn't send one, so the sheet never opened there.
+    clearLongPress();
     const touch = e.touches[0];
     touchOriginRef.current = { x: touch.clientX, y: touch.clientY };
     tapStartRef.current = { x: touch.clientX, y: touch.clientY, t: Date.now() };
-    clearLongPress();
     const pressTarget = e.target as Element | null;
-    longPressTimerRef.current = window.setTimeout(() => {
-      if (swipeRef.current?.axis === 'h') return;
-      swipeRef.current = null;
-      longPressTriggeredRef.current = true;
-      triggerHaptic();
-      // the finger lifts after this -> the tap must not also open the photo / follow a link
-      suppressClickUntilRef.current = Date.now() + 700;
-      openActionSheet(pressTarget);
-    }, 420);
+    pressStartRef.current = { t: Date.now(), target: pressTarget };
+    // R42: 380 ms (was 420). Android's own long-press timeout is 400 ms (Android 12+) / 500 ms: inside the
+    // APK's WebView the native long-press (text selection / drag / WebView context menu) used to win that
+    // race and send `touchcancel` first, so the sheet never opened. Firing just before it fixes that, and
+    // `handleTouchCancel` below still opens the sheet if the platform cancels the touch late in a hold.
+    longPressTimerRef.current = window.setTimeout(() => fireLongPress(pressTarget), LONG_PRESS_MS);
+  };
+
+  /** Opens the long-press sheet once per hold (timer, late touchcancel and contextmenu all funnel here). */
+  const fireLongPress = (pressTarget: Element | null) => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    pressStartRef.current = null;
+    if (swipeRef.current?.axis === 'h' || longPressTriggeredRef.current) return;
+    swipeRef.current = null;
+    longPressTriggeredRef.current = true;
+    triggerHaptic();
+    // the finger lifts after this -> the tap must not also open the photo / follow a link
+    suppressClickUntilRef.current = Date.now() + 700;
+    // Android WebView may have started selecting a word under the finger: never leave it selected.
+    try {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && bubbleRef.current?.contains(sel.anchorNode)) sel.removeAllRanges();
+    } catch {
+      /* ignore */
+    }
+    openActionSheet(pressTarget);
   };
 
   const handleTouchMove = (e: React.TouchEvent) => {
@@ -733,8 +763,18 @@ function MessageBubbleView({
   };
 
   const handleTouchCancel = () => {
+    // R42 (APK): Android WebView cancels the touch when its native long-press gesture starts (~400 ms).
+    // A still finger that was held that long *is* a long-press -> open the sheet instead of dropping it.
+    const press = pressStartRef.current;
+    const pending = longPressTimerRef.current !== null;
+    const horizontal = swipeRef.current?.axis === 'h';
     finishSwipe(false);
     pinchStartDistRef.current = null;
+    if (pending && press && !horizontal && touchOriginRef.current && Date.now() - press.t >= LONG_PRESS_CANCEL_MIN_MS) {
+      fireLongPress(press.target);
+      clearLongPress();
+      return;
+    }
     clearLongPress();
   };
 
@@ -808,12 +848,9 @@ function MessageBubbleView({
       // Android WebView / Chrome fire `contextmenu` on long-press too: never show the browser menu,
       // the long-press sheet is (or is about to be) open.
       e.preventDefault();
+      e.stopPropagation();
+      if (!actionMenu && !longPressTriggeredRef.current) fireLongPress(target);
       clearLongPress();
-      if (!actionMenu) {
-        longPressTriggeredRef.current = true;
-        suppressClickUntilRef.current = Date.now() + 700;
-        openActionSheet(target);
-      }
       return;
     }
     // Mouse: keep the browser menu for links and for selected text (copy / search with the browser).
@@ -1723,13 +1760,36 @@ function MessageBubbleView({
             {/* Round 37: photos & videos - Telegram-style sized box (aspect ratio kept, never stretched) */}
             {/* Round 39: built-in animated sticker (only the id travelled, E2EE) */}
             {notoSticker && (
-              <div className="relative" data-no-dblclick-reply="true" data-sticker="noto">
+              <div
+                className="relative cursor-pointer"
+                data-no-dblclick-reply="true"
+                data-sticker="noto"
+                role="button"
+                tabIndex={0}
+                aria-label="Open sticker pack"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const np = NOTO_STICKER_PACKS.find((p) => p.items.includes(notoSticker.cp));
+                  if (np) openStickerPack({ kind: 'noto', packId: np.id, focus: notoSticker.cp });
+                }}
+              >
                 <LottieSticker cp={notoSticker.cp} size={152} />
                 <div className={`absolute bottom-0 ${isMine ? 'right-0' : 'left-0'} pointer-events-none`}>{renderFooter(true)}</div>
               </div>
             )}
             {refSticker && (
-              <div className="relative" data-no-dblclick-reply="true" data-sticker="pack">
+              <div
+                className="relative cursor-pointer"
+                data-no-dblclick-reply="true"
+                data-sticker="pack"
+                role="button"
+                tabIndex={0}
+                aria-label="Open sticker pack"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openStickerPack({ kind: 'pack', packId: refSticker.packId, focus: refSticker.index });
+                }}
+              >
                 <PackSticker
                   packId={refSticker.packId}
                   index={refSticker.index}
@@ -1740,9 +1800,24 @@ function MessageBubbleView({
                 <div className={`absolute bottom-0 ${isMine ? 'right-0' : 'left-0'} pointer-events-none`}>{renderFooter(true)}</div>
               </div>
             )}
-            {refSticker && !isMine && <AddStickerPackChip packId={refSticker.packId} />}
             {isCustomSticker && (
-              <div className="relative" style={{ width: 152, height: 152 }} data-no-dblclick-reply="true" data-sticker="custom">
+              <div
+                className={`relative${customPackRef ? ' cursor-pointer' : ''}`}
+                style={{ width: 152, height: 152 }}
+                data-no-dblclick-reply="true"
+                data-sticker="custom"
+                role={customPackRef ? 'button' : undefined}
+                tabIndex={customPackRef ? 0 : undefined}
+                aria-label={customPackRef ? 'Open sticker pack' : undefined}
+                onClick={
+                  customPackRef
+                    ? (e) => {
+                        e.stopPropagation();
+                        openStickerPack({ kind: 'pack', packId: customPackRef.packId, focus: customPackRef.index });
+                      }
+                    : undefined
+                }
+              >
                 {customPackRef && (customPackRef.fmt === 'tgs' || customPackRef.fmt === 'webm') ? (
                   <PackSticker
                     packId={customPackRef.packId}
@@ -1778,7 +1853,6 @@ function MessageBubbleView({
                 <div className={`absolute bottom-0 ${isMine ? 'right-0' : 'left-0'} pointer-events-none`}>{renderFooter(true)}</div>
               </div>
             )}
-            {customPackRef && !isMine && <AddStickerPackChip packId={customPackRef.packId} />}
             {message.attachment && isVisualMedia && !isCustomSticker && (albumList ? (
               <MediaAlbum
                 messages={albumList}

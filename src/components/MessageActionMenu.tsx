@@ -606,10 +606,17 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
           </>
         )}
         {pickerOpen && (
-          <div className="absolute inset-0 flex items-end sm:items-center justify-center p-3" onClick={() => setPickerOpen(false)}>
-            <div onClick={(e) => e.stopPropagation()}>
-              <EmojiPicker onSelect={pick} onClose={() => setPickerOpen(false)} />
-            </div>
+          <div className="absolute inset-0 flex items-end sm:items-center justify-center sm:p-3" onClick={() => setPickerOpen(false)}>
+            <motion.div
+              className="w-full sm:w-auto"
+              onClick={(e) => e.stopPropagation()}
+              initial={{ y: 48, opacity: 0.7 }}
+              animate={{ y: 0, opacity: 1 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+            >
+              {/* R42: WhatsApp / Telegram style - the full emoji panel slides up as a bottom sheet */}
+              <EmojiPicker variant="sheet" onSelect={pick} onClose={() => setPickerOpen(false)} />
+            </motion.div>
           </div>
         )}
       </div>
