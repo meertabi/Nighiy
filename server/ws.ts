@@ -35,6 +35,7 @@ const VALID_CLIENT_WS_EVENTS = new Set([
   'call:signal',
   'byok:relay:res',
   'presence:active',
+  'ping',
 ]);
 const preVerifiedUpgradeMeta = new WeakMap<IncomingMessage, { payload: SessionPayload; ip: string }>();
 
@@ -368,6 +369,16 @@ export function attachWebSocketServer(server: HttpServer): void {
             } catch {
               // ignore
             }
+          }
+          return;
+        }
+
+        // R44: liveness probe sent by the app when it returns from the background (half-open socket check).
+        if (msg.event === 'ping') {
+          try {
+            ws.send(JSON.stringify({ event: 'pong', data: { at: Number(msg.data.at) || 0 } }));
+          } catch {
+            // ignore
           }
           return;
         }

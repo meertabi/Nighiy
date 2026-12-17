@@ -181,6 +181,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const wsStabilityTimerRef = useRef<number | null>(null);
   const reconnectAttemptRef = useRef<number>(0);
   const intentionalCloseRef = useRef<boolean>(false);
+  /** R44: last time this socket delivered anything (used to detect a half-open socket after resume). */
+  const wsLastInboundAtRef = useRef<number>(0);
+  const wsProbeTimerRef = useRef<number | null>(null);
   const wsDisplacedRef = useRef<boolean>(false);
   const rateLimitedUntilRef = useRef<number>(0);
   const listenersRef = useRef<Set<WsEventHandler>>(new Set());
@@ -625,8 +628,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       };
 
       ws.onmessage = (evt) => {
+        wsLastInboundAtRef.current = Date.now();
         try {
           const parsed = JSON.parse(evt.data) as { event: string; data: Record<string, unknown> };
+          // R44: reply to the resume liveness probe - nothing else to do.
+          if (parsed.event === 'pong') return;
           if (parsed.event === 'byok:relay') {
             // Own API key whose provider blocks cloud servers: this app makes the request.
             handleOwnKeyRelayRequest(parsed.data || {}, (event, data) => {
@@ -827,10 +833,41 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           connectWsRef.current(current);
         } else if (document.visibilityState === 'visible' && !isNativeBooksWindow()) {
           // Chats are on screen: end any stale P2P Books "reading" flag (Books left in Recents).
+          const sock = wsRef.current;
           try {
-            wsRef.current.send(JSON.stringify({ event: 'presence:active', data: { at: Date.now() } }));
+            sock.send(JSON.stringify({ event: 'presence:active', data: { at: Date.now() } }));
           } catch {
             // ignore
+          }
+          // R44: after the phone was in the background the socket can be half-open - the app still sees
+          // OPEN, but the connection died (Android froze the app, Wi-Fi <-> mobile data switch, NAT
+          // timeout). Messages sent meanwhile never arrive and nothing reconnects. Probe it: the server
+          // answers "pong" at once; with no reply in 4 s the socket is dropped and a fresh one opened
+          // (ws:ready on the new socket re-syncs the chat list and the open chat).
+          if (wsProbeTimerRef.current === null) {
+            const probeAt = Date.now();
+            try {
+              sock.send(JSON.stringify({ event: 'ping', data: { at: probeAt } }));
+            } catch {
+              // a failing send is handled by the timeout below
+            }
+            wsProbeTimerRef.current = window.setTimeout(() => {
+              wsProbeTimerRef.current = null;
+              if (wsRef.current !== sock || sock.readyState !== WebSocket.OPEN) return;
+              if (wsLastInboundAtRef.current >= probeAt) return; // alive
+              sock.onclose = null;
+              sock.onmessage = null;
+              try {
+                sock.close(4000, 'stale');
+              } catch {
+                // ignore
+              }
+              wsRef.current = null;
+              setWsConnected(false);
+              reconnectAttemptRef.current = 0;
+              const tok = getAuthToken();
+              if (tok && !wsDisplacedRef.current) connectWsRef.current(tok);
+            }, 4000);
           }
         }
         return;

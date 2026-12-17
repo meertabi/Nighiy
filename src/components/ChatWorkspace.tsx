@@ -1392,6 +1392,20 @@ export function ChatWorkspace({
           ...unsentOptimistic,
         ];
 
+        // R44: a silent re-sync (back from background / reconnect) that brings new messages scrolls down
+        // to them when the user was already at the bottom - otherwise they land below the screen and the
+        // chat looks unchanged until it is opened again.
+        if (options?.silent && !pendingSearchJumpRef.current) {
+          const sc = messagesScrollRef.current;
+          const nearBottom = !sc || sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160;
+          const prevLast = currentLocal[currentLocal.length - 1];
+          const nextLast = initialMessages[initialMessages.length - 1];
+          if (nearBottom && nextLast && (!prevLast || prevLast.id !== nextLast.id)) {
+            scrollBehaviorModeRef.current = 'smooth';
+            shouldScrollToBottomRef.current = true;
+          }
+        }
+
         if (!options?.silent && !pendingSearchJumpRef.current) {
           scrollBehaviorModeRef.current = 'instant';
           shouldScrollToBottomRef.current = true;
@@ -1445,6 +1459,40 @@ export function ChatWorkspace({
       user?.id,
     ]
   );
+
+  // R44: catch up when the app comes back to the front. Phones freeze a background page; realtime events
+  // sent meanwhile can be lost (half-open socket), so the chat list and the open chat are fetched again on
+  // return - the same idea as Telegram's getDifference after resume. Cheap: one list + one 40-message page.
+  const hiddenAtRef = useRef<number>(0);
+  const lastResumeSyncRef = useRef<number>(0);
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const catchUp = () => {
+      const now = Date.now();
+      if (now - lastResumeSyncRef.current < 1500) return;
+      lastResumeSyncRef.current = now;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void loadConversations();
+      if (activeConvIdRef.current) void loadMessages(activeConvIdRef.current, { silent: true });
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAtRef.current = Date.now();
+        return;
+      }
+      if (hiddenAtRef.current && Date.now() - hiddenAtRef.current >= 1000) catchUp();
+      hiddenAtRef.current = 0;
+    };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) catchUp();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, [loadConversations, loadMessages]);
 
   // Online / offline network status sync (re-sync conversations & open chat on reconnect)
   useEffect(() => {
