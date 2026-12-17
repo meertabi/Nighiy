@@ -229,6 +229,24 @@ function loadEmojiData(): Promise<EmojiCategoryData[]> {
   return dataPromise;
 }
 
+/**
+ * R44: called in the background (idle) after login - loads the emoji list, runs the one-time support
+ * check and warms the font chunks of the first screen, so "+" / the emoji button opens instantly.
+ */
+export async function preloadEmojiPanel(): Promise<void> {
+  try {
+    const d = await loadEmojiData();
+    detectSupport(d);
+    const first = d.find((c) => c.id === 'smileys') || d[0];
+    const text = [...readRecent().map((r) => r.e), ...(first ? first.items.slice(0, 160).map((it) => it[0]) : [])].join('');
+    if (text && typeof document !== 'undefined' && document.fonts?.load) {
+      await document.fonts.load('28px "P2P Apple Emoji"', text).catch(() => []);
+    }
+  } catch {
+    // offline / chunk failed: the panel loads it on open as before
+  }
+}
+
 const CAT_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   recent: Clock,
   exclusives: Sparkles,
@@ -256,7 +274,10 @@ export function EmojiPicker({ onSelect, onClose, stickers, variant = 'popover' }
   const [query, setQuery] = useState('');
   const [data, setData] = useState<EmojiCategoryData[] | null>(null);
   const [loadError, setLoadError] = useState(false);
-  const [fullRender, setFullRender] = useState(false);
+  // R44: categories are mounted lazily (the visible one first, the rest when scrolled near or when the
+  // phone is idle) instead of ~2,000 buttons in one go - that single big render (plus a relayout of all
+  // of them every time an emoji font chunk arrived) was the lag when "+" opened the panel in the APK.
+  const [shownSecs, setShownSecs] = useState<ReadonlySet<string>>(() => new Set<string>());
   const [activeCat, setActiveCat] = useState('recent');
   const [recent, setRecent] = useState<RecentItem[]>(() => readRecent());
   const [tones, setTones] = useState<Record<string, number>>(() => readTones());
@@ -281,12 +302,6 @@ export function EmojiPicker({ onSelect, onClose, stickers, variant = 'popover' }
     };
   }, []);
 
-  // First paint shows the top of the list right away; the long tail renders one frame later.
-  useEffect(() => {
-    if (!data) return;
-    const id = window.requestAnimationFrame(() => setFullRender(true));
-    return () => window.cancelAnimationFrame(id);
-  }, [data]);
 
   const support = useMemo(() => (data ? detectSupport(data) : null), [data]);
 
@@ -342,6 +357,55 @@ export function EmojiPicker({ onSelect, onClose, stickers, variant = 'popover' }
     for (const c of categories) ids.push(c.id);
     return ids;
   }, [recentList.length, exclusiveEmojis.length, categories]);
+
+  const showSecs = useCallback((ids: string[]) => {
+    setShownSecs((prev) => {
+      if (ids.every((id) => prev.has(id))) return prev;
+      const next = new Set(prev);
+      ids.forEach((id) => next.add(id));
+      return next;
+    });
+  }, []);
+
+  // Mount a category as soon as its placeholder comes near the visible area...
+  useEffect(() => {
+    const sc = scrollRef.current;
+    if (!sc || !categories.length || cleanQuery || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        const ids = entries.filter((e) => e.isIntersecting).map((e) => (e.target as HTMLElement).dataset.sec || '');
+        if (ids.length) showSecs(ids.filter(Boolean));
+      },
+      { root: sc, rootMargin: '600px 0px' }
+    );
+    sc.querySelectorAll<HTMLElement>('section[data-pending="1"]').forEach((el) => io.observe(el));
+    return () => io.disconnect();
+  }, [categories, shownSecs, cleanQuery, showSecs]);
+
+  // ...and the rest one by one whenever the phone is idle, so fast scrolling never meets an empty gap.
+  useEffect(() => {
+    if (!categories.length) return;
+    const next = categories.find((c) => !shownSecs.has(c.id));
+    if (!next) return;
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const first = shownSecs.size === 0;
+    if (first) {
+      showSecs([next.id]);
+      return;
+    }
+    let idle = 0;
+    const t = window.setTimeout(() => {
+      if (w.requestIdleCallback) idle = w.requestIdleCallback(() => showSecs([next.id]), { timeout: 1500 });
+      else showSecs([next.id]);
+    }, 120);
+    return () => {
+      window.clearTimeout(t);
+      if (idle && w.cancelIdleCallback) w.cancelIdleCallback(idle);
+    };
+  }, [categories, shownSecs, showSecs]);
 
   /* ---------------- choose ---------------- */
   const choose = useCallback(
@@ -450,7 +514,7 @@ export function EmojiPicker({ onSelect, onClose, stickers, variant = 'popover' }
   const jumpTo = (id: string) => {
     setQuery('');
     setActiveCat(id);
-    setFullRender(true);
+    showSecs([id]);
     window.requestAnimationFrame(() => {
       const sc = scrollRef.current;
       const el = sc?.querySelector<HTMLElement>(`[data-sec="${id}"]`);
@@ -508,6 +572,31 @@ export function EmojiPicker({ onSelect, onClose, stickers, variant = 'popover' }
       </button>
     );
   };
+
+  // R44: the big grid is memoised - scrolling (category highlight), tone popups etc. no longer re-render
+  // the ~2,000 cells; only a new category, a tone change or new data does.
+  const cellH = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 380px)').matches ? 38 : 42;
+  const categorySections = useMemo(
+    () =>
+      categories.map((c) =>
+        shownSecs.has(c.id) ? (
+          <section
+            key={c.id}
+            data-sec={c.id}
+            className="p2p-emo-sec"
+            style={{ containIntrinsicSize: `auto ${Math.ceil(c.items.length / 8) * cellH + 28}px` }}
+          >
+            <h4 className="p2p-emo-head">{c.title}</h4>
+            <div className="p2p-emo-grid">{c.items.map((it) => renderStd(it))}</div>
+          </section>
+        ) : (
+          <section key={c.id} data-sec={c.id} data-pending="1" style={{ height: Math.ceil(c.items.length / 8) * cellH + 28 }} />
+        )
+      ),
+    // renderStd only depends on `tones`
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [categories, shownSecs, tones, cellH]
+  );
 
   const sheet = variant === 'sheet';
   const sizeClass = sheet
@@ -659,16 +748,7 @@ export function EmojiPicker({ onSelect, onClose, stickers, variant = 'popover' }
                     </div>
                   </section>
                 )}
-                {categories.map((c, idx) =>
-                  fullRender || idx === 0 ? (
-                    <section key={c.id} data-sec={c.id}>
-                      <h4 className="p2p-emo-head">{c.title}</h4>
-                      <div className="p2p-emo-grid">{c.items.map((it) => renderStd(it))}</div>
-                    </section>
-                  ) : (
-                    <section key={c.id} data-sec={c.id} style={{ height: Math.ceil(c.items.length / 8) * 42 + 32 }} />
-                  )
-                )}
+                {categorySections}
               </>
             )}
           </div>

@@ -358,6 +358,7 @@ async function startServer() {
       const vite = await createViteServer({
         server: {
           middlewareMode: true,
+          allowedHosts: true, // dev only: allow sandbox/preview proxy hosts
           hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer, path: '/__vite_hmr' },
         },
         appType: 'spa',

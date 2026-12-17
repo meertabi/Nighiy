@@ -55,6 +55,68 @@ export interface MessageActionMenuProps {
   onClose: () => void;
 }
 
+/**
+ * R44: Android (APK WebView / Chrome) gets the cheap backdrop - dim only, no blur, no shadow filter on
+ * the lifted copy. A full-screen backdrop-filter over a chat full of photos / videos has to re-sample
+ * and blur the whole screen on every frame of the opening animation, which is what made the long-press
+ * menu feel slow on phones (the Windows app never showed it: it opens the light cursor menu instead).
+ * Telegram Android does the same: its blurred menus are limited to high-end devices.
+ */
+const CHEAP_FX =
+  typeof navigator !== 'undefined' &&
+  (/Android/i.test(navigator.userAgent || '') ||
+    (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-transparency: reduce)').matches === true));
+
+/** Static snapshot of a playing / loaded video (the lifted copy must never start a second player). */
+function snapshotMedia(orig: HTMLElement, clone: HTMLElement): void {
+  const ov = orig.querySelectorAll('video');
+  const cv = clone.querySelectorAll('video');
+  cv.forEach((v, i) => {
+    const src = ov[i];
+    const w = src?.clientWidth || v.clientWidth;
+    const h = src?.clientHeight || v.clientHeight;
+    let repl: HTMLElement | null = null;
+    if (src && src.readyState >= 2 && src.videoWidth > 0) {
+      try {
+        const c = document.createElement('canvas');
+        c.width = src.videoWidth;
+        c.height = src.videoHeight;
+        c.getContext('2d')?.drawImage(src, 0, 0, c.width, c.height);
+        repl = c;
+      } catch {
+        repl = null;
+      }
+    }
+    if (!repl && v.poster) {
+      const img = document.createElement('img');
+      img.src = v.poster;
+      repl = img;
+    }
+    if (!repl) repl = document.createElement('div');
+    repl.className = v.className;
+    repl.setAttribute('style', v.getAttribute('style') || '');
+    if (w && h) {
+      repl.style.width = `${w}px`;
+      repl.style.height = `${h}px`;
+    }
+    repl.style.objectFit = getComputedStyle(src || v).objectFit || 'cover';
+    v.replaceWith(repl);
+  });
+  // <canvas> (lottie / GIF stills) clone empty: copy the pixels over.
+  const oc = orig.querySelectorAll('canvas');
+  clone.querySelectorAll('canvas').forEach((c, i) => {
+    const src = oc[i];
+    if (!src || !src.width || !src.height) return;
+    try {
+      c.width = src.width;
+      c.height = src.height;
+      c.getContext('2d')?.drawImage(src, 0, 0);
+    } catch {
+      // tainted / lost context: leave it empty
+    }
+  });
+}
+
 const PAD = 10;
 const GAP = 8;
 const BAR_H = 52;
@@ -414,6 +476,7 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
     if (mode !== 'sheet' || !anchorEl || !previewHostRef.current || !geom) return;
     const host = previewHostRef.current;
     const clone = anchorEl.cloneNode(true) as HTMLElement;
+    snapshotMedia(anchorEl, clone);
     clone.removeAttribute('data-message-bubble');
     clone.querySelectorAll('[id]').forEach((el) => el.removeAttribute('id'));
     // the bubble's own ⋮ button / heart burst are not part of the lifted copy
@@ -519,8 +582,13 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
   const body =
     mode === 'sheet' ? (
       <div className="fixed inset-0 z-[70]" style={{ touchAction: 'none' }} data-message-action-menu="true" {...isolate}>
+        {/* R44: the blur layer (not on Android) is static; only the dim layer fades - animating the
+            opacity of a backdrop-filter element forces the blur to be redrawn on every frame. */}
+        {!CHEAP_FX && (
+          <div className="absolute inset-0 pointer-events-none" style={{ WebkitBackdropFilter: 'blur(3px)', backdropFilter: 'blur(3px)' }} />
+        )}
         <motion.div
-          className="absolute inset-0 bg-black/35 dark:bg-black/55 backdrop-blur-[3px]"
+          className={`absolute inset-0 ${CHEAP_FX ? 'bg-black/45 dark:bg-black/60' : 'bg-black/35 dark:bg-black/55'}`}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           transition={{ duration: 0.16 }}
@@ -542,8 +610,8 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
                 height: geom.rect.height * geom.scale,
                 overflow: 'visible',
               }}
-              initial={{ y: 0, scale: 1 }}
-              animate={{ y: geom.shift, scale: 1.015 }}
+              initial={{ y: 0 }}
+              animate={{ y: geom.shift }}
               transition={{ type: 'spring', stiffness: 420, damping: 34 }}
             >
               <div
@@ -552,7 +620,7 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
                   transform: geom.scale < 1 ? `scale(${geom.scale})` : undefined,
                   transformOrigin: isMine ? 'top right' : 'top left',
                   width: geom.rect.width,
-                  filter: 'drop-shadow(0 10px 24px rgba(0,0,0,0.22))',
+                  filter: CHEAP_FX ? undefined : 'drop-shadow(0 10px 24px rgba(0,0,0,0.22))',
                 }}
               />
             </motion.div>

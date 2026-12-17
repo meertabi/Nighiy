@@ -191,7 +191,8 @@ import { findMikoCommandSuggestions, type MikoCommand } from '../lib/mikoCommand
 import { IosSettingsSheet } from './IosSettingsSheet.tsx';
 import { IosYouTab } from './IosYouTab.tsx';
 import { LiquidGlassDock, type SidebarTabId } from './LiquidGlassDock.tsx';
-import { useAppMode } from '../lib/appMode.ts';
+import { nextAppMode, useAppMode } from '../lib/appMode.ts';
+import { startIdlePreload } from '../lib/idlePreload.ts';
 import {
   containsExclusiveShortcode,
   fetchExclusiveCatalog,
@@ -285,6 +286,9 @@ function groupSenderColor(userId: string): string {
   for (let i = 0; i < userId.length; i += 1) h = (h * 31 + userId.charCodeAt(i)) >>> 0;
   return GROUP_NAME_COLORS[h % GROUP_NAME_COLORS.length];
 }
+
+/** R44: id of the "Groups" filter chip (never a valid custom list name). */
+const GROUPS_FILTER_ID = '__groups';
 
 export function ChatWorkspace({
   activeConversationId,
@@ -470,12 +474,17 @@ export function ChatWorkspace({
   const [, setLiquidGlassPref, liquidGlassActive] = useLiquidGlassPref();
   // Round 36: Simple mode hides the Translate section; Advanced = the full app (default).
   const [appMode, setAppMode] = useAppMode();
-  const simpleMode = appMode === 'simple';
+  // R44: Focus mode = only Chats (Translate, Calls and You are hidden; calls still ring in the background).
+  const focusMode = appMode === 'focus';
+  // "simpleMode" = Translate is hidden (Simple and Focus both hide it).
+  const simpleMode = appMode === 'simple' || focusMode;
   const simpleModeRef = useRef(simpleMode);
   simpleModeRef.current = simpleMode;
-  // Switching to Simple while the Translate tab is open (e.g. from another tab/window) -> back to Chats.
+  const focusModeRef = useRef(focusMode);
+  focusModeRef.current = focusMode;
+  // Switching mode while a hidden tab is open (e.g. from another tab/window) -> back to Chats.
   useEffect(() => {
-    if (simpleMode && sidebarTab === 'translate') {
+    if ((simpleMode && sidebarTab === 'translate') || (focusMode && sidebarTab !== 'chats')) {
       setSidebarTabState('chats');
       try {
         window.sessionStorage.setItem('p2p_sidebar_tab', 'chats');
@@ -483,7 +492,7 @@ export function ChatWorkspace({
         // ignore
       }
     }
-  }, [simpleMode, sidebarTab]);
+  }, [simpleMode, focusMode, sidebarTab]);
   const [safetyModalOpen, setSafetyModalOpen] = useState(false);
   const [safetyNumber, setSafetyNumber] = useState<string>('');
   const [trustedPopupPeer, setTrustedPopupPeer] = useState<{
@@ -629,6 +638,9 @@ export function ChatWorkspace({
   // invisible pack tag; applying it here (once per message) makes the pack appear in the sticker panel
   // on every device that opens the Miko chat. Only Miko's own messages in the Miko chat count.
   setStickerOwner(user?.id);
+  // R44: after login (and again whenever the device comes back online) warm up stickers, emoji and the
+  // menus' lazy parts in the background while the phone is idle, so nothing has to load on tap.
+  useEffect(() => (user?.id ? startIdlePreload(user.id) : undefined), [user?.id]);
   useEffect(() => {
     if (!user?.id || activeConversation?.peer?.id !== 'companion-miko-001') return;
     const fromMiko = messages.filter((m) => m.senderId === 'companion-miko-001' && !m.deletedForEveryone);
@@ -3854,6 +3866,10 @@ export function ChatWorkspace({
   const setSidebarTab = useCallback(
     (next: SidebarTabId) => {
       const order: SidebarTabId[] = ['translate', 'calls', 'chats', 'you'];
+      if (focusModeRef.current && next !== 'chats') {
+        showToast('Focus mode shows only Chats. Change App Mode from the ⋮ menu.', 'info');
+        return;
+      }
       if (next === 'translate' && simpleModeRef.current) {
         showToast('Translate is hidden in Simple mode. Switch to Advanced mode from the ⋮ menu.', 'info');
         return;
@@ -4523,6 +4539,8 @@ export function ChatWorkspace({
         return (c.unreadCount || 0) > 0 || Boolean(c.isMarkedUnread);
       }
       if (chatFilter === 'favorites') return Boolean(c.isFavorite);
+      // R44: "Groups" chip (WhatsApp). The id can't clash with a custom list name.
+      if (chatFilter === GROUPS_FILTER_ID) return Boolean(c.isGroup);
       if (chatFilter !== 'all') {
         return Array.isArray(c.lists) && c.lists.includes(chatFilter);
       }
@@ -5200,14 +5218,16 @@ export function ChatWorkspace({
                         <button
                           type="button"
                           onClick={() => {
-                            const next = simpleMode ? 'advanced' : 'simple';
+                            // R44: Advanced -> Simple -> Focus -> Advanced
+                            const next = nextAppMode(appMode);
                             setAppMode(next);
                             setSidebarMenuOpen(false);
-                            if (next === 'simple' && sidebarTab === 'translate') setSidebarTab('chats');
                             showToast(
                               next === 'simple'
                                 ? 'Simple mode on: Translate is hidden.'
-                                : 'Advanced mode on: all features are back.',
+                                : next === 'focus'
+                                  ? 'Focus mode on: only Chats. Calls still ring as usual.'
+                                  : 'Advanced mode on: all features are back.',
                               'success'
                             );
                           }}
@@ -5218,7 +5238,7 @@ export function ChatWorkspace({
                             <span>App Mode</span>
                           </span>
                           <span className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
-                            {simpleMode ? 'SIMPLE' : 'ADVANCED'}
+                            {appMode === 'focus' ? 'FOCUS' : appMode === 'simple' ? 'SIMPLE' : 'ADVANCED'}
                           </span>
                         </button>
                         <PWAInstallButton
@@ -5469,7 +5489,9 @@ export function ChatWorkspace({
             const dx = t.clientX - start.x;
             const dy = t.clientY - start.y;
             if (Math.abs(dx) >= 68 && Math.abs(dx) > Math.abs(dy) * 1.45) {
-              const order: SidebarTabId[] = simpleMode
+              const order: SidebarTabId[] = focusMode
+                ? ['chats']
+                : simpleMode
                 ? ['calls', 'chats', 'you']
                 : ['translate', 'calls', 'chats', 'you'];
               const idx = order.indexOf(sidebarTab);
@@ -5780,6 +5802,7 @@ export function ChatWorkspace({
                               label: unreadChatsCount > 0 ? `Unread ${unreadChatsCount}` : 'Unread',
                             },
                             { id: 'favorites', label: 'Favorites' },
+                            { id: GROUPS_FILTER_ID, label: 'Groups' },
                             ...availableCustomLists.map((l) => ({ id: l, label: l })),
                           ].map((chip) => {
                             const active = chatFilter === chip.id;
@@ -5820,15 +5843,32 @@ export function ChatWorkspace({
                           </div>
                           <div className="space-y-1">
                             <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                              {convSearch ? 'No matching chats or messages' : 'No conversations yet'}
+                              {convSearch
+                                ? 'No matching chats or messages'
+                                : chatFilter === GROUPS_FILTER_ID
+                                  ? 'No groups yet'
+                                  : 'No conversations yet'}
                             </p>
                             <p className="text-xs text-slate-500 dark:text-zinc-400">
                               {convSearch
                                 ? 'Try a different keyword or clear the search filter.'
-                                : 'Tap the green + button above to find someone and start an encrypted chat.'}
+                                : chatFilter === GROUPS_FILTER_ID
+                                  ? 'Groups you create or join will show up here.'
+                                  : 'Tap the green + button above to find someone and start an encrypted chat.'}
                             </p>
                           </div>
-                          {!convSearch && (
+                          {!convSearch && chatFilter === GROUPS_FILTER_ID && (
+                            <div className="flex items-center justify-center">
+                              <button
+                                type="button"
+                                onClick={() => setCreateGroupOpen(true)}
+                                className="px-4 py-2 text-xs font-semibold text-white bg-[#21C063] hover:bg-[#1bb059] rounded-full transition-colors"
+                              >
+                                New Group
+                              </button>
+                            </div>
+                          )}
+                          {!convSearch && chatFilter !== GROUPS_FILTER_ID && (
                             <div className="flex flex-wrap items-center justify-center gap-2">
                               <button
                                 type="button"
@@ -5876,7 +5916,7 @@ export function ChatWorkspace({
                           {filteredConversations.map(renderConversationRow)}
 
                           {/* Quick Saved Messages shortcut */}
-                          {!conversations.some((c) => c.isSelfChat) && !convSearch.trim() && (
+                          {!conversations.some((c) => c.isSelfChat) && !convSearch.trim() && chatFilter !== GROUPS_FILTER_ID && (
                             <button
                               type="button"
                               onClick={openSavedMessages}
@@ -6064,6 +6104,7 @@ export function ChatWorkspace({
           <div className="fixed bottom-0 inset-x-0 md:static z-20 pointer-events-none">
             <LiquidGlassDock
               hideTranslate={simpleMode}
+              onlyChats={focusMode}
               activeTab={sidebarTab}
               onSelectTab={setSidebarTab}
               unreadChatsCount={unreadChatsCount}

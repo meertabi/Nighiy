@@ -7,6 +7,7 @@ import {
   clearRecentStickers,
   deleteMySticker,
   fetchPackMeta,
+  getCachedPackMeta,
   listFavStickers,
   listImportedPacks,
   listMyStickers,
@@ -188,21 +189,24 @@ export function StickerPanel({
 
   const importedId = active.startsWith('p:') ? active.slice(2) : '';
   const notoPack = active.startsWith('n:') ? NOTO_STICKER_PACKS.find((p) => p.id === active.slice(2)) : undefined;
-  const [meta, setMeta] = useState<PackMetaPublic | null>(null);
-  const [metaState, setMetaState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  // R44: the pack's details come from the device copy in the very first frame (no "Loading…" flash,
+  // no server round trip); only a pack that was never opened on this device has to be fetched.
+  const [fetched, setFetched] = useState<{ id: string; meta: PackMetaPublic | null } | null>(null);
+  const cachedMeta = useMemo(() => (importedId ? getCachedPackMeta(importedId) : null), [importedId]);
+  const meta: PackMetaPublic | null =
+    (fetched && fetched.id === importedId ? fetched.meta : null) || cachedMeta;
+  const metaState: 'idle' | 'loading' | 'ready' | 'error' = !importedId
+    ? 'idle'
+    : meta
+      ? 'ready'
+      : fetched && fetched.id === importedId
+        ? 'error'
+        : 'loading';
   useEffect(() => {
-    if (!importedId) {
-      setMeta(null);
-      setMetaState('idle');
-      return;
-    }
+    if (!importedId) return;
     let cancelled = false;
-    setMeta(null);
-    setMetaState('loading');
     void fetchPackMeta(importedId).then((m) => {
-      if (cancelled) return;
-      setMeta(m);
-      setMetaState(m ? 'ready' : 'error');
+      if (!cancelled) setFetched({ id: importedId, meta: m });
     });
     return () => {
       cancelled = true;

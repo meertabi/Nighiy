@@ -14,6 +14,8 @@ interface LiquidGlassDockProps {
   userAvatarUrl?: string | null;
   /** Simple mode (Round 36): hide the Translate tab. */
   hideTranslate?: boolean;
+  /** Focus mode (Round 44): only the Chats tab. */
+  onlyChats?: boolean;
 }
 
 const TABS: { id: SidebarTabId; label: string }[] = [
@@ -31,8 +33,13 @@ export function LiquidGlassDock({
   userDisplayName,
   userAvatarUrl,
   hideTranslate = false,
+  onlyChats = false,
 }: LiquidGlassDockProps) {
-  const tabs = hideTranslate ? TABS.filter((t) => t.id !== 'translate') : TABS;
+  const tabs = onlyChats
+    ? TABS.filter((t) => t.id === 'chats')
+    : hideTranslate
+      ? TABS.filter((t) => t.id !== 'translate')
+      : TABS;
   const dockRef = useRef<HTMLDivElement | null>(null);
   const [scrubTab, setScrubTab] = useState<SidebarTabId | null>(null);
   const pointerDownPosRef = useRef<{ x: number; moved: boolean; pointerId: number } | null>(null);
@@ -115,7 +122,7 @@ export function LiquidGlassDock({
           onPointerCancel={handlePointerCancel}
           role="tablist"
           aria-label="Primary navigation"
-          className={`lg-dock pointer-events-auto ios-glass-pill w-full max-w-[392px] h-[56px] p-1 rounded-full grid ${tabs.length === 3 ? 'grid-cols-3' : 'grid-cols-4'} items-stretch select-none touch-none`}
+          className={`lg-dock pointer-events-auto ios-glass-pill ${tabs.length === 1 ? 'w-[132px]' : 'w-full max-w-[392px]'} h-[56px] p-1 rounded-full grid ${tabs.length === 1 ? 'grid-cols-1' : tabs.length === 3 ? 'grid-cols-3' : 'grid-cols-4'} items-stretch select-none touch-none`}
         >
           {tabs.map((tab) => {
             const isActive = visualActive === tab.id;

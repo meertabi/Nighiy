@@ -1165,6 +1165,11 @@ html.p2p-media-focus #root {
 }
 
 /* R42: emoji panel (EmojiPicker.tsx) - plain CSS so ~2,000 cells stay cheap */
+/* R44: categories outside the visible area are skipped by layout / paint (size kept by
+   contain-intrinsic-size set inline), so scrolling the panel stays smooth on Android WebView. */
+.p2p-emo-sec {
+  content-visibility: auto;
+}
 .p2p-emo-grid {
   display: grid;
   grid-template-columns: repeat(8, minmax(0, 1fr));

@@ -371,16 +371,96 @@ export function removeImportedPack(id: string, owner: string = currentStickerOwn
     owner,
     listImportedPacks(owner).filter((p) => p.id !== id)
   );
+  // keep favourites / recents of this pack drawable: its stored details are only freed by
+  // pruneStoredMeta() when the device runs out of space.
 }
 
 const metaMemory = new Map<string, PackMetaPublic>();
 const metaInflight = new Map<string, Promise<PackMetaPublic | null>>();
 
-/** Pack details (title + sticker list) through our server. null when unavailable. */
-export function fetchPackMeta(id: string): Promise<PackMetaPublic | null> {
-  if (!isValidPackId(id)) return Promise.resolve(null);
+// R44: pack details are kept ON THE DEVICE (Telegram keeps installed sets locally too), so the sticker
+// panel draws a pack from local data at once - even right after an app restart, offline, or while the
+// server is fetching the pack from Telegram again. The server copy is only used to refresh it quietly.
+const META_STORE_PREFIX = 'p2p_sticker_meta_v1:';
+const META_REFRESH_MS = 24 * 60 * 60 * 1000;
+const metaSavedAt = new Map<string, number>();
+
+type StoredMeta = { at: number; m: [string, string, string, number, [number, PackStickerFormat, string][]] };
+
+function readStoredMeta(id: string): PackMetaPublic | null {
+  try {
+    const raw = localStorage.getItem(META_STORE_PREFIX + id);
+    if (!raw) return null;
+    const st = JSON.parse(raw) as StoredMeta;
+    const [mid, title, source, count, list] = st.m;
+    if (mid !== id || !Array.isArray(list)) return null;
+    metaSavedAt.set(id, Number(st.at) || 0);
+    return {
+      id: mid,
+      title: String(title),
+      source: source === 'telegram' ? 'telegram' : 'getstickerpack',
+      count: Number(count) || list.length,
+      stickers: list.map(([i, fmt, emoji]) => ({ i, fmt, emoji })),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredMeta(meta: PackMetaPublic): void {
+  const st: StoredMeta = {
+    at: Date.now(),
+    m: [meta.id, meta.title, meta.source, meta.count, meta.stickers.map((x) => [x.i, x.fmt, x.emoji])],
+  };
+  const body = JSON.stringify(st);
+  metaSavedAt.set(meta.id, st.at);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      localStorage.setItem(META_STORE_PREFIX + meta.id, body);
+      return;
+    } catch {
+      // Storage full: drop the stored details of packs that are no longer installed, then retry.
+      if (!pruneStoredMeta()) return;
+    }
+  }
+}
+
+/** Removes stored pack details nobody on this device uses any more. true when something was freed. */
+function pruneStoredMeta(): boolean {
+  try {
+    const keep = new Set<string>();
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i) || '';
+      if (!k.startsWith('p2p_sticker_packs_v1:')) continue;
+      try {
+        for (const p of JSON.parse(localStorage.getItem(k) || '[]')) if (p && p.id) keep.add(String(p.id));
+      } catch {
+        // ignore
+      }
+    }
+    const drop: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i) || '';
+      if (k.startsWith(META_STORE_PREFIX) && !keep.has(k.slice(META_STORE_PREFIX.length))) drop.push(k);
+    }
+    drop.forEach((k) => localStorage.removeItem(k));
+    return drop.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Pack details already on this device (memory or local storage) - synchronous, no network. */
+export function getCachedPackMeta(id: string): PackMetaPublic | null {
+  if (!isValidPackId(id)) return null;
   const hit = metaMemory.get(id);
-  if (hit) return Promise.resolve(hit);
+  if (hit) return hit;
+  const stored = readStoredMeta(id);
+  if (stored) metaMemory.set(id, stored);
+  return stored;
+}
+
+function fetchPackMetaFromServer(id: string): Promise<PackMetaPublic | null> {
   const running = metaInflight.get(id);
   if (running) return running;
   const job = (async () => {
@@ -389,6 +469,7 @@ export function fetchPackMeta(id: string): Promise<PackMetaPublic | null> {
       const meta = await apiRequest<PackMetaPublic>(`/stickers/pack/${encodeURIComponent(id)}`);
       if (!meta || !Array.isArray(meta.stickers)) return null;
       metaMemory.set(id, meta);
+      writeStoredMeta(meta);
       return meta;
     } catch {
       return null;
@@ -396,6 +477,21 @@ export function fetchPackMeta(id: string): Promise<PackMetaPublic | null> {
   })().finally(() => metaInflight.delete(id));
   metaInflight.set(id, job);
   return job;
+}
+
+/**
+ * Pack details (title + sticker list). Answers from the device copy at once when there is one (and
+ * refreshes it from the server in the background once a day); otherwise asks our server.
+ * null when unavailable.
+ */
+export function fetchPackMeta(id: string): Promise<PackMetaPublic | null> {
+  if (!isValidPackId(id)) return Promise.resolve(null);
+  const local = getCachedPackMeta(id);
+  if (local) {
+    if (Date.now() - (metaSavedAt.get(id) || 0) > META_REFRESH_MS) void fetchPackMetaFromServer(id);
+    return Promise.resolve(local);
+  }
+  return fetchPackMetaFromServer(id);
 }
 
 /** Adds a pack to this device's list (fetches its title / size first). */

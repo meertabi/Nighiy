@@ -189,6 +189,29 @@ export default defineConfig(() => {
               },
             },
             {
+              // R44: sticker pack thumbnails (sticker panel grid / pack icons) are kept on the device like
+              // Telegram's local sticker cache, so the panel draws them instantly, offline and after the
+              // server forgot the pack. Files never change for a given pack id + index.
+              urlPattern: ({ url }) => /^\/api\/stickers\/pack\/[^/]+\/\d{1,3}t$/.test(url.pathname),
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'p2p-sticker-thumbs-v1',
+                expiration: { maxEntries: 6000, maxAgeSeconds: 60 * 60 * 24 * 365, purgeOnQuotaError: true },
+                cacheableResponse: { statuses: [200] },
+              },
+            },
+            {
+              // R44: full sticker files (animated GIF / TGS / WEBM shown in chats); fewer kept, they are bigger.
+              urlPattern: ({ url }) => /^\/api\/stickers\/pack\/[^/]+\/\d{1,3}$/.test(url.pathname),
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'p2p-sticker-files-v1',
+                // animated GIF stickers can be 1-4 MB each: keep the most recent ones only
+                expiration: { maxEntries: 150, maxAgeSeconds: 60 * 60 * 24 * 90, purgeOnQuotaError: true },
+                cacheableResponse: { statuses: [200] },
+              },
+            },
+            {
               urlPattern: ({ url }) => url.pathname.startsWith('/api/exclusives/asset/'),
               handler: 'CacheFirst',
               options: {
