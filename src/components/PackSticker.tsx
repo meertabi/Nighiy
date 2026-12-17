@@ -32,13 +32,18 @@ export function PackSticker({
   const box: React.CSSProperties = { width: size, height: size };
   const label = emoji ? `${emoji} sticker` : 'Sticker';
 
+  // R47: in a chat bubble the still is the FIRST thing painted, so it loads eagerly at high priority
+  // (the sticker panel grid keeps lazy loading). It is the same URL the sender's sticker panel already
+  // showed, so on the sender's side it comes straight from the image cache (no blank bubble).
+  const inBubble = variant === 'full';
   const still = (src: string | null | undefined, onError?: () => void) =>
     src ? (
       <img
         src={src}
         alt={label}
         draggable={false}
-        loading="lazy"
+        loading={inBubble ? 'eager' : 'lazy'}
+        fetchPriority={inBubble ? 'high' : 'auto'}
         decoding="async"
         onError={onError}
         className="absolute inset-0 w-full h-full object-contain pointer-events-none select-none"
@@ -83,7 +88,7 @@ export function PackSticker({
     // R43: animated getstickerpack sticker (512 px GIF, 1-4 MB). The light still (the encrypted copy
     // that came with the message, or the server's first-frame PNG) shows at once; the animation
     // fades in over it as soon as it has loaded, so there is never an empty box or a half-drawn GIF.
-    return <GifPackSticker src={packFileUrl(packId, index)} box={box} label={label} still={still(fallbackSrc || packFileUrl(packId, index, true))} onFail={() => setFailed(true)} />;
+    return <GifPackSticker src={packFileUrl(packId, index)} box={box} label={label} still={still(fallbackSrc || packFileUrl(packId, index, true), () => setFailed(true))} />;
   }
 
   if (fmt === 'webm') {
@@ -104,25 +109,48 @@ export function PackSticker({
     );
   }
 
+  if (fallbackSrc) {
+    return (
+      <div className="relative" style={box} role="img" aria-label={label}>
+        {still(fallbackSrc)}
+      </div>
+    );
+  }
+
+  // R47: a WebP sticker is its own preview (the server sends the same file for both URLs) -> one image.
+  if (fmt === 'webp') {
+    return (
+      <div className="relative" style={box} role="img" aria-label={label}>
+        {still(packFileUrl(packId, index, true), () => setFailed(true))}
+      </div>
+    );
+  }
+
+  // R47: PNG (getstickerpack, 512 px, 100-500 KB): the ~192 px still paints at once (cached from the
+  // sticker panel on the sender's side, a few KB for the receiver); the sharp original fades in over it.
   return (
-    <div className="relative" style={box} role="img" aria-label={label}>
-      {fallbackSrc ? still(fallbackSrc) : still(packFileUrl(packId, index), () => setFailed(true))}
-    </div>
+    <GifPackSticker
+      src={packFileUrl(packId, index)}
+      box={box}
+      label={label}
+      still={still(packFileUrl(packId, index, true), () => setFailed(true))}
+    />
   );
 }
 
+/** Still preview first, the full file fades in over it once loaded (R43 GIF; R47 also sharp PNG). */
 function GifPackSticker({
   src,
   box,
   label,
   still,
-  onFail,
+  lowPriority = true,
 }: {
   src: string;
   box: React.CSSProperties;
   label: string;
   still: React.ReactNode;
-  onFail: () => void;
+  lowPriority?: boolean;
 }) {
   const [loaded, setLoaded] = useState(false);
   return (
@@ -135,11 +163,9 @@ function GifPackSticker({
         draggable={false}
         decoding="async"
         // R45: the big animated GIF loads after messages / stills (its still preview is already showing).
-        fetchPriority="low"
+        fetchPriority={lowPriority ? 'low' : 'auto'}
         onLoad={() => setLoaded(true)}
-        onError={() => {
-          if (!loaded) onFail();
-        }}
+        // R47: if the full file fails, the still simply stays (never an empty box).
         className="absolute inset-0 w-full h-full object-contain pointer-events-none select-none transition-opacity duration-200"
         style={{ opacity: loaded ? 1 : 0 }}
       />

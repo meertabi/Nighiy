@@ -16,7 +16,7 @@
  * hosts are ever contacted (no SSRF). The bot token never leaves the server.
  */
 
-import { gifFirstFramePng, isGif } from './gifThumb.ts';
+import { gifFirstFramePng, isGif, pngThumbnail } from './gifThumb.ts';
 
 export type StickerFormat = 'webp' | 'png' | 'tgs' | 'webm' | 'gif';
 
@@ -58,7 +58,7 @@ const MAX_STICKERS = 300;
 const FETCH_TIMEOUT_MS = 12_000;
 const META_TTL_MS = 6 * 60 * 60 * 1000;
 const META_MAX = 300;
-const FILE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const FILE_CACHE_MAX_BYTES = 96 * 1024 * 1024;
 const FILE_MAX_BYTES = 1024 * 1024;
 /** Round 43: animated getstickerpack stickers are 512 px GIFs (seen up to ~4 MB). */
 const GIF_MAX_BYTES = 8 * 1024 * 1024;
@@ -348,18 +348,124 @@ function sniffOk(buf: Buffer, fmt: StickerFormat): boolean {
   return false;
 }
 
-/** Bytes of one sticker (thumb=true: small static preview for the picker grid). */
-export async function getPackStickerFile(
+type StickerFile = { buf: Buffer; type: string };
+
+function cacheFile(key: string, out: StickerFile): void {
+  const old = fileCache.get(key);
+  if (old) {
+    fileCacheBytes -= old.buf.length;
+    fileCache.delete(key);
+  }
+  fileCache.set(key, out);
+  fileCacheBytes += out.buf.length;
+  while (fileCacheBytes > FILE_CACHE_MAX_BYTES && fileCache.size > 1) {
+    const oldestKey = fileCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const o = fileCache.get(oldestKey);
+    fileCache.delete(oldestKey);
+    fileCacheBytes -= o?.buf.length || 0;
+  }
+}
+
+/** R47: last file extension seen per getstickerpack pack (static packs are png, animated gif). */
+const gspExtByPack = new Map<string, GspExt>();
+
+/**
+ * R47: one getstickerpack original, straight from its fixed storage URL. The sticker URL only depends
+ * on (slug, number, extension), so a chat bubble never has to wait for the pack's metadata (resolving a
+ * pack the first time / after a restart probes the whole pack and took seconds).
+ */
+/** Like readLimited, but hands the bytes received so far to `onProgress` (about every 48 KB). */
+async function readLimitedProgressive(res: Response, max: number, onProgress: (sofar: Buffer) => boolean): Promise<Buffer> {
+  const len = Number(res.headers.get('content-length') || 0);
+  if (len && len > max) throw new StickerPackError('Sticker file is too large.', 502);
+  if (!res.body) return readLimited(res, max);
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let lastReport = 0;
+  let wanted = true; // the callback returns true once it has what it needs
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    chunks.push(Buffer.from(value));
+    total += value.length;
+    if (total > max) {
+      void reader.cancel().catch(() => {});
+      throw new StickerPackError('Sticker file is too large.', 502);
+    }
+    if (wanted && total - lastReport >= 48 * 1024) {
+      lastReport = total;
+      try {
+        if (onProgress(Buffer.concat(chunks, total))) wanted = false;
+      } catch {
+        // the callback must never break the download
+      }
+    }
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function fetchGspOriginal(
   id: string,
   index: number,
-  thumb: boolean
-): Promise<{ buf: Buffer; type: string }> {
-  const meta = await resolvePack(id);
-  if (!Number.isInteger(index) || index < 0 || index >= meta.stickers.length) {
+  knownUrl?: string,
+  knownFmt?: StickerFormat,
+  onProgress?: (sofar: Buffer) => boolean
+): Promise<Buffer> {
+  const slug = id.slice(4);
+  const tries: { url: string; fmt: GspExt }[] = [];
+  if (knownUrl && knownUrl.startsWith('https://s3.getstickerpack.com/')) {
+    tries.push({ url: knownUrl, fmt: (knownFmt === 'gif' || knownFmt === 'webp' ? knownFmt : 'png') as GspExt });
+  } else {
+    const first = gspExtByPack.get(id) || 'png';
+    for (const ext of [first, ...GSP_EXTS.filter((e) => e !== first)]) tries.push({ url: gspImageUrl(slug, index + 1, ext), fmt: ext });
+  }
+  for (const t of tries) {
+    let res: Response;
+    try {
+      res = await fetchWithTimeout(
+        t.url,
+        { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; P2PChatsStickerImport/1.0)' } },
+        t.fmt === 'gif' ? 30_000 : FETCH_TIMEOUT_MS
+      );
+    } catch {
+      continue;
+    }
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
+      continue;
+    }
+    const max = t.fmt === 'gif' ? GIF_MAX_BYTES : FILE_MAX_BYTES;
+    const buf = onProgress && t.fmt === 'gif' ? await readLimitedProgressive(res, max, onProgress) : await readLimited(res, max);
+    gspExtByPack.set(id, t.fmt);
+    if (gspExtByPack.size > 2000) {
+      const oldest = gspExtByPack.keys().next().value;
+      if (oldest !== undefined) gspExtByPack.delete(oldest);
+    }
+    return buf;
+  }
+  throw new StickerPackError('Sticker file is not available.', 502);
+}
+
+/**
+ * Bytes of one sticker (thumb=true: small still preview - sticker panel grid and the first paint of a
+ * sticker in a chat bubble).
+ * R47 (sticker shown blank for ~3 s after sending):
+ * - getstickerpack files no longer wait for the pack metadata (see fetchGspOriginal);
+ * - stale pack metadata is still used for files (refreshed in the background) - URLs never change;
+ * - one upstream download fills BOTH cache entries (original + still), so the receiver's still and the
+ *   animation are served from memory;
+ * - static PNG stickers get a real ~192 px still (was the full 512 px original, 100-500 KB).
+ */
+export async function getPackStickerFile(id: string, index: number, thumb: boolean): Promise<StickerFile> {
+  if (!isValidPackId(id)) throw new StickerPackError('Invalid sticker pack.', 400);
+  if (!Number.isInteger(index) || index < 0 || index >= MAX_STICKERS) {
     throw new StickerPackError('Sticker not found.', 404);
   }
-  const gifThumb = thumb && meta.source === 'getstickerpack' && meta.stickers[index]?.fmt === 'gif';
-  const key = `${id}/${index}${(thumb && meta.source === 'telegram') || gifThumb ? 't' : ''}`;
+  const isTg = id.startsWith('tg.');
+  const key = `${id}/${index}${thumb ? 't' : ''}`;
   const hit = fileCache.get(key);
   if (hit) {
     fileCache.delete(key);
@@ -368,67 +474,121 @@ export async function getPackStickerFile(
   }
   const running = fileInflight.get(key);
   if (running) return running;
-  const job = (async () => {
-    const s = meta.stickers[index];
-    let out: { buf: Buffer; type: string };
-    if (meta.source === 'telegram') {
+
+  // Telegram packs need the file ids (one getStickerSet call); getstickerpack packs don't.
+  const cachedMeta = metaCache.get(id);
+  if (cachedMeta && Date.now() - cachedMeta.at >= META_TTL_MS) void resolvePack(id).catch(() => {});
+  const meta = cachedMeta?.meta || (isTg ? await resolvePack(id) : null);
+  if (!cachedMeta && !isTg) void resolvePack(id).catch(() => {}); // fill the metadata for later, in the background
+  if (meta && index >= meta.stickers.length && (isTg || Date.now() - (cachedMeta?.at || 0) < META_TTL_MS)) {
+    throw new StickerPackError('Sticker not found.', 404);
+  }
+
+  const fullKey = `${id}/${index}`;
+  const thumbKey = `${id}/${index}t`;
+
+  if (isTg) {
+    const job = (async (): Promise<StickerFile> => {
+      const s = meta!.stickers[index];
       if (thumb && s.fmt !== 'webp' && s.tgThumb) {
         const buf = await tgDownload(s.tgThumb);
         // Telegram thumbnails are webp or jpeg
         const isWebp = buf.toString('ascii', 0, 4) === 'RIFF';
         const isJpeg = buf[0] === 0xff && buf[1] === 0xd8;
         if (!isWebp && !isJpeg) throw new StickerPackError('Sticker preview is not available.', 502);
-        out = { buf, type: isWebp ? 'image/webp' : 'image/jpeg' };
+        const out = { buf, type: isWebp ? 'image/webp' : 'image/jpeg' };
+        cacheFile(thumbKey, out);
+        return out;
+      }
+      const buf = await tgDownload(String(s.tgFile));
+      if (!sniffOk(buf, s.fmt)) throw new StickerPackError('Sticker file is not valid.', 502);
+      const out = { buf, type: MIME[s.fmt] };
+      cacheFile(fullKey, out);
+      if (s.fmt === 'webp') cacheFile(thumbKey, out); // a webp sticker is its own preview
+      return out;
+    })().finally(() => fileInflight.delete(key));
+    fileInflight.set(key, job);
+    return job;
+  }
+
+  // getstickerpack: ONE upstream download fills both the original and the still. For an animated GIF
+  // (1.5-6 MB) the still is cut from the FIRST frame as soon as that frame has arrived (usually within
+  // the first 5-10 % of the file), so the receiver's sticker paints long before the whole GIF is here.
+  let stillReady: StickerFile | null = null;
+  let resolveEarly: (v: StickerFile) => void = () => {};
+  const early = new Promise<StickerFile>((r) => {
+    resolveEarly = r;
+  });
+  const both = (async (): Promise<{ full: StickerFile; still: StickerFile }> => {
+    const s = meta?.stickers[index];
+    const buf = await fetchGspOriginal(id, index, s?.url, s?.fmt, (sofar) => {
+      if (stillReady) return true;
+      if (!isGif(sofar)) return true;
+      try {
+        stillReady = { buf: gifFirstFramePng(sofar, 192), type: 'image/png' };
+      } catch {
+        return false; // first frame not complete yet
+      }
+      cacheFile(thumbKey, stillReady);
+      resolveEarly(stillReady);
+      return true;
+    });
+    const isPng = buf[0] === 0x89 && buf.toString('ascii', 1, 4) === 'PNG';
+    const isWebp = buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP';
+    const isJpeg = buf[0] === 0xff && buf[1] === 0xd8;
+    let full: StickerFile;
+    let still: StickerFile;
+    if (isGif(buf)) {
+      full = { buf, type: 'image/gif' };
+      if (stillReady) {
+        still = stillReady;
       } else {
-        const buf = await tgDownload(String(s.tgFile));
-        if (!sniffOk(buf, s.fmt)) throw new StickerPackError('Sticker file is not valid.', 502);
-        out = { buf, type: MIME[s.fmt] };
+        try {
+          still = { buf: gifFirstFramePng(buf, 192), type: 'image/png' };
+        } catch {
+          still = full;
+        }
+      }
+    } else if (isPng || isWebp || isJpeg) {
+      full = { buf, type: isPng ? 'image/png' : isWebp ? 'image/webp' : 'image/jpeg' };
+      still = full;
+      if (isPng && buf.length > 24 * 1024) {
+        try {
+          const small = pngThumbnail(buf, 192);
+          if (small.length < buf.length) still = { buf: small, type: 'image/png' };
+        } catch {
+          // interlaced / unusual PNG: the original is the preview
+        }
       }
     } else {
-      // The site's resized thumbnails are JPEG on a dark background, so the original (transparent) PNG is used.
-      const url = String(s.url || '');
-      if (!url.startsWith('https://s3.getstickerpack.com/')) throw new StickerPackError('Sticker file is not available.', 502);
-      // R43: animated GIFs are 1.5-4 MB, so they get a longer deadline than the small PNG/WebP files.
-      const res = await fetchWithTimeout(
-        url,
-        { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; P2PChatsStickerImport/1.0)' } },
-        s.fmt === 'gif' ? 30_000 : FETCH_TIMEOUT_MS
-      );
-      if (!res.ok) throw new StickerPackError('Sticker file is not available.', 502);
-      const buf = await readLimited(res, s.fmt === 'gif' ? GIF_MAX_BYTES : FILE_MAX_BYTES);
-      const isPng = buf[0] === 0x89 && buf.toString('ascii', 1, 4) === 'PNG';
-      const isWebp = buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP';
-      const isJpeg = buf[0] === 0xff && buf[1] === 0xd8;
-      if (isGif(buf)) {
-        if (gifThumb) {
-          let png: Buffer;
-          try {
-            png = gifFirstFramePng(buf, 192);
-          } catch {
-            throw new StickerPackError('Sticker preview is not available.', 502);
-          }
-          out = { buf: png, type: 'image/png' };
-        } else {
-          out = { buf, type: 'image/gif' };
-        }
-      } else {
-        if (!isPng && !isWebp && !isJpeg) throw new StickerPackError('Sticker file is not valid.', 502);
-        out = { buf, type: isPng ? 'image/png' : isWebp ? 'image/webp' : 'image/jpeg' };
-      }
+      throw new StickerPackError('Sticker file is not valid.', 502);
     }
-    fileCache.set(key, out);
-    fileCacheBytes += out.buf.length;
-    while (fileCacheBytes > FILE_CACHE_MAX_BYTES && fileCache.size > 1) {
-      const oldestKey = fileCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      const old = fileCache.get(oldestKey);
-      fileCache.delete(oldestKey);
-      fileCacheBytes -= old?.buf.length || 0;
-    }
-    return out;
-  })().finally(() => fileInflight.delete(key));
-  fileInflight.set(key, job);
-  return job;
+    cacheFile(fullKey, full);
+    cacheFile(thumbKey, still);
+    return { full, still };
+  })();
+  const pFull: Promise<StickerFile> = both
+    .then((b) => b.full)
+    .finally(() => {
+      if (fileInflight.get(fullKey) === pFull) fileInflight.delete(fullKey);
+    });
+  const pStill: Promise<StickerFile> = Promise.race([early, both.then((b) => b.still)])
+    .finally(() => {
+      if (fileInflight.get(thumbKey) === pStill) fileInflight.delete(thumbKey);
+    });
+  // Unused branch must not raise an unhandled rejection.
+  pFull.catch(() => {});
+  pStill.catch(() => {});
+  if (!fileInflight.has(fullKey)) fileInflight.set(fullKey, pFull);
+  if (!fileInflight.has(thumbKey)) fileInflight.set(thumbKey, pStill);
+  return thumb ? pStill : pFull;
+}
+
+/** R47: start loading a sticker on the server (sender taps it -> the receiver's request hits memory). */
+export function warmPackSticker(id: string, index: number): void {
+  if (!isValidPackId(id) || !Number.isInteger(index) || index < 0 || index >= MAX_STICKERS) return;
+  void getPackStickerFile(id, index, true).catch(() => {});
+  if (id.startsWith('tg.')) void getPackStickerFile(id, index, false).catch(() => {});
 }
 
 // ---------------------------------------------------------------------------------------------

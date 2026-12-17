@@ -100,6 +100,7 @@ import { useCalls } from '../context/CallContext.tsx';
 import { useTheme } from '../context/ThemeContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import { apiRequest } from '../lib/api.ts';
+import { autoKeepPendingMedia } from '../lib/mediaKeeper.ts';
 import {
   buildMessageDecryptCacheKey,
   computeSafetyNumber,
@@ -1577,6 +1578,58 @@ export function ChatWorkspace({
     if (getClientPlatform() !== 'website') void requestPersistentLocalStorage().catch(() => false);
   }, []);
 
+  // R47: auto-download new photos / videos / stickers of ALL chats in the background (opened or not), so
+  // every member's device holds a copy quickly and the cloud copy is removed 5 minutes later.
+  // Runs: shortly after start, after any incoming file message, when the app comes back / goes online,
+  // and every 2 minutes while the app is running (also minimised / in the background).
+  const mediaAutoKeepTimerRef = useRef<number | null>(null);
+  const runMediaAutoKeepRef = useRef<() => void>(() => {});
+  runMediaAutoKeepRef.current = () => {
+    const uid = user?.id;
+    if (!uid || !identityKeys) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    void autoKeepPendingMedia({
+      userId: uid,
+      isOnline: () => typeof navigator === 'undefined' || navigator.onLine !== false,
+      decryptMeta: async (raw) => {
+        try {
+          const conv = conversationsRef.current.find((c) => c.id === raw.conversationId);
+          const peerKey = conv?.isSelfChat ? identityKeys.publicKeyJwk || conv.peer.publicKeyJwk : conv?.peer.publicKeyJwk;
+          const out = await decryptMessageItem({ ...raw, reactions: raw.reactions || [] }, peerKey || null);
+          return out.attachment?.decryptedMeta;
+        } catch {
+          return undefined;
+        }
+      },
+    }).catch(() => 0);
+  };
+  const scheduleMediaAutoKeep = useCallback((delayMs: number) => {
+    if (mediaAutoKeepTimerRef.current != null) window.clearTimeout(mediaAutoKeepTimerRef.current);
+    mediaAutoKeepTimerRef.current = window.setTimeout(() => {
+      mediaAutoKeepTimerRef.current = null;
+      runMediaAutoKeepRef.current();
+    }, delayMs);
+  }, []);
+  const scheduleMediaAutoKeepRef = useRef(scheduleMediaAutoKeep);
+  scheduleMediaAutoKeepRef.current = scheduleMediaAutoKeep;
+  useEffect(() => {
+    if (!user?.id || !identityKeys) return;
+    scheduleMediaAutoKeep(4000);
+    const iv = window.setInterval(() => runMediaAutoKeepRef.current(), 2 * 60 * 1000);
+    const onBack = () => {
+      if (document.visibilityState === 'visible') scheduleMediaAutoKeep(1500);
+    };
+    const onOnline = () => scheduleMediaAutoKeep(1500);
+    document.addEventListener('visibilitychange', onBack);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.clearInterval(iv);
+      document.removeEventListener('visibilitychange', onBack);
+      window.removeEventListener('online', onOnline);
+      if (mediaAutoKeepTimerRef.current != null) window.clearTimeout(mediaAutoKeepTimerRef.current);
+    };
+  }, [user?.id, identityKeys, scheduleMediaAutoKeep]);
+
   const handleLoadOlderMessages = async () => {
     if (!activeConversationId || loadingOlder || !hasMoreOlder || messages.length === 0) return;
     const oldest = messages[0];
@@ -2201,6 +2254,8 @@ export function ChatWorkspace({
 
     if (event === 'message:new') {
       await handleIncomingMessageEvent(data as unknown as EncryptedMessage);
+      // R47: a photo / video arrived (any chat) -> fetch it in the background shortly.
+      if ((data as { attachment?: unknown }).attachment) scheduleMediaAutoKeepRef.current(1200);
       return;
     }
 
@@ -3689,6 +3744,12 @@ export function ChatWorkspace({
   // (R40-R44 fetched the sticker, encrypted it and uploaded it before it could be delivered: 2-15 s on a
   // mobile network.) Own stickers (made in the app, not from a pack) still go as an encrypted upload.
   const handleSendPackSticker = async (packId: string, index: number, fmt: PackStickerFormat, emoji: string) => {
+    // R47: tell the server to load this sticker NOW, so it is already in memory when the receiver's app
+    // asks for it (fire-and-forget, never delays the send).
+    void apiRequest(`/stickers/pack/${encodeURIComponent(packId)}/${index}/warm`, {
+      method: 'POST',
+      priority: 'low',
+    } as RequestInit).catch(() => {});
     const prep = await prepareStickerSend();
     if (!prep) return;
     const replyId = replyTo?.id || null;

@@ -1,19 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect } from 'react';
 import {
-  Lock,
   Maximize2,
   Mic,
   MicOff,
   Minimize2,
-  MoreHorizontal,
   Phone,
   PhoneIncoming,
   PhoneOff,
-  Radio,
-  ShieldCheck,
   Volume2,
   VolumeX,
-  X,
 } from 'lucide-react';
 import { useCalls } from '../context/CallContext.tsx';
 import { formatCallDuration } from '../lib/callHelpers.ts';
@@ -26,19 +21,12 @@ export function CallOverlay() {
     activeCall,
     callMinimized,
     setCallMinimized,
-    speakerSupported,
     acceptIncomingCall,
     rejectIncomingCall,
     endActiveCall,
     toggleMute,
     toggleSpeaker,
   } = useCalls();
-
-  const [moreOpen, setMoreOpen] = useState(false);
-
-  useEffect(() => {
-    setMoreOpen(false);
-  }, [activeCall?.callId]);
 
   useEffect(() => {
     if (!activeCall || callMinimized || activeCall.state === 'incoming') {
@@ -87,12 +75,8 @@ export function CallOverlay() {
         className="fixed inset-0 z-50 bg-[#0B141A] chat-wallpaper-dark text-white flex flex-col justify-between pt-safe pb-safe"
       >
         {/* Top Identity Header */}
-        <div className="px-4 sm:px-6 pt-5 flex flex-col items-center text-center">
-          <div className="inline-flex items-center gap-1.5 text-[11px] text-emerald-300 font-medium mb-3">
-            <Lock className="w-3 h-3 text-[#00A884]" />
-            <span>Voice call · End-to-end encrypted audio</span>
-          </div>
-
+        {/* R47: no "Voice call · End-to-end encrypted audio" line (user request) - name + status only. */}
+        <div className="px-4 sm:px-6 pt-8 flex flex-col items-center text-center">
           <div className="flex items-center justify-center gap-1.5 max-w-full">
             <h2 className="text-2xl sm:text-3xl font-display font-bold truncate">
               {activeCall.peer.displayName}
@@ -259,10 +243,6 @@ export function CallOverlay() {
           >
             {statusText}
           </p>
-          <p className="mt-1 inline-flex items-center gap-1 text-[11px] text-slate-400">
-            <Lock className="w-3 h-3 text-[#00A884]" />
-            Voice call · End-to-end encrypted audio
-          </p>
         </div>
 
         {/* Spacer for balanced centered header */}
@@ -304,55 +284,10 @@ export function CallOverlay() {
         </div>
       </div>
 
-      {/* Expandable More Info Drawer (strictly audio call metadata, no video/screen share) */}
-      {moreOpen && (
-        <div className="mx-4 sm:mx-auto sm:w-full sm:max-w-md mb-3 rounded-2xl bg-[#1C272D]/95 backdrop-blur-xl border border-white/10 p-4 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="font-semibold text-white">Voice Call Details</span>
-            <button
-              type="button"
-              onClick={() => setMoreOpen(false)}
-              aria-label="Close call details"
-              className="p-1 rounded-full hover:bg-white/10 text-slate-300"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-          <div className="flex items-center justify-between text-slate-300 py-1 border-t border-white/10">
-            <span className="inline-flex items-center gap-1.5">
-              <Radio className="w-3.5 h-3.5 text-[#00A884]" />
-              Media Relay
-            </span>
-            <span className="font-mono text-white">
-              {activeCall.hasTurnRelay ? 'TURN + Free STUN' : 'Direct Free STUN'}
-            </span>
-          </div>
-          <div className="flex items-center justify-between text-slate-300 py-1 border-t border-white/10">
-            <span className="inline-flex items-center gap-1.5">
-              <ShieldCheck className="w-3.5 h-3.5 text-[#00A884]" />
-              Call Signaling
-            </span>
-            <span className="font-mono text-white">
-              {activeCall.signalingMode === 'firestore' ? 'Firestore Realtime' : 'Authenticated WS'}
-            </span>
-          </div>
-          <div className="flex items-center justify-between text-slate-300 py-1 border-t border-white/10">
-            <span>Audio Output</span>
-            <span className="font-mono text-slate-200">
-              {activeCall.speakerEnabled
-                ? speakerSupported
-                  ? 'Speaker'
-                  : 'System Output'
-                : 'Default Earpiece'}
-            </span>
-          </div>
-        </div>
-      )}
-
-      {/* Bottom Rounded Dark Control Dock — VOICE CONTROLS ONLY (Speaker, Mute, More, End) */}
+      {/* Bottom Rounded Dark Control Dock — R47: ONLY Speaker, Mute, End (no "More") */}
       <div className="px-4 sm:px-6 pb-5 sm:pb-7">
         <div className="max-w-md mx-auto rounded-3xl bg-[#1F2C33]/92 backdrop-blur-xl border border-white/10 px-5 py-5 shadow-2xl">
-          <div className="grid grid-cols-4 gap-3 items-center justify-items-center">
+          <div className="grid grid-cols-3 gap-3 items-center justify-items-center">
             {/* Speaker Toggle */}
             <div className="flex flex-col items-center gap-1.5">
               <button
@@ -391,23 +326,6 @@ export function CallOverlay() {
               <span className="text-[11px] font-medium text-slate-200">
                 {activeCall.muted ? 'Unmute' : 'Mute'}
               </span>
-            </div>
-
-            {/* More Info */}
-            <div className="flex flex-col items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setMoreOpen((prev) => !prev)}
-                aria-label="Call options"
-                className={`w-14 h-14 rounded-full flex items-center justify-center transition-colors ${
-                  moreOpen
-                    ? 'bg-white text-slate-900'
-                    : 'bg-[#0B141A] hover:bg-white/15 text-white border border-white/10'
-                }`}
-              >
-                <MoreHorizontal className="w-6 h-6" />
-              </button>
-              <span className="text-[11px] font-medium text-slate-200">More</span>
             </div>
 
             {/* End Call */}

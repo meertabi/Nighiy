@@ -129,12 +129,19 @@ function decodeFirstFrame(buf: Buffer): { w: number; h: number; rgba: Uint8Array
       if (!fw || !fh || fw > MAX_SIDE || fh > MAX_SIDE) throw new Error('bad frame size');
       const minCode = buf[p++];
       const parts: Buffer[] = [];
+      let terminated = false;
       while (p < buf.length) {
         const len = buf[p++];
-        if (!len) break;
+        if (!len) {
+          terminated = true;
+          break;
+        }
+        if (p + len > buf.length) break;
         parts.push(buf.subarray(p, p + len));
         p += len;
       }
+      // R47: the first frame is decoded while the GIF is still downloading -> only once it is complete.
+      if (!terminated) throw new Error('GIF frame is incomplete');
       const idx = lzwDecode(Buffer.concat(parts), minCode, fw * fh);
       const interlaced = (iflags & 0x40) !== 0;
       const rowOrder: number[] = [];
@@ -243,11 +250,57 @@ function pngChunk(type: string, data: Buffer): Buffer {
   return Buffer.concat([len, td, crc]);
 }
 
+function paeth(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+
 function encodePng(w: number, h: number, rgba: Uint8Array): Buffer {
-  const raw = Buffer.alloc((w * 4 + 1) * h);
+  // R47: per-row adaptive filter (None / Sub / Up / Paeth, smallest sum of |bytes|) like libpng -
+  // sticker thumbnails come out ~30-40% smaller than with filter None.
+  const stride = w * 4;
+  const raw = Buffer.alloc((stride + 1) * h);
+  const cand = [new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride)];
+  const types = [0, 1, 2, 4];
   for (let y = 0; y < h; y++) {
-    raw[y * (w * 4 + 1)] = 0; // filter: none
-    Buffer.from(rgba.buffer, rgba.byteOffset + y * w * 4, w * 4).copy(raw, y * (w * 4 + 1) + 1);
+    const row = y * stride;
+    const prev = row - stride;
+    let best = 0;
+    let bestSum = Infinity;
+    for (let t = 0; t < 4; t++) {
+      const out = cand[t];
+      let sum = 0;
+      for (let i = 0; i < stride; i++) {
+        const x = rgba[row + i];
+        const a = i >= 4 ? rgba[row + i - 4] : 0;
+        const b = y > 0 ? rgba[prev + i] : 0;
+        const c = y > 0 && i >= 4 ? rgba[prev + i - 4] : 0;
+        const v = types[t] === 0 ? x : types[t] === 1 ? x - a : types[t] === 2 ? x - b : x - paeth(a, b, c);
+        const byte = v & 0xff;
+        out[i] = byte;
+        sum += byte < 128 ? byte : 256 - byte;
+        if (sum >= bestSum) break;
+      }
+      if (sum < bestSum) {
+        bestSum = sum;
+        best = t;
+      }
+    }
+    // recompute the winner fully (its loop may have been cut short only if it was not the best)
+    const out = cand[best];
+    for (let i = 0; i < stride; i++) {
+      const x = rgba[row + i];
+      const a = i >= 4 ? rgba[row + i - 4] : 0;
+      const b = y > 0 ? rgba[prev + i] : 0;
+      const c = y > 0 && i >= 4 ? rgba[prev + i - 4] : 0;
+      const tt = types[best];
+      out[i] = (tt === 0 ? x : tt === 1 ? x - a : tt === 2 ? x - b : x - paeth(a, b, c)) & 0xff;
+    }
+    raw[y * (stride + 1)] = types[best];
+    Buffer.from(out.buffer, out.byteOffset, stride).copy(raw, y * (stride + 1) + 1);
   }
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(w, 0);
@@ -268,6 +321,106 @@ function encodePng(w: number, h: number, rgba: Uint8Array): Buffer {
 /** PNG still of the GIF's first frame, longest side at most `maxSide` px. */
 export function gifFirstFramePng(gif: Buffer, maxSide = 192): Buffer {
   const f = decodeFirstFrame(gif);
+  const s = downscale(f.rgba, f.w, f.h, maxSide);
+  return encodePng(s.w, s.h, s.rgba);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 47: still preview of a static PNG sticker (getstickerpack originals are 512 px PNGs of
+// 100-500 KB; the chat bubble / sticker panel only need ~192 px). Minimal PNG decoder: 8-bit
+// gray / RGB / palette (1-8 bit) / gray+alpha / RGBA, 16-bit (high byte), interlace not supported
+// (throws -> caller serves the original file).
+// ---------------------------------------------------------------------------------------------
+function decodePng(buf: Buffer): { w: number; h: number; rgba: Uint8Array } {
+  if (buf.length < 33 || buf[0] !== 0x89 || buf.toString('ascii', 1, 4) !== 'PNG') throw new Error('not png');
+  let pos = 8;
+  let w = 0;
+  let h = 0;
+  let depth = 0;
+  let ctype = 0;
+  let interlace = 0;
+  let palette: Buffer | null = null;
+  let trns: Buffer | null = null;
+  const idat: Buffer[] = [];
+  while (pos + 8 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString('ascii', pos + 4, pos + 8);
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    pos += 12 + len;
+    if (type === 'IHDR') {
+      w = data.readUInt32BE(0);
+      h = data.readUInt32BE(4);
+      depth = data[8];
+      ctype = data[9];
+      interlace = data[12];
+    } else if (type === 'PLTE') palette = data;
+    else if (type === 'tRNS') trns = data;
+    else if (type === 'IDAT') idat.push(data);
+    else if (type === 'IEND') break;
+  }
+  if (!w || !h || w > MAX_SIDE || h > MAX_SIDE) throw new Error('bad size');
+  if (interlace) throw new Error('interlaced');
+  const channels = ctype === 0 ? 1 : ctype === 2 ? 3 : ctype === 3 ? 1 : ctype === 4 ? 2 : ctype === 6 ? 4 : 0;
+  if (!channels) throw new Error('bad color type');
+  if (ctype === 3 && !palette) throw new Error('no palette');
+  if (![1, 2, 4, 8, 16].includes(depth) || (depth < 8 && ctype !== 0 && ctype !== 3)) throw new Error('bad depth');
+  const bitsPP = channels * depth;
+  const bpp = Math.max(1, bitsPP >> 3);
+  const stride = Math.ceil((w * bitsPP) / 8);
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  if (raw.length < (stride + 1) * h) throw new Error('short data');
+  const px = new Uint8Array(stride * h);
+  for (let y = 0; y < h; y++) {
+    const f = raw[y * (stride + 1)];
+    const src = y * (stride + 1) + 1;
+    const row = y * stride;
+    const prev = row - stride;
+    for (let i = 0; i < stride; i++) {
+      const x = raw[src + i];
+      const a = i >= bpp ? px[row + i - bpp] : 0;
+      const b = y > 0 ? px[prev + i] : 0;
+      const c = y > 0 && i >= bpp ? px[prev + i - bpp] : 0;
+      px[row + i] = (f === 0 ? x : f === 1 ? x + a : f === 2 ? x + b : f === 3 ? x + ((a + b) >> 1) : x + paeth(a, b, c)) & 0xff;
+    }
+  }
+  const rgba = new Uint8Array(w * h * 4);
+  const sample = (row: number, idx: number): number => {
+    if (depth === 8) return px[row + idx];
+    if (depth === 16) return px[row + idx * 2];
+    const perByte = 8 / depth;
+    const byte = px[row + Math.floor(idx / perByte)];
+    const shift = 8 - depth * ((idx % perByte) + 1);
+    return (byte >> shift) & ((1 << depth) - 1);
+  };
+  for (let y = 0; y < h; y++) {
+    const row = y * stride;
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      if (ctype === 3) {
+        const k = sample(row, x);
+        rgba[o] = palette![k * 3] ?? 0;
+        rgba[o + 1] = palette![k * 3 + 1] ?? 0;
+        rgba[o + 2] = palette![k * 3 + 2] ?? 0;
+        rgba[o + 3] = trns && k < trns.length ? trns[k] : 255;
+      } else if (ctype === 0 || ctype === 4) {
+        let g = sample(row, x * channels);
+        if (depth < 8) g = Math.round((g * 255) / ((1 << depth) - 1));
+        rgba[o] = rgba[o + 1] = rgba[o + 2] = g;
+        rgba[o + 3] = ctype === 4 ? sample(row, x * 2 + 1) : 255;
+      } else {
+        rgba[o] = sample(row, x * channels);
+        rgba[o + 1] = sample(row, x * channels + 1);
+        rgba[o + 2] = sample(row, x * channels + 2);
+        rgba[o + 3] = ctype === 6 ? sample(row, x * 4 + 3) : 255;
+      }
+    }
+  }
+  return { w, h, rgba };
+}
+
+/** Small PNG still of a static PNG sticker (longest side `maxSide`). Throws if it can't be decoded. */
+export function pngThumbnail(png: Buffer, maxSide = 192): Buffer {
+  const f = decodePng(png);
   const s = downscale(f.rgba, f.w, f.h, maxSide);
   return encodePng(s.w, s.h, s.rgba);
 }

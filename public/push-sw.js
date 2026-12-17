@@ -130,7 +130,7 @@ self.addEventListener('push', (event) => {
           ? `/chats/${payload.conversationId || ''}?${callParams.toString()}`
           : targetUrl;
         await self.registration.showNotification(`${callerName}${callerHandle}`, {
-          body: 'Incoming voice call · End-to-end encrypted audio',
+          body: 'Incoming voice call',
           icon: callerIcon,
           badge: '/pwa-192x192.png',
           tag,

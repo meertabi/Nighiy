@@ -7,7 +7,7 @@ import express from 'express';
 import multer from 'multer';
 import { AVATARS_DIR, UPLOADS_DIR, db } from './db.ts';
 import { isKnownNotoSticker, notoLottieCdnUrl } from '../src/lib/stickerCatalog.ts';
-import { getPackStickerFile, isValidPackId, resolvePack, StickerPackError, toPublicMeta } from './stickerPacks.ts';
+import { getPackStickerFile, isValidPackId, resolvePack, StickerPackError, toPublicMeta, warmPackSticker } from './stickerPacks.ts';
 
 // Round 39: in-memory cache for the built-in sticker animations (allow-listed ids only)
 const notoStickerCache = new Map<string, string>();
@@ -514,6 +514,53 @@ function schedulePurgeTimer(attId: string, delayMs: number): void {
   mediaPurgeTimers.set(attId, timer);
 }
 
+/**
+ * Who must hold a device copy before the cloud copy may go (R47 rules):
+ * - groups: only members who were already in the chat when the file was sent (a member who joins later
+ *   can't decrypt it and never receives that message, so they never block the removal);
+ * - never Miko (the AI companion has no device);
+ * - not members who deleted that message for themselves or cleared / deleted the chat after it.
+ */
+function membersNeedingMediaCopy(attId: string, conversationId: string): string[] {
+  const att = db
+    .prepare(
+      `SELECT a.created_at, m.deleted_by_users_json
+       FROM attachments a LEFT JOIN messages m ON m.id = a.message_id WHERE a.id = ?`
+    )
+    .get(attId) as { created_at: string; deleted_by_users_json: string | null } | undefined;
+  const attCreated = att?.created_at || null;
+  let deletedBy: string[] = [];
+  try {
+    deletedBy = JSON.parse(att?.deleted_by_users_json || '[]') as string[];
+  } catch {
+    deletedBy = [];
+  }
+  const members = db
+    .prepare(
+      `SELECT cm.user_id, cm.joined_at, p.cleared_before_at, p.deleted_before_at
+       FROM conversation_members cm
+       LEFT JOIN user_conversation_prefs p ON p.user_id = cm.user_id AND p.conversation_id = cm.conversation_id
+       WHERE cm.conversation_id = ?`
+    )
+    .all(conversationId) as {
+    user_id: string;
+    joined_at: string | null;
+    cleared_before_at: string | null;
+    deleted_before_at: string | null;
+  }[];
+  return members
+    .filter((m) => {
+      if (m.user_id === COMPANION_USER_ID) return false;
+      if (deletedBy.includes(m.user_id)) return false;
+      if (!attCreated) return true;
+      if (m.joined_at && m.joined_at > attCreated) return false;
+      if (m.cleared_before_at && m.cleared_before_at >= attCreated) return false;
+      if (m.deleted_before_at && m.deleted_before_at >= attCreated) return false;
+      return true;
+    })
+    .map((m) => m.user_id);
+}
+
 /** Record that `userId` holds a device copy; schedule the cloud purge once every member has one. */
 function recordMediaReceipt(attId: string, conversationId: string, userId: string): 'scheduled' | 'waiting' {
   let set = mediaReceipts.get(attId);
@@ -526,15 +573,8 @@ function recordMediaReceipt(attId: string, conversationId: string, userId: strin
     mediaReceipts.set(attId, set);
   }
   set.add(userId);
-  // Groups: only members who were already in the chat when the file was sent need a copy.
-  const attCreated = (
-    db.prepare('SELECT created_at FROM attachments WHERE id = ?').get(attId) as { created_at: string } | undefined
-  )?.created_at;
-  const members = db
-    .prepare('SELECT user_id, joined_at FROM conversation_members WHERE conversation_id = ?')
-    .all(conversationId) as { user_id: string; joined_at: string | null }[];
-  const needed = members.filter((m) => !attCreated || !m.joined_at || m.joined_at <= attCreated);
-  if (needed.length === 0 || !needed.every((m) => set!.has(m.user_id))) return 'waiting';
+  const needed = membersNeedingMediaCopy(attId, conversationId);
+  if (needed.length === 0 || !needed.every((uid) => set!.has(uid))) return 'waiting';
 
   const purgeAt = new Date(Date.now() + MEDIA_PURGE_DELAY_MS).toISOString();
   const info = db
@@ -752,6 +792,14 @@ export function createApiRouter(): express.Router {
       const status = err instanceof StickerPackError ? err.status : 502;
       res.status(status).json({ error: err instanceof Error ? err.message : 'Sticker pack unavailable.' });
     }
+  });
+  // R47: the sender's app calls this the moment a pack sticker is tapped, so the server already has the
+  // sticker (still + file) in memory when the receiver's app asks for it a few hundred ms later.
+  router.post('/stickers/pack/:packId/:file/warm', requireAuth, rateLimit('sticker_pack_warm', 120, 60 * 1000), (req, res) => {
+    const id = String(req.params.packId || '');
+    const m = /^(\d{1,3})$/.exec(String(req.params.file || ''));
+    if (isValidPackId(id) && m) warmPackSticker(id, Number(m[1]));
+    res.status(204).end();
   });
   router.get('/stickers/pack/:packId/:file', rateLimit('sticker_pack_file', 900, 60 * 1000), async (req, res) => {
     const id = String(req.params.packId || '');
@@ -6541,6 +6589,124 @@ export function createApiRouter(): express.Router {
     }
     res.json({ ok: true });
   });
+
+  // Round 47: files in my chats that the server still stores and this user's devices have not reported
+  // yet (newest first). The app downloads them in the background (auto-download) and reports each one,
+  // so the cloud copy goes 5 minutes after every member has it - seen or not. E2EE: only the encrypted
+  // envelope / metadata is returned (same fields as the message list).
+  router.get(
+    '/attachments/pending-copies',
+    requireAuth,
+    rateLimit('media-pending', 240, 10 * 60 * 1000),
+    (req: AuthedRequest, res) => {
+      const me = req.userId!;
+      const rawLimit = Number(req.query.limit);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(50, Math.floor(rawLimit)) : 25;
+      const before = typeof req.query.before === 'string' && req.query.before.length <= 40 ? req.query.before : null;
+      const nowIso = new Date().toISOString();
+      const sinceIso = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+      const rows = db
+        .prepare(
+          `SELECT m.id, m.client_message_id, m.conversation_id, m.sender_id, m.ciphertext, m.iv, m.sender_public_key,
+                  m.encryption_version, m.message_type, m.reply_to_id, m.edited_at, m.created_at,
+                  m.deleted_by_users_json,
+                  a.id AS att_id, a.encrypted_meta, a.encrypted_meta_iv, a.mime_category, a.file_size_bytes,
+                  a.sha256_ciphertext, a.created_at AS att_created_at,
+                  p.cleared_before_at, p.deleted_before_at
+           FROM attachments a
+           JOIN messages m ON m.id = a.message_id
+           JOIN conversation_members cm ON cm.conversation_id = a.conversation_id AND cm.user_id = ?
+           LEFT JOIN user_conversation_prefs p ON p.user_id = cm.user_id AND p.conversation_id = cm.conversation_id
+           WHERE COALESCE(a.storage_provider, '') != 'purged'
+             AND COALESCE(a.retention_days, -1) != 0
+             AND a.created_at >= ?
+             AND (cm.joined_at IS NULL OR a.created_at >= cm.joined_at)
+             AND (? IS NULL OR m.created_at < ?)
+             AND COALESCE(m.deleted_for_everyone, 0) = 0
+             AND (m.expires_at IS NULL OR m.expires_at > ?)
+           ORDER BY m.created_at DESC
+           LIMIT ?`
+        )
+        .all(me, sinceIso, before, before, nowIso, limit) as {
+        id: string;
+        client_message_id: string | null;
+        conversation_id: string;
+        sender_id: string;
+        ciphertext: string;
+        iv: string;
+        sender_public_key: string;
+        encryption_version: string;
+        message_type: 'text' | 'file';
+        reply_to_id: string | null;
+        edited_at: string | null;
+        created_at: string;
+        deleted_by_users_json: string | null;
+        att_id: string;
+        encrypted_meta: string;
+        encrypted_meta_iv: string;
+        mime_category: 'image' | 'document';
+        file_size_bytes: number;
+        sha256_ciphertext: string;
+        att_created_at: string;
+        cleared_before_at: string | null;
+        deleted_before_at: string | null;
+      }[];
+      const items = rows
+        .filter((r) => {
+          // hidden for me -> I don't need it (and I'm not counted as needed either)
+          let deletedBy: string[] = [];
+          try {
+            deletedBy = JSON.parse(r.deleted_by_users_json || '[]') as string[];
+          } catch {
+            deletedBy = [];
+          }
+          if (deletedBy.includes(me)) return false;
+          if (r.cleared_before_at && r.cleared_before_at >= r.att_created_at) return false;
+          if (r.deleted_before_at && r.deleted_before_at >= r.att_created_at) return false;
+          return true;
+        })
+        .map((r) => {
+          let senderPublicKey: unknown = null;
+          try {
+            senderPublicKey = JSON.parse(r.sender_public_key);
+          } catch {
+            senderPublicKey = null;
+          }
+          return {
+            id: r.id,
+            clientId: r.client_message_id || undefined,
+            conversationId: r.conversation_id,
+            senderId: r.sender_id,
+            ciphertext: r.ciphertext,
+            iv: r.iv,
+            senderPublicKey,
+            encryptionVersion: r.encryption_version,
+            messageType: r.message_type,
+            replyToId: r.reply_to_id,
+            editedAt: r.edited_at,
+            deletedForEveryone: false,
+            createdAt: r.created_at,
+            reactions: [],
+            reported: Boolean(mediaReceipts.get(r.att_id)?.has(me)),
+            attachment: {
+              id: r.att_id,
+              encryptedMeta: r.encrypted_meta,
+              encryptedMetaIv: r.encrypted_meta_iv,
+              mimeCategory: r.mime_category,
+              fileSizeBytes: r.file_size_bytes,
+              sha256Ciphertext: r.sha256_ciphertext,
+              downloadUrl: `/api/attachments/${r.att_id}/download`,
+            },
+          };
+        });
+      // `reported` items stay in the page but the app skips them; the cursor is the last ROW (not item).
+      res.json({
+        items,
+        more: rows.length === limit,
+        nextBefore: rows.length ? rows[rows.length - 1].created_at : null,
+      });
+    }
+  );
 
   // Strictly only conversation participants can download encrypted attachment bytes (Admins blocked)
   // Round 36: a device stored this photo/video locally -> once all members have it, purge from cloud.

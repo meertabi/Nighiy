@@ -2371,7 +2371,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         if (!isAppInForeground && hasOsNotifPermission && !isNativeAndroid()) {
           void showIncomingBrowserNotification({
             title: `${caller.displayName} (@${caller.username})`,
-            body: 'Incoming voice call · End-to-end encrypted audio',
+            body: 'Incoming voice call',
             icon: caller.avatarUrl || '/pwa-192x192.png',
             tag: `p2p-call-${call.id}`,
             requireInteraction: true,
