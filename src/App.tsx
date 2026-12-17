@@ -68,6 +68,9 @@ const BooksPage = lazy(() =>
 const InvitePage = lazy(() =>
   import('./pages/InvitePage.tsx').then((m) => ({ default: m.InvitePage }))
 );
+const JoinGroupPage = lazy(() =>
+  import('./pages/JoinGroupPage.tsx').then((m) => ({ default: m.JoinGroupPage }))
+);
 const ReportUserPage = lazy(() =>
   import('./pages/ReportUserPage.tsx').then((m) => ({ default: m.ReportUserPage }))
 );
@@ -254,6 +257,12 @@ function AppRouter() {
     if (pathname.startsWith('/invite/')) {
       const token = pathname.slice('/invite/'.length).split('/')[0];
       return <InvitePage token={token} onNavigate={navigate} onPopToRoot={handlePopToRoot} />;
+    }
+
+    // Round 41: group invite links.
+    if (pathname.startsWith('/join/')) {
+      const token = pathname.slice('/join/'.length).split('/')[0];
+      return <JoinGroupPage token={token} onNavigate={navigate} onPopToRoot={handlePopToRoot} />;
     }
     if (isAdminRoute) {
       return <AdminDashboardPage onNavigate={navigate} />;

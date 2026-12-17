@@ -183,15 +183,78 @@ function renderHighlightedWords(
   return parts;
 }
 
+/** Round 41: @mentions of group members (lower-case usernames). */
+export interface MentionContext {
+  usernames: Set<string>;
+  selfUsername?: string | null;
+}
+
+export const MENTION_TAP_EVENT = 'p2p:mention-tap';
+const MENTION_SPLIT_RE = /(^|[^\w@])(@[A-Za-z0-9_.]{2,32})/g;
+
+function renderWordsWithMentions(
+  segment: string,
+  query: string | undefined,
+  keyPrefix: string,
+  mentions?: MentionContext
+): React.ReactNode {
+  if (!mentions || mentions.usernames.size === 0 || !segment.includes('@')) {
+    return renderHighlightedWords(segment, query, keyPrefix);
+  }
+  const parts: React.ReactNode[] = [];
+  let cursor = 0;
+  let k = 0;
+  for (const m of segment.matchAll(MENTION_SPLIT_RE)) {
+    const at = (m.index ?? 0) + m[1].length;
+    let token = m[2];
+    // "@bob." at the end of a sentence -> the dot is punctuation.
+    const trimmed = token.replace(/\.+$/, '');
+    const name = trimmed.slice(1).toLowerCase();
+    if (!mentions.usernames.has(name)) continue;
+    token = trimmed;
+    if (at > cursor) parts.push(renderHighlightedWords(segment.slice(cursor, at), query, `${keyPrefix}-mt${k}`));
+    const isSelf = Boolean(mentions.selfUsername && mentions.selfUsername.toLowerCase() === name);
+    parts.push(
+      <span
+        key={`${keyPrefix}-mn${k}`}
+        role="link"
+        tabIndex={0}
+        data-mention={name}
+        onClick={(e) => {
+          e.stopPropagation();
+          window.dispatchEvent(new CustomEvent(MENTION_TAP_EVENT, { detail: { username: name } }));
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.stopPropagation();
+            window.dispatchEvent(new CustomEvent(MENTION_TAP_EVENT, { detail: { username: name } }));
+          }
+        }}
+        className={`font-medium text-[#027EB5] dark:text-[#53BDEB] cursor-pointer hover:underline ${
+          isSelf ? 'rounded px-0.5 bg-[#53BDEB]/15' : ''
+        }`}
+      >
+        {renderHighlightedWords(token, query, `${keyPrefix}-mh${k}`)}
+      </span>
+    );
+    cursor = at + token.length;
+    k += 1;
+  }
+  if (k === 0) return renderHighlightedWords(segment, query, keyPrefix);
+  if (cursor < segment.length) parts.push(renderHighlightedWords(segment.slice(cursor), query, `${keyPrefix}-mt${k}`));
+  return parts;
+}
+
 function renderPlainHighlightedSegment(
   segment: string,
   query: string | undefined,
   keyPrefix: string,
-  plainLinks = false
+  plainLinks = false,
+  mentions?: MentionContext
 ): React.ReactNode {
   const parsed = parseLinkSegments(segment);
   if (parsed.length === 1 && parsed[0].type === 'text') {
-    return renderHighlightedWords(segment, query, keyPrefix);
+    return renderWordsWithMentions(segment, query, keyPrefix, mentions);
   }
 
   return parsed.map((part, idx) => {
@@ -223,7 +286,7 @@ function renderPlainHighlightedSegment(
     }
     return (
       <React.Fragment key={`${keyPrefix}-t-${idx}`}>
-        {renderHighlightedWords(part.value, query, `${keyPrefix}-t-${idx}`)}
+        {renderWordsWithMentions(part.value, query, `${keyPrefix}-t-${idx}`, mentions)}
       </React.Fragment>
     );
   });
@@ -234,6 +297,7 @@ interface RichEmojiTextProps {
   highlightQuery?: string;
   size?: InlineEmojiSize;
   plainLinks?: boolean;
+  mentions?: MentionContext;
 }
 
 export function RichEmojiText({
@@ -241,13 +305,14 @@ export function RichEmojiText({
   highlightQuery,
   size = 'msg',
   plainLinks = false,
+  mentions,
 }: RichEmojiTextProps) {
   const { byShortcode } = useExclusiveEmojis();
 
   if (!text) return null;
 
   if (!text.includes(':p2p_')) {
-    return <>{renderPlainHighlightedSegment(text, highlightQuery, 'txt', plainLinks)}</>;
+    return <>{renderPlainHighlightedSegment(text, highlightQuery, 'txt', plainLinks, mentions)}</>;
   }
 
   const tokens = text.split(EXCLUSIVE_SHORTCODE_REGEX);
@@ -278,7 +343,7 @@ export function RichEmojiText({
         }
         return (
           <React.Fragment key={`seg-${idx}`}>
-            {renderPlainHighlightedSegment(part, highlightQuery, `seg-${idx}`, plainLinks)}
+            {renderPlainHighlightedSegment(part, highlightQuery, `seg-${idx}`, plainLinks, mentions)}
           </React.Fragment>
         );
       })}

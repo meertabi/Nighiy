@@ -368,11 +368,13 @@ export async function notifyUserNewMessagePush(params: {
   iv?: string;
   senderPublicKey?: object | string;
   createdAt: string;
+  /** Round 41: this recipient was @mentioned in a group -> notify even when the group is muted. */
+  mentioned?: boolean;
 }): Promise<void> {
   if (!params.recipientId || params.recipientId === params.senderId) return;
   if (isBlockedBetween(params.senderId, params.recipientId)) return;
 
-  const muted = isConversationMutedForUser(params.recipientId, params.conversationId);
+  const muted = !params.mentioned && isConversationMutedForUser(params.recipientId, params.conversationId);
   const senderKeyJson =
     typeof params.senderPublicKey === 'string'
       ? params.senderPublicKey
@@ -418,7 +420,11 @@ export async function notifyUserNewMessagePush(params: {
   // (it is encrypted with the group key, which notification code on the devices does not have).
   const groupName = getGroupNameForPush(params.conversationId);
   const title = groupName ?? senderName;
-  const body = groupName ? `${senderName}: ${baseBody}` : baseBody;
+  const body = groupName
+    ? params.mentioned
+      ? `${senderName} mentioned you`
+      : `${senderName}: ${baseBody}`
+    : baseBody;
 
   await sendPushNotificationToUser(
     params.recipientId,

@@ -30,6 +30,7 @@ import {
   attachmentErrorText,
   fetchDecryptedAttachment,
   peekDecryptedAttachment,
+  peekLocalByClientId,
   rememberDecryptedAttachment,
 } from '../lib/attachmentMedia.ts';
 import { computeMediaBox, formatMediaDuration, readMediaInfo } from '../lib/mediaLayout.ts';
@@ -54,6 +55,10 @@ import { LottieSticker } from './LottieSticker.tsx';
 import { parseStickerPackRef, parseStickerText, stickerAwareText } from '../lib/stickers.ts';
 import { PackSticker } from './PackSticker.tsx';
 import { AddStickerPackChip } from './AddStickerPackChip.tsx';
+import { UploadProgressRing } from './UploadProgressRing.tsx';
+import { useOutgoingView } from '../lib/outgoingMedia.ts';
+import { getGroupInfo, isGroupConversationId } from '../lib/groupKeys.ts';
+import type { MentionContext } from './RichEmojiText.tsx';
 
 
 /* ---------------- Swipe-to-reply / double-click-to-reply tuning (WhatsApp + Telegram feel) ---------------- */
@@ -848,13 +853,20 @@ function MessageBubbleView({
       }
       try {
         // Already decrypted in this session (scrolling back, or opened in the viewer) -> instant.
-        const memHit = peekDecryptedAttachment(message.attachment.id);
+        // Round 41: a file this device is sending / just sent shows its local copy (no download).
+        const memHit = peekDecryptedAttachment(message.attachment.id) || peekLocalByClientId(message.clientId);
         if (memHit) {
           if (cancelled) return;
           const url = URL.createObjectURL(memHit.blob);
           revokedUrl = url;
           setPreviewUrl(url);
           setPreviewStatus('ready');
+          return;
+        }
+        // Round 41: a local-only attachment (still uploading) has nothing on the server to fetch;
+        // its preview comes from the pinned local copy above. Never hit the network for it.
+        if (message.attachment.id.startsWith('local-') || message.id.startsWith('temp-')) {
+          setPreviewStatus('loading');
           return;
         }
         setPreviewStatus('loading');
@@ -1208,6 +1220,8 @@ function MessageBubbleView({
       : message.plaintext || '';
 
   const isPendingSend = message.deliveryState === 'sending';
+  // Round 41: background upload of this bubble (null when not uploading from this device)
+  const uploadView = useOutgoingView(isMine ? message.clientId : null);
   const isQueuedSend = message.deliveryState === 'queued';
   const isFailedSend = message.deliveryState === 'failed';
 
@@ -1220,7 +1234,20 @@ function MessageBubbleView({
     ? ''
     : isVisualMedia
       ? (hasRealCaption ? message.plaintext || '' : '')
-      : message.plaintext || '';
+      : message.attachment && !message.deletedForEveryone && isAutoCaption(message.plaintext || '')
+        ? '' // Round 41: the file card already shows the name; no "Shared file: x" line under it.
+        : message.plaintext || '';
+  // Round 41: highlight @mentions of this group's members (the text itself stays plain).
+  let mentionCtx: MentionContext | undefined;
+  if (bodyText.includes('@') && isGroupConversationId(message.conversationId)) {
+    const g = getGroupInfo(message.conversationId);
+    if (g) {
+      mentionCtx = {
+        usernames: new Set(g.members.map((m) => m.username.toLowerCase())),
+        selfUsername: g.members.find((m) => m.id === currentUserId)?.username || null,
+      };
+    }
+  }
   const albumList = isVisualMedia && albumMessages && albumMessages.length > 1 ? albumMessages : null;
   const mediaKeyCtx = {
     currentUserId: currentUserId || '',
@@ -1267,7 +1294,9 @@ function MessageBubbleView({
 
   const buildMenuActions = (t: EncryptedMessage): MessageMenuAction[] => {
     const list: MessageMenuAction[] = [];
-    const tFailed = t.deliveryState === 'failed';
+    // Round 41: a message still being sent (temp id) has no server copy yet: no reply / save / delete
+    // for everyone until it lands (Delete for me cancels the send).
+    const tFailed = t.deliveryState === 'failed' || t.id.startsWith('temp-');
     const tMeta = t.attachment?.decryptedMeta || (t.id === message.id ? meta : undefined);
     const tCat = t.attachment ? classifyMediaCategory(tMeta?.mimeType, tMeta?.ext, t.attachment.mimeCategory) : null;
     const tVisual = tCat === 'image' || tCat === 'video';
@@ -1495,7 +1524,7 @@ function MessageBubbleView({
         ) : (
           layers
         )}
-        {isImage && !showPhoto && previewStatus !== 'failed' && (
+        {isImage && !showPhoto && previewStatus !== 'failed' && !uploadView && (
           <span className="absolute inset-0 flex items-center justify-center pointer-events-none">
             <span className="w-11 h-11 rounded-full bg-black/40 backdrop-blur-sm flex items-center justify-center">
               <Loader2 className="w-5 h-5 text-white animate-spin" />
@@ -1510,7 +1539,12 @@ function MessageBubbleView({
             </span>
           </span>
         )}
-        {isVideo && (
+        {uploadView && (
+          <span className="absolute inset-0 flex items-center justify-center pointer-events-none">
+            <UploadProgressRing clientId={message.clientId} size={52} />
+          </span>
+        )}
+        {isVideo && !uploadView && (
           <span className="absolute inset-0 flex items-center justify-center pointer-events-none">
             <span className="w-14 h-14 rounded-full bg-black/45 backdrop-blur-sm border border-white/25 flex items-center justify-center shadow-lg">
               <Play className="w-6 h-6 fill-white text-white ml-0.5" />
@@ -1734,6 +1768,13 @@ function MessageBubbleView({
                     <Loader2 className="w-5 h-5 text-white animate-spin" />
                   </span>
                 )}
+                {/* Round 41: stickers go out instantly like Telegram - the upload stays invisible
+                    (just the footer clock). Only a failed send shows a small retry button. */}
+                {uploadView?.state === 'failed' && (
+                  <span className="absolute inset-0 flex items-center justify-center">
+                    <UploadProgressRing clientId={message.clientId} size={40} />
+                  </span>
+                )}
                 <div className={`absolute bottom-0 ${isMine ? 'right-0' : 'left-0'} pointer-events-none`}>{renderFooter(true)}</div>
               </div>
             )}
@@ -1765,6 +1806,9 @@ function MessageBubbleView({
                         </p>
                       </div>
                     </div>
+                    {uploadView ? (
+                      <UploadProgressRing clientId={message.clientId} size={40} variant="card" />
+                    ) : (
                     <button
                       type="button"
                       onClick={() => void handleDownloadAttachment()}
@@ -1822,6 +1866,7 @@ function MessageBubbleView({
                         <Download className="w-4 h-4 transition-transform group-hover:translate-y-0.5" />
                       )}
                     </button>
+                    )}
                   </div>
 
                   {/* Animated download progress & status bar */}
@@ -1893,6 +1938,7 @@ function MessageBubbleView({
                     text={bodyText}
                     highlightQuery={highlightQuery}
                     size="msg"
+                    mentions={mentionCtx}
                   />
                 </p>
               )

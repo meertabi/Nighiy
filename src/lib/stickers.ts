@@ -182,9 +182,16 @@ export function loadNotoLottieText(cp: string): Promise<string | null> {
 
 type LottiePlayer = typeof import('lottie-web/build/player/lottie_light').default;
 let lottiePromise: Promise<LottiePlayer> | null = null;
+let lottieRequested = false;
+
+/** Round 41: lottie only if a sticker already loaded it (media focus mode never downloads it). */
+export function lottieIfLoaded(): Promise<LottiePlayer> | null {
+  return lottieRequested ? loadLottie() : null;
+}
 
 /** lottie-web LIGHT build (no expressions / eval), loaded on first use only. */
 export function loadLottie(): Promise<LottiePlayer> {
+  lottieRequested = true;
   if (!lottiePromise) {
     lottiePromise = import('lottie-web/build/player/lottie_light').then((m) => (m.default || m) as LottiePlayer);
     lottiePromise.catch(() => {

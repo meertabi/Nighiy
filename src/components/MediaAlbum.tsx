@@ -7,7 +7,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Loader2, Play } from 'lucide-react';
 import type { EncryptedMessage } from '../types/index.ts';
-import { fetchDecryptedAttachment, peekDecryptedAttachment, type AttachmentKeyContext } from '../lib/attachmentMedia.ts';
+import {
+  fetchDecryptedAttachment,
+  peekDecryptedAttachment,
+  peekLocalByClientId,
+  type AttachmentKeyContext,
+} from '../lib/attachmentMedia.ts';
+import { useOutgoingView } from '../lib/outgoingMedia.ts';
+import { UploadProgressRing } from './UploadProgressRing.tsx';
 import { formatMediaDuration, layoutAlbum, mediaDesignWidth, readMediaInfo } from '../lib/mediaLayout.ts';
 import { classifyMediaCategory } from '../lib/validation.ts';
 
@@ -22,12 +29,13 @@ function AlbumTileMedia({ message, keyCtx }: { message: EncryptedMessage; keyCtx
   const [url, setUrl] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
+  const upload = useOutgoingView(message.clientId);
 
   useEffect(() => {
     if (video || !message.attachment || message.deletedForEveryone) return;
     let cancelled = false;
     let objectUrl: string | null = null;
-    const hit = peekDecryptedAttachment(message.attachment.id);
+    const hit = peekDecryptedAttachment(message.attachment.id) || peekLocalByClientId(message.clientId);
     const job = hit ? Promise.resolve(hit) : fetchDecryptedAttachment(message, keyCtx);
     job
       .then((res) => {
@@ -69,7 +77,12 @@ function AlbumTileMedia({ message, keyCtx }: { message: EncryptedMessage; keyCtx
         />
       )}
       {video && !info.thumb && <span className="absolute inset-0 bg-gradient-to-br from-slate-700 via-slate-800 to-black" />}
-      {!video && !url && !failed && (
+      {upload && (
+        <span className="absolute inset-0 flex items-center justify-center pointer-events-none">
+          <UploadProgressRing clientId={message.clientId} size={40} />
+        </span>
+      )}
+      {!video && !url && !failed && !upload && (
         <span className="absolute inset-0 flex items-center justify-center">
           <Loader2 className="w-5 h-5 text-white/90 animate-spin drop-shadow" />
         </span>
@@ -81,11 +94,13 @@ function AlbumTileMedia({ message, keyCtx }: { message: EncryptedMessage; keyCtx
       )}
       {video && (
         <>
+          {!upload && (
           <span className="absolute inset-0 flex items-center justify-center pointer-events-none">
             <span className="w-11 h-11 rounded-full bg-black/45 backdrop-blur-sm border border-white/25 flex items-center justify-center">
               <Play className="w-5 h-5 fill-white text-white ml-0.5" />
             </span>
           </span>
+          )}
           {info.dur && (
             <span className="absolute left-1.5 top-1.5 px-1.5 py-0.5 rounded-full bg-black/50 text-white text-[10.5px] font-medium tabular-nums pointer-events-none">
               {formatMediaDuration(info.dur)}
@@ -128,7 +143,7 @@ export function MediaAlbum({
         const video = isVideoMessage(m);
         return (
           <button
-            key={m.id}
+            key={m.clientId || m.id}
             type="button"
             data-album-msg-id={m.id}
             data-message-id={i > 0 ? m.id : undefined}

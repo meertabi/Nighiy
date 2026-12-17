@@ -57,7 +57,12 @@ export async function createGroup(me: MyKeys, name: string, memberIds: string[])
   return res.conversationId;
 }
 
-export async function addGroupMembers(me: MyKeys, conversationId: string, userIds: string[]): Promise<void> {
+export async function addGroupMembers(
+  me: MyKeys,
+  conversationId: string,
+  userIds: string[],
+  opts: { fromRequests?: boolean } = {}
+): Promise<void> {
   const current = await fetchGroup(conversationId, me);
   const existing = current.members.map((m) => m.id);
   const add = [...new Set(userIds)].filter((id) => !existing.includes(id));
@@ -70,7 +75,7 @@ export async function addGroupMembers(me: MyKeys, conversationId: string, userId
   const keyBundle = await createGroupKeyBundle(me.privateKeyJwk, me.publicKeyJwk, members);
   await apiRequest(`/groups/${conversationId}/members`, {
     method: 'POST',
-    body: JSON.stringify({ userIds: add, keyBundle }),
+    body: JSON.stringify({ userIds: add, keyBundle, fromRequests: opts.fromRequests === true }),
   });
   await fetchGroup(conversationId, me).catch(() => {});
 }
@@ -107,3 +112,67 @@ export async function uploadGroupPhoto(conversationId: string, file: File): Prom
   const res = await apiRequest<{ avatarUrl: string }>(`/groups/${conversationId}/avatar`, { method: 'POST', body: fd });
   return res.avatarUrl;
 }
+
+// ----------------------------------------------------------------------------- Round 41: invite links
+
+export function groupInviteUrl(token: string): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://p2p.publicvm.com';
+  return `${origin}/join/${token}`;
+}
+
+export async function manageGroupInvite(
+  conversationId: string,
+  action: 'reset' | 'revoke' | 'approval',
+  approveJoins?: boolean
+): Promise<GroupInfo> {
+  const res = await apiRequest<{ group: GroupInfo }>(`/groups/${conversationId}/invite`, {
+    method: 'POST',
+    body: JSON.stringify({ action, approveJoins }),
+  });
+  return res.group;
+}
+
+export async function declineJoinRequest(conversationId: string, userId: string): Promise<void> {
+  await apiRequest(`/groups/${conversationId}/requests/${encodeURIComponent(userId)}/decline`, { method: 'POST' });
+}
+
+/** Let waiting people in: one new key generation wrapped for everyone (same as Add people). */
+export async function approveJoinRequests(me: MyKeys, conversationId: string, userIds: string[]): Promise<void> {
+  if (userIds.length === 0) return;
+  await addGroupMembers(me, conversationId, userIds, { fromRequests: true });
+}
+
+export interface InvitePreview {
+  group: { name: string; avatarUrl: string | null; memberCount: number; full: boolean; approveJoins: boolean };
+  status: 'member' | 'pending' | 'none';
+  conversationId?: string;
+}
+
+export function fetchInvitePreview(token: string): Promise<InvitePreview> {
+  return apiRequest<InvitePreview>(`/group-invites/${encodeURIComponent(token)}`);
+}
+
+export function requestToJoin(token: string): Promise<{ status: 'member' | 'pending'; conversationId?: string }> {
+  return apiRequest(`/group-invites/${encodeURIComponent(token)}/join`, { method: 'POST' });
+}
+
+export async function cancelJoinRequest(token: string): Promise<void> {
+  await apiRequest(`/group-invites/${encodeURIComponent(token)}/cancel`, { method: 'POST' });
+}
+
+// ----------------------------------------------------------------------------- Round 41: @mentions
+
+const MENTION_RE = /(^|[^\w@])@([A-Za-z0-9_.]{2,32})/g;
+
+/** User ids of group members @mentioned in `text` (never the sender). */
+export function extractMentionIds(text: string, group: GroupInfo | null | undefined, selfId: string): string[] {
+  if (!group || !text.includes('@')) return [];
+  const byName = new Map(group.members.map((m) => [m.username.toLowerCase(), m.id]));
+  const out = new Set<string>();
+  for (const m of text.matchAll(MENTION_RE)) {
+    const id = byName.get(m[2].replace(/\.+$/, '').toLowerCase());
+    if (id && id !== selfId) out.add(id);
+  }
+  return [...out];
+}
+

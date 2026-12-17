@@ -83,7 +83,7 @@ export function PackSticker({
       <div className="relative" style={box} role="img" aria-label={label}>
         <video
           src={packFileUrl(packId, index)}
-          poster={fallbackSrc || undefined}
+          poster={fallbackSrc || 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'}
           autoPlay
           muted
           loop

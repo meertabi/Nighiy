@@ -133,7 +133,17 @@ export interface GroupMember {
   avatarUrl: string | null;
   publicKeyJwk: JsonWebKey | null;
   isAdmin: boolean;
+  /** Round 41: the group owner (creator, or whoever it passed to). */
+  isOwner?: boolean;
   joinedAt: string;
+}
+
+export interface GroupJoinRequestView {
+  id: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+  at: string;
 }
 
 export interface GroupWrappedKey {
@@ -150,6 +160,12 @@ export interface GroupInfo {
   createdBy: string;
   createdAt: string;
   isAdmin: boolean;
+  /** Round 41: owner / invite link / join requests (invite, approveJoins, pending: admins only). */
+  ownerId?: string;
+  isOwner?: boolean;
+  invite?: { token: string; createdAt: string } | null;
+  approveJoins?: boolean;
+  pending?: GroupJoinRequestView[];
   memberCount: number;
   members: GroupMember[];
   keys: GroupWrappedKey[];

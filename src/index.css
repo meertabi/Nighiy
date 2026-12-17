@@ -1145,3 +1145,11 @@ html.lg-on .lg-dock .lg-lens-dock {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
+
+/* Round 41: a video is playing in the full-screen viewer -> nothing under it is painted or
+   composited (frosted glass, animated stickers ...), so the phone's decoder never starves.
+   The viewer itself lives outside #root (portal on <body>). See src/lib/mediaFocus.ts. */
+html.p2p-media-focus #root {
+  visibility: hidden;
+}
+

@@ -62,7 +62,40 @@ export function rememberDecryptedAttachment(attachmentId: string, value: Decrypt
   }
 }
 
+// Round 41: files this device is SENDING right now (optimistic bubble). Kept outside the LRU (no size
+// limit, never evicted) until the upload finishes or is cancelled; they never touch the server.
+const LOCAL_ATTACHMENT_PREFIX = 'local-';
+const localPinned = new Map<string, DecryptedAttachment>();
+
+export function isLocalAttachmentId(attachmentId: string | null | undefined): boolean {
+  return typeof attachmentId === 'string' && attachmentId.startsWith(LOCAL_ATTACHMENT_PREFIX);
+}
+
+export function newLocalAttachmentId(): string {
+  return `${LOCAL_ATTACHMENT_PREFIX}${crypto.randomUUID()}`;
+}
+
+const localByClientId = new Map<string, DecryptedAttachment>();
+
+export function pinLocalAttachment(attachmentId: string, value: DecryptedAttachment, clientId?: string): void {
+  if (!attachmentId || !value?.blob) return;
+  localPinned.set(attachmentId, value);
+  if (clientId) localByClientId.set(clientId, value);
+}
+
+export function unpinLocalAttachment(attachmentId: string, clientId?: string): void {
+  localPinned.delete(attachmentId);
+  if (clientId) localByClientId.delete(clientId);
+}
+
+/** The sender's own plaintext copy for a message that was sent from this device (no download needed). */
+export function peekLocalByClientId(clientId: string | null | undefined): DecryptedAttachment | null {
+  return clientId ? localByClientId.get(clientId) || null : null;
+}
+
 export function peekDecryptedAttachment(attachmentId: string): DecryptedAttachment | null {
+  const local = localPinned.get(attachmentId);
+  if (local) return local;
   const hit = blobCache.get(attachmentId);
   if (!hit) return null;
   // LRU touch
@@ -130,6 +163,7 @@ export function fetchDecryptedAttachment(
     onProgress?.(100);
     return Promise.resolve(cached);
   }
+  if (isLocalAttachmentId(att.id)) return Promise.reject(new Error('This file is still being sent.'));
   const running = inflight.get(att.id);
   if (running) return running;
   const p = doFetch(msg, ctx, onProgress).finally(() => inflight.delete(att.id));

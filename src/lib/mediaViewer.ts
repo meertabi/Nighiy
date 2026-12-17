@@ -24,6 +24,11 @@ export interface ViewerMediaItem {
   createdAt?: string;
   /** Message id (for "Show in chat"). */
   messageId?: string;
+  /** Round 41: tiny preview frame (from the E2EE meta) shown until the first video frame is ready. */
+  poster?: string;
+  /** Round 41: natural size (from the E2EE meta) so the video box never jumps. */
+  width?: number;
+  height?: number;
   /** Download + decrypt. Progress 0..100 (null = unknown). */
   load: (onProgress?: (percent: number | null) => void) => Promise<Blob>;
 }

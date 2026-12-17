@@ -1,5 +1,5 @@
 import { keepableCategory, keepMediaOnDevice } from './mediaKeeper.ts';
-import { buildMediaInfo } from './mediaLayout.ts';
+import { buildMediaInfo, type MediaInfo } from './mediaLayout.ts';
 import { PINNED_MEDIA_MAX_BYTES } from './offlineStore.ts';
 import type { EncryptedMessage } from '../types/index.ts';
 import {
@@ -54,6 +54,10 @@ export interface ResumableUploadParams {
   sticker?: boolean;
   /** Round 40: sticker from an imported pack -> "<packId>:<index>:<fmt>" so the receiver can add the pack. */
   stickerPack?: string;
+  /** Round 41: size / duration / preview already measured for the optimistic bubble (skip measuring twice). */
+  mediaInfo?: MediaInfo | Promise<MediaInfo>;
+  /** Round 41: the optimistic bubble's client id -> the server message carries it (dedupe, stable bubble). */
+  clientMessageId?: string;
 }
 
 export class ResumableEncryptedUploader {
@@ -157,7 +161,7 @@ export class ResumableEncryptedUploader {
         );
 
         // Round 37: size / duration / tiny preview for photos & videos (encrypted with the rest of the meta).
-        const mediaInfo = await buildMediaInfo(this.params.file).catch(() => ({}));
+        const mediaInfo = await Promise.resolve(this.params.mediaInfo ?? buildMediaInfo(this.params.file)).catch(() => ({}));
         const metaJson = JSON.stringify({
           fileName: this.params.file.name,
           mimeType: this.params.file.type || 'application/octet-stream',
@@ -198,7 +202,7 @@ export class ResumableEncryptedUploader {
             chunkSize: this.framingChunkSize,
             totalChunks: this.totalChunks,
             replyToId: this.params.replyToId,
-            clientMessageId: crypto.randomUUID(),
+            clientMessageId: this.params.clientMessageId || crypto.randomUUID(),
             fileNameHint: this.params.file.name,
             recoveryPlaintext: this.params.caption,
           }),

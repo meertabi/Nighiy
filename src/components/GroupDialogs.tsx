@@ -8,8 +8,13 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   Camera,
   Check,
+  Copy,
   Crown,
+  Link2,
+  Link2Off,
   Loader2,
+  RefreshCw,
+  Share2,
   LogOut,
   Pencil,
   Search,
@@ -24,7 +29,41 @@ import type { ConversationSummary, GroupInfo } from '../types/index.ts';
 import { sheetFromBottom, scrimFade } from '../lib/motionPresets.ts';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
 import { Avatar } from './Avatar.tsx';
-import { GROUP_MAX_MEMBERS } from '../lib/groupApi.ts';
+import { GROUP_MAX_MEMBERS, groupInviteUrl } from '../lib/groupApi.ts';
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function RoleBadge({ owner }: { owner: boolean }) {
+  return owner ? (
+    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px] font-semibold shrink-0">
+      <Crown className="w-3 h-3" /> Owner
+    </span>
+  ) : (
+    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#00A884]/12 text-[#00A884] text-[10px] font-semibold shrink-0">
+      <ShieldCheck className="w-3 h-3" /> Admin
+    </span>
+  );
+}
 
 export interface GroupContact {
   id: string;
@@ -362,6 +401,10 @@ export function GroupInfoSheet({
   onPhoto,
   onLeave,
   onMessageMember,
+  onInvite,
+  onApproveRequests,
+  onDeclineRequest,
+  onNotice,
 }: {
   open: boolean;
   group: GroupInfo | null;
@@ -376,6 +419,11 @@ export function GroupInfoSheet({
   onPhoto: (file: File) => Promise<void>;
   onLeave: () => Promise<void>;
   onMessageMember?: (id: string) => void;
+  /** Round 41: invite link (admins). */
+  onInvite?: (action: 'reset' | 'revoke' | 'approval', approveJoins?: boolean) => Promise<void>;
+  onApproveRequests?: (ids: string[]) => Promise<void>;
+  onDeclineRequest?: (id: string) => Promise<void>;
+  onNotice?: (text: string) => void;
 }) {
   const [mode, setMode] = useState<'info' | 'add'>('info');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -385,6 +433,7 @@ export function GroupInfoSheet({
   const [addSel, setAddSel] = useState<string[]>([]);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [confirmRevoke, setConfirmRevoke] = useState<'reset' | 'revoke' | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -396,6 +445,7 @@ export function GroupInfoSheet({
       setAddSel([]);
       setMenuFor(null);
       setConfirmLeave(false);
+      setConfirmRevoke(null);
     }
   }, [open, conversationId]);
 
@@ -412,6 +462,9 @@ export function GroupInfoSheet({
   };
 
   const isAdmin = Boolean(group?.isAdmin);
+  const isOwner = Boolean(group?.isOwner);
+  const pending = isAdmin ? group?.pending || [] : [];
+  const inviteUrl = group?.invite?.token ? groupInviteUrl(group.invite.token) : '';
   const memberIds = new Set((group?.members || []).map((m) => m.id));
   const addable = contacts.filter((c) => !memberIds.has(c.id));
   const roomLeft = Math.max(0, GROUP_MAX_MEMBERS - (group?.members.length || 0));
@@ -572,9 +625,190 @@ export function GroupInfoSheet({
                     <span className="text-sm font-semibold text-[#00A884]">Add people</span>
                   </button>
                 )}
+
+                {isAdmin && onInvite && (
+                  <div className="mx-0.5 my-1.5 p-3 rounded-2xl bg-black/[0.035] dark:bg-white/[0.05]" data-group-invite="true">
+                    <div className="flex items-center gap-2.5">
+                      <span className="w-9 h-9 rounded-full bg-[#00A884]/15 text-[#00A884] flex items-center justify-center shrink-0">
+                        <Link2 className="w-4 h-4" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold">Invite link</p>
+                        <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate" data-invite-url={inviteUrl || undefined}>
+                          {inviteUrl ? inviteUrl.replace(/^https?:\/\//, '') : 'Anyone with the link can ask to join'}
+                        </p>
+                      </div>
+                      {busyId === 'invite' && <Loader2 className="w-4 h-4 animate-spin text-slate-400" />}
+                    </div>
+                    {inviteUrl ? (
+                      <div className="mt-2.5 flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const ok = await copyToClipboard(inviteUrl);
+                            onNotice?.(ok ? 'Invite link copied.' : 'Could not copy the link.');
+                          }}
+                          className="px-3 h-8 rounded-full ios-glass-btn text-xs font-semibold inline-flex items-center gap-1"
+                        >
+                          <Copy className="w-3.5 h-3.5" /> Copy
+                        </button>
+                        {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.share({ title: group.name, text: `Join “${group.name}” on p2p chats`, url: inviteUrl }).catch(() => {});
+                            }}
+                            className="px-3 h-8 rounded-full ios-glass-btn text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            <Share2 className="w-3.5 h-3.5" /> Share
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busyId !== null}
+                          onClick={() => setConfirmRevoke('reset')}
+                          className="px-3 h-8 rounded-full ios-glass-btn text-xs font-semibold inline-flex items-center gap-1"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" /> Reset link
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId !== null}
+                          onClick={() => setConfirmRevoke('revoke')}
+                          className="px-3 h-8 rounded-full ios-glass-btn text-xs font-semibold text-red-500 inline-flex items-center gap-1"
+                        >
+                          <Link2Off className="w-3.5 h-3.5" /> Revoke
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busyId !== null}
+                        onClick={() => void run('invite', () => onInvite('reset'))}
+                        className="mt-2.5 w-full h-9 rounded-full bg-[#00A884] text-white text-xs font-semibold disabled:opacity-40"
+                      >
+                        Create invite link
+                      </button>
+                    )}
+                    {confirmRevoke && (
+                      <div className="mt-2.5 rounded-xl bg-red-500/10 p-2.5 flex flex-col gap-2">
+                        <p className="text-xs">
+                          {confirmRevoke === 'reset'
+                            ? 'Reset the link? The current link stops working and a new one is made.'
+                            : 'Revoke the link? It stops working for everyone.'}
+                        </p>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRevoke(null)}
+                            className="flex-1 h-8 rounded-full ios-glass-btn text-xs font-semibold"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const action = confirmRevoke;
+                              setConfirmRevoke(null);
+                              void run('invite', () => onInvite(action));
+                            }}
+                            className="flex-1 h-8 rounded-full bg-red-500 text-white text-xs font-semibold"
+                          >
+                            {confirmRevoke === 'reset' ? 'Reset' : 'Revoke'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    <label className="mt-2.5 flex items-center justify-between gap-3 cursor-pointer select-none">
+                      <span className="min-w-0">
+                        <span className="block text-xs font-semibold">Approve new members</span>
+                        <span className="block text-[11px] text-slate-500 dark:text-zinc-400">
+                          {group.approveJoins
+                            ? 'An admin approves everyone who opens the link.'
+                            : 'People who open the link join automatically.'}
+                        </span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="sr-only peer"
+                        checked={Boolean(group.approveJoins)}
+                        disabled={busyId !== null}
+                        onChange={(e) => {
+                          const v = e.target.checked;
+                          void run('invite', () => onInvite('approval', v));
+                        }}
+                      />
+                      <span
+                        aria-hidden="true"
+                        className="relative w-10 h-6 rounded-full bg-black/15 dark:bg-white/20 peer-checked:bg-[#00A884] transition-colors shrink-0 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-5 after:h-5 after:rounded-full after:bg-white after:shadow after:transition-transform peer-checked:after:translate-x-4"
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {pending.length > 0 && (
+                  <div className="mx-0.5 my-1.5" data-group-requests="true">
+                    <div className="px-2 pb-1 flex items-center justify-between">
+                      <p className="text-xs font-semibold text-slate-500 dark:text-zinc-400">
+                        Join requests · {pending.length}
+                      </p>
+                      {pending.length > 1 && onApproveRequests && (
+                        <button
+                          type="button"
+                          disabled={busyId !== null || roomLeft < pending.length}
+                          onClick={() => void run('requests', () => onApproveRequests(pending.map((p) => p.id)))}
+                          className="text-xs font-semibold text-[#00A884] disabled:opacity-40"
+                        >
+                          Approve all
+                        </button>
+                      )}
+                    </div>
+                    {pending.map((p) => (
+                      <div key={p.id} className="flex items-center gap-3 px-2.5 py-2 rounded-2xl">
+                        <Avatar src={p.avatarUrl} name={p.displayName} size="sm" />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-semibold truncate">{p.displayName}</p>
+                          <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">@{p.username}</p>
+                        </div>
+                        {busyId === `req:${p.id}` || busyId === 'requests' ? (
+                          <Loader2 className="w-4 h-4 animate-spin text-slate-400" />
+                        ) : (
+                          <>
+                            {onDeclineRequest && (
+                              <button
+                                type="button"
+                                aria-label={`Decline ${p.displayName}`}
+                                disabled={busyId !== null}
+                                onClick={() => void run(`req:${p.id}`, () => onDeclineRequest(p.id))}
+                                className="w-8 h-8 rounded-full ios-glass-btn text-red-500 flex items-center justify-center"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            )}
+                            {onApproveRequests && (
+                              <button
+                                type="button"
+                                aria-label={`Approve ${p.displayName}`}
+                                disabled={busyId !== null || roomLeft < 1}
+                                onClick={() => void run(`req:${p.id}`, () => onApproveRequests([p.id]))}
+                                className="w-8 h-8 rounded-full bg-[#00A884] text-white flex items-center justify-center disabled:opacity-40"
+                              >
+                                <Check className="w-4 h-4" />
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {group.members.map((m) => {
                   const isMe = m.id === currentUserId;
-                  const canManage = isAdmin && !isMe;
+                  // Telegram rules: the owner manages everyone; admins manage regular members only;
+                  // only the owner appoints / dismisses admins. Nobody can touch the owner.
+                  const canRemove = !isMe && !m.isOwner && (isOwner || (isAdmin && !m.isAdmin));
+                  const canToggleAdmin = !isMe && !m.isOwner && isOwner;
+                  const canManage = canRemove || canToggleAdmin;
                   return (
                     <div key={m.id} className="relative">
                       <button
@@ -589,11 +823,7 @@ export function GroupInfoSheet({
                           <p className="text-sm font-semibold truncate">{isMe ? 'You' : m.displayName}</p>
                           <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">@{m.username}</p>
                         </div>
-                        {m.isAdmin && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#00A884]/12 text-[#00A884] text-[10px] font-semibold shrink-0">
-                            <Crown className="w-3 h-3" /> Admin
-                          </span>
-                        )}
+                        {(m.isOwner || m.isAdmin) && <RoleBadge owner={Boolean(m.isOwner)} />}
                         {busyId === m.id && <Loader2 className="w-4 h-4 animate-spin text-slate-400" />}
                       </button>
                       {menuFor === m.id && (
@@ -610,7 +840,7 @@ export function GroupInfoSheet({
                               Message
                             </button>
                           )}
-                          {canManage && (
+                          {canToggleAdmin && (
                             <button
                               type="button"
                               disabled={busyId !== null}
@@ -624,7 +854,7 @@ export function GroupInfoSheet({
                               {m.isAdmin ? 'Remove admin' : 'Make admin'}
                             </button>
                           )}
-                          {canManage && (
+                          {canRemove && (
                             <button
                               type="button"
                               disabled={busyId !== null}

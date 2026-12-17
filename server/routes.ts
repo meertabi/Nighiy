@@ -3926,8 +3926,16 @@ export function createApiRouter(): express.Router {
           }
         }
 
-        const { ciphertext, iv, senderPublicKey, replyToId, clientMessageId, recoveryPlaintext } =
+        const { ciphertext, iv, senderPublicKey, replyToId, clientMessageId, recoveryPlaintext, mentions } =
           req.body as Record<string, unknown>;
+        // Round 41: @mentions in groups. The text stays end-to-end encrypted; the client sends only the
+        // mentioned user ids so their devices can notify them even when the group is muted (Telegram rule).
+        // Only real members other than the sender count; anything else is dropped.
+        const mentionIds: string[] = isGroup && Array.isArray(mentions)
+          ? [...new Set(mentions.filter((x): x is string => typeof x === 'string' && x.length <= 64))]
+              .filter((id) => groupOthers.includes(id))
+              .slice(0, 50)
+          : [];
         if (
           typeof ciphertext !== 'string' ||
           typeof iv !== 'string' ||
@@ -4089,6 +4097,7 @@ export function createApiRouter(): express.Router {
           recoveredPlaintext: safeRecoveryPlain,
           reactions: [] as { userId: string; emoji: string }[],
           attachment: null,
+          ...(mentionIds.length ? { mentions: mentionIds } : {}),
         };
 
         await persistMessageToCloud(msgId).catch((err) => {
@@ -4123,6 +4132,7 @@ export function createApiRouter(): express.Router {
             iv,
             senderPublicKey: senderPublicKey as Record<string, unknown>,
             createdAt: now,
+            mentioned: mentionIds.includes(uid),
           }).catch(() => {});
         }
         sendToUser(req.userId!, 'message:new', payload);

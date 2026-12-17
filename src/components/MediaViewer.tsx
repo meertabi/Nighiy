@@ -17,6 +17,7 @@ import Lightbox, { type GenericSlide, type Slide } from 'yet-another-react-light
 import Zoom from 'yet-another-react-lightbox/plugins/zoom';
 import Video from 'yet-another-react-lightbox/plugins/video';
 import 'yet-another-react-lightbox/styles.css';
+import { setMediaFocus } from '../lib/mediaFocus.ts';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -103,6 +104,15 @@ function canShareFiles(): boolean {
   }
 }
 
+/** A type the browser can actually play from a blob (some phones label MP4/MOV files oddly). */
+function videoSourceType(mime: string | undefined): string {
+  const m = String(mime || '').toLowerCase();
+  if (m === 'video/quicktime' || m === 'video/x-m4v' || m === 'video/3gpp' || !m.startsWith('video/')) return 'video/mp4';
+  return m;
+}
+
+const BLANK_POSTER = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
 export default function MediaViewer() {
   const { open, items, index: startIndex, onShowInChat, onReact, getMyReaction } = useMediaViewerState();
   // Round 37: reactions from inside the viewer. reactedNow = instant local feedback per message.
@@ -139,6 +149,31 @@ export default function MediaViewer() {
   useEffect(() => () => revokeAll(), [revokeAll]);
 
   useBackHandler('media-viewer', open, closeMediaViewer);
+
+  // Round 41: while a viewer video plays, the chat below stops drawing (see src/lib/mediaFocus.ts).
+  useEffect(() => {
+    if (!open) {
+      setMediaFocus(false);
+      return;
+    }
+    const isViewerVideo = (t: EventTarget | null): t is HTMLVideoElement =>
+      t instanceof HTMLVideoElement && Boolean(t.closest('.yarl__root'));
+    const sync = () => {
+      const playing = Array.from(document.querySelectorAll<HTMLVideoElement>('.yarl__root video')).some(
+        (v) => !v.paused && !v.ended
+      );
+      setMediaFocus(playing);
+    };
+    const onEvent = (e: Event) => {
+      if (isViewerVideo(e.target)) sync();
+    };
+    const names = ['playing', 'play', 'pause', 'ended', 'emptied'];
+    for (const n of names) document.addEventListener(n, onEvent, true);
+    return () => {
+      for (const n of names) document.removeEventListener(n, onEvent, true);
+      setMediaFocus(false);
+    };
+  }, [open]);
 
   const load = useCallback((item: ViewerMediaItem | undefined) => {
     if (!item) return;
@@ -201,7 +236,11 @@ export default function MediaViewer() {
             return {
               type: 'video' as const,
               key: it.key,
-              sources: [{ src: st.url, type: it.mimeType || st.blob.type || 'video/mp4' }],
+              sources: [{ src: st.url, type: videoSourceType(it.mimeType || st.blob.type) }],
+              // Always a poster: without one, Android WebView loads its built-in default poster and some
+              // builds then error out / stall big H.264 clips (screentinker PR #626). 1x1 transparent GIF.
+              poster: it.poster || BLANK_POSTER,
+              ...(it.width && it.height ? { width: it.width, height: it.height } : {}),
               autoPlay: true,
               controls: true,
               playsInline: true,

@@ -3,7 +3,20 @@ import { AnimatePresence, motion } from 'motion/react';
 import { viewSwap } from '../lib/motionPresets.ts';
 import { useLiquidGlassPref } from '../lib/liquidGlass.ts';
 import { openMediaViewer, type ViewerMediaItem } from '../lib/mediaViewer.ts';
-import { fetchDecryptedAttachment } from '../lib/attachmentMedia.ts';
+import {
+  fetchDecryptedAttachment,
+  newLocalAttachmentId,
+  peekDecryptedAttachment,
+  pinLocalAttachment,
+  rememberDecryptedAttachment,
+  unpinLocalAttachment,
+} from '../lib/attachmentMedia.ts';
+import {
+  clearOutgoingView,
+  registerOutgoingHandlers,
+  setOutgoingView,
+} from '../lib/outgoingMedia.ts';
+import { buildMediaInfo, readMediaInfo, type MediaInfo } from '../lib/mediaLayout.ts';
 import { MediaViewerHost } from './MediaViewerHost.tsx';
 import {
   Archive,
@@ -118,7 +131,7 @@ import {
   saveCachedConversations,
   saveCachedMessages,
 } from '../lib/offlineStore.ts';
-import { ResumableEncryptedUploader, type ResumableUploadProgress } from '../lib/upload.ts';
+import { ResumableEncryptedUploader } from '../lib/upload.ts';
 import {
   readCachedConversationsList,
   removeBlockedPeerFromBootCache,
@@ -152,13 +165,24 @@ import {
 } from './GroupDialogs.tsx';
 import {
   addGroupMembers,
+  approveJoinRequests,
   createGroup,
+  declineJoinRequest,
+  extractMentionIds,
   fetchGroup,
+  manageGroupInvite,
   removeGroupMember,
   renameGroup,
   setGroupAdmin,
   uploadGroupPhoto,
 } from '../lib/groupApi.ts';
+import {
+  MentionSuggestions,
+  applyMention,
+  filterMentionCandidates,
+  findMentionQuery,
+  type MentionQuery,
+} from './MentionSuggestions.tsx';
 import { IosSettingsSheet } from './IosSettingsSheet.tsx';
 import { IosYouTab } from './IosYouTab.tsx';
 import { LiquidGlassDock, type SidebarTabId } from './LiquidGlassDock.tsx';
@@ -197,7 +221,7 @@ import {
 } from '../lib/forwarding.ts';
 import { MikoVoiceCallModal } from './MikoVoiceCallModal.tsx';
 import { P2PBuddyChitanda } from './P2PBuddyChitanda.tsx';
-import { RichEmojiText } from './RichEmojiText.tsx';
+import { MENTION_TAP_EVENT, RichEmojiText } from './RichEmojiText.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { SaleCalculator } from './SaleCalculator.tsx';
 import { OPEN_BOOKS_EVENT, takePendingImport } from '../lib/books/bookSync.ts';
@@ -403,6 +427,9 @@ export function ChatWorkspace({
   const [openingSavedChat, setOpeningSavedChat] = useState(false);
 
   const [composerText, setComposerText] = useState('');
+  // Round 41: @mention picker (groups)
+  const [mentionQ, setMentionQ] = useState<MentionQuery | null>(null);
+  const [mentionIdx, setMentionIdx] = useState(0);
   // Send: one tap = one message (double taps while the first send is starting are ignored).
   const sendLockRef = useRef<string | null>(null);
   const composerConsumedRef = useRef(false);
@@ -421,12 +448,9 @@ export function ChatWorkspace({
   const [stickerRefreshKey, setStickerRefreshKey] = useState(0);
 
   const [userStorage, setUserStorage] = useState<UserStorageStatus | null>(null);
-  const [uploadInfo, setUploadInfo] = useState<ResumableUploadProgress | null>(null);
-  const [uploadingFileName, setUploadingFileName] = useState<string>('');
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   // Round 37: more files picked together (sent one after another; photos/videos become one album).
   const [pendingExtraFiles, setPendingExtraFiles] = useState<File[]>([]);
-  const uploaderRef = useRef<ResumableEncryptedUploader | null>(null);
 
   const [peerTyping, setPeerTyping] = useState<Record<string, boolean>>({});
   const peerTypingTimersRef = useRef<Map<string, number>>(new Map());
@@ -610,6 +634,31 @@ export function ChatWorkspace({
     return () => window.removeEventListener(GROUP_KEYS_EVENT, onKeys);
   }, []);
   const activeIsGroup = Boolean(activeConversation?.isGroup);
+  const mentionItems = useMemo(
+    () =>
+      activeIsGroup && mentionQ && activeConversation?.group
+        ? filterMentionCandidates(activeConversation.group.members, user?.id || '', mentionQ.query)
+        : [],
+    [activeIsGroup, mentionQ, activeConversation?.group, user?.id]
+  );
+  useEffect(() => {
+    setMentionQ(null);
+  }, [activeConversationId]);
+  useEffect(() => {
+    if (!composerText) setMentionQ(null);
+  }, [composerText]);
+  const updateMentionQuery = (el: HTMLTextAreaElement) => {
+    if (!activeIsGroup) return;
+    const next = el.selectionStart === el.selectionEnd ? findMentionQuery(el.value, el.selectionStart) : null;
+    const prev = mentionQ;
+    if (!next) {
+      if (prev) setMentionQ(null);
+      return;
+    }
+    if (prev && prev.start === next.start && prev.query === next.query && prev.end === next.end) return;
+    if (!prev || prev.query !== next.query || prev.start !== next.start) setMentionIdx(0);
+    setMentionQ(next);
+  };
   const activeGroupKeys = useMemo(() => {
     if (!activeIsGroup || !activeConversationId) return null;
     const send = getGroupSendKeys(activeConversationId);
@@ -1634,6 +1683,11 @@ export function ChatWorkspace({
       const isActive = raw.conversationId === activeConvIdRef.current;
       const isViewingTab =
         typeof document !== 'undefined' && document.visibilityState === 'visible';
+      // Round 41: @mentioned in a group -> notify even if the group is muted.
+      const rawMentions = (raw as EncryptedMessage & { mentions?: unknown }).mentions;
+      const mentionsMe = Boolean(
+        user?.id && Array.isArray(rawMentions) && rawMentions.includes(user.id)
+      );
 
       if (isActive) {
         scrollBehaviorModeRef.current = 'smooth';
@@ -1647,7 +1701,14 @@ export function ChatWorkspace({
           let next: EncryptedMessage[];
           if (existingIdx >= 0) {
             next = prev.map((m, idx) =>
-              idx === existingIdx ? { ...decrypted, deliveryState: 'sent' } : m
+              idx === existingIdx
+                ? {
+                    ...decrypted,
+                    // Round 41: a photo that was uploading keeps its place (albums don't reshuffle).
+                    ...(m.id.startsWith('temp-') && m.attachment ? { createdAt: m.createdAt } : {}),
+                    deliveryState: 'sent',
+                  }
+                : m
             );
           } else {
             next = [...prev, { ...decrypted, deliveryState: 'sent' }];
@@ -1751,7 +1812,7 @@ export function ChatWorkspace({
       if (
         raw.senderId !== user?.id &&
         !conv?.isSelfChat &&
-        !conv?.isMuted &&
+        (!conv?.isMuted || mentionsMe) &&
         !decrypted.deletedForEveryone &&
         !notifiedMessageIdsRef.current.has(decrypted.id)
       ) {
@@ -1770,7 +1831,9 @@ export function ChatWorkspace({
             decrypted.plaintext ||
             'Sent an encrypted attachment'
           : stickerAwareText(decrypted.plaintext) || 'New encrypted message';
-        const previewBody = formatTextForPlainNotification(rawPreviewBody);
+        const previewBody = formatTextForPlainNotification(
+          mentionsMe ? `Mentioned you: ${rawPreviewBody}` : rawPreviewBody
+        );
 
         if (!isActive || !isViewingTab || !isFocused) {
           const canShowOsNotif =
@@ -2289,6 +2352,20 @@ export function ChatWorkspace({
   ]);
 
   // Real-time Supabase Realtime subscription (dynamically loaded only when Supabase is explicitly enabled)
+  const pickMention = (m: { username: string }) => {
+    const q = mentionQ;
+    const input = composerInputRef.current;
+    if (!q || !input) return;
+    const r = applyMention(input.value, q, m.username);
+    handleTypingChange(r.text);
+    setMentionQ(null);
+    window.requestAnimationFrame(() => {
+      input.focus();
+      input.setSelectionRange(r.caret, r.caret);
+      adjustComposerHeight(input);
+    });
+  };
+
   const handleTypingChange = (val: string) => {
     setComposerText(val);
     if (
@@ -2524,6 +2601,12 @@ export function ChatWorkspace({
             replyToId,
             clientMessageId: clientId,
             recoveryPlaintext: plaintext,
+            ...(isGroupConversationId(convId)
+              ? (() => {
+                  const ids = extractMentionIds(plaintext, getGroupInfo(convId), user.id);
+                  return ids.length ? { mentions: ids } : {};
+                })()
+              : {}),
           }),
         }
       );
@@ -2683,6 +2766,10 @@ export function ChatWorkspace({
   }, [flushOutboxQueue, loadConversations, wsConnected]);
 
   const handleRetryMessage = async (failedMsg: EncryptedMessage) => {
+    if (failedMsg.clientId && uploadJobsRef.current.has(failedMsg.clientId)) {
+      retryUploadJob(failedMsg.clientId); // Round 41: a photo / file whose background upload failed
+      return;
+    }
     if (!activeConversation || !failedMsg.plaintext) return;
     const peerPubKey = await ensurePeerPublicKey();
     if (!peerPubKey) {
@@ -2699,74 +2786,262 @@ export function ChatWorkspace({
     );
   };
 
-  const finalizeUploadedMessage = useCallback(
-    async (msg: EncryptedMessage, peerPubKey: JsonWebKey, convId: string) => {
-      const hydrated = await decryptMessageItem(msg, peerPubKey);
-      if (!activeConvIdRef.current || activeConvIdRef.current === convId) {
-        scrollBehaviorModeRef.current = 'smooth';
-        shouldScrollToBottomRef.current = true;
+  // ======================= Round 41: optimistic media sending (Telegram style) =======================
+  // The bubble appears at once (local preview + clock); the encrypted upload runs in the background and
+  // only that bubble re-renders while it progresses (src/lib/outgoingMedia.ts). Server confirms -> the
+  // bubble becomes the real message (tick). Failure -> retry button on the bubble. No "chunk" text.
+  type UploadJob = {
+    clientId: string;
+    tempId: string;
+    localAttId: string;
+    convId: string;
+    peerPubKey: JsonWebKey;
+    uploader: ResumableEncryptedUploader;
+    lane: 'media' | 'sticker';
+    cancelled: boolean;
+    running: boolean;
+  };
+  const uploadJobsRef = useRef(new Map<string, UploadJob>());
+  const uploadLanesRef = useRef<Record<'media' | 'sticker', Promise<void>>>({
+    media: Promise.resolve(),
+    sticker: Promise.resolve(),
+  });
+
+  /** Update one chat's message list whether it is on screen or only cached. */
+  const patchConvMessages = useCallback(
+    (convId: string, fn: (list: EncryptedMessage[]) => EncryptedMessage[]) => {
+      if (activeConvIdRef.current === convId) {
         setMessages((prev) => {
-          if (prev.some((m) => m.id === hydrated.id)) return prev;
-          const next = [...prev, { ...hydrated, deliveryState: 'sent' as const }];
+          const next = fn(prev);
+          if (next === prev) return prev;
           messagesCacheRef.current.set(convId, next);
           return next;
         });
       } else {
-        // Round 37: the user opened another chat while files were still uploading - don't put the photo
-        // into that chat's list; the original chat reloads it from the server when reopened.
-        messagesCacheRef.current.delete(convId);
+        const cached = messagesCacheRef.current.get(convId);
+        if (cached) {
+          const next = fn(cached);
+          if (next !== cached) {
+            messagesCacheRef.current.set(convId, next);
+            setCacheVersion((v) => v + 1);
+          }
+        }
       }
-      if (realtimeTransport === 'metered') {
-        sendRealtimeEncryptedMessage(msg);
-      }
-      setPendingFile(null);
-      setComposerText('');
-      setReplyTo(null);
-      uploaderRef.current = null;
-      setUploadInfo(null);
-      setUploadingFileName('');
-      loadConversations();
-      refreshUserStorage();
-      showToast('Encrypted file sent.', 'success');
     },
-    [
-      decryptMessageItem,
-      loadConversations,
-      realtimeTransport,
-      refreshUserStorage,
-      sendRealtimeEncryptedMessage,
-      showToast,
-    ]
+    []
   );
 
-  const handlePauseUpload = () => {
-    uploaderRef.current?.pause();
-  };
-
-  const handleResumeUpload = async () => {
-    const uploader = uploaderRef.current;
-    if (!uploader || !activeConversation) return;
-    const peerPubKey = await ensurePeerPublicKey();
-    if (!peerPubKey) return;
-    try {
-      const msg = await uploader.resume();
-      if (msg) {
-        await finalizeUploadedMessage(msg, peerPubKey, activeConversation.id);
+  const completeUploadJob = useCallback(
+    async (job: UploadJob, msg: EncryptedMessage) => {
+      const hydrated = await decryptMessageItem(msg, job.peerPubKey);
+      const local = peekDecryptedAttachment(job.localAttId);
+      if (local && hydrated.attachment?.id) {
+        // The sender already has the plaintext: the real message shows it without a download.
+        rememberDecryptedAttachment(hydrated.attachment.id, {
+          blob: local.blob,
+          meta: hydrated.attachment.decryptedMeta || local.meta,
+        });
       }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Upload interrupted.', 'error');
-    }
-  };
+      const real: EncryptedMessage = { ...hydrated, clientId: job.clientId, deliveryState: 'sent' };
+      patchConvMessages(job.convId, (list) => {
+        if (list.some((m) => m.id === hydrated.id)) {
+          // Already arrived over the realtime socket: just drop the placeholder.
+          return list.filter((m) => m.id !== job.tempId);
+        }
+        const idx = list.findIndex((m) => m.id === job.tempId);
+        if (idx < 0) return [...list, real];
+        // Keeps the place it had while uploading (albums don't reshuffle while the rest still upload).
+        return list.map((m, i) => (i === idx ? { ...real, createdAt: m.createdAt } : m));
+      });
+      uploadJobsRef.current.delete(job.clientId);
+      clearOutgoingView(job.clientId);
+      // Keep the local copy a little longer so the bubble never flashes while it switches over.
+      window.setTimeout(() => unpinLocalAttachment(job.localAttId, job.clientId), 30_000);
+      if (realtimeTransport === 'metered') sendRealtimeEncryptedMessage(msg);
+      loadConversations();
+      refreshUserStorage();
+    },
+    [decryptMessageItem, loadConversations, patchConvMessages, realtimeTransport, refreshUserStorage, sendRealtimeEncryptedMessage]
+  );
 
-  const handleCancelUpload = async () => {
-    await uploaderRef.current?.cancel();
-    uploaderRef.current = null;
-    setUploadInfo(null);
-    setUploadingFileName('');
-    setPendingFile(null);
-    setPendingExtraFiles([]);
-    refreshUserStorage();
-    showToast('Encrypted upload cancelled.', 'info');
+  const runUploadJob = useCallback(
+    (clientId: string) => {
+      const job = uploadJobsRef.current.get(clientId);
+      if (!job || job.running) return;
+      job.running = true;
+      const lanes = uploadLanesRef.current;
+      lanes[job.lane] = lanes[job.lane].then(async () => {
+        const j = uploadJobsRef.current.get(clientId);
+        if (!j || j.cancelled) return;
+        try {
+          const msg = await j.uploader.start();
+          if (!msg || j.cancelled) return;
+          await completeUploadJob(j, msg);
+        } catch (err) {
+          if (j.cancelled) return;
+          const text = err instanceof Error ? err.message : 'Upload failed.';
+          setOutgoingView(clientId, { state: 'failed', percent: null, error: text });
+          patchConvMessages(j.convId, (list) =>
+            list.map((m) => (m.id === j.tempId ? { ...m, deliveryState: 'failed' as const } : m))
+          );
+        } finally {
+          j.running = false;
+        }
+      });
+    },
+    [completeUploadJob, patchConvMessages]
+  );
+
+  const cancelUploadJob = useCallback(
+    (clientId: string) => {
+      const job = uploadJobsRef.current.get(clientId);
+      if (!job) return;
+      job.cancelled = true;
+      uploadJobsRef.current.delete(clientId);
+      void job.uploader.cancel();
+      clearOutgoingView(clientId);
+      unpinLocalAttachment(job.localAttId, clientId);
+      patchConvMessages(job.convId, (list) => list.filter((m) => m.id !== job.tempId));
+      refreshUserStorage();
+    },
+    [patchConvMessages, refreshUserStorage]
+  );
+
+  const retryUploadJob = useCallback(
+    (clientId: string) => {
+      const job = uploadJobsRef.current.get(clientId);
+      if (!job || job.running) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        showToast("You're offline. It will be possible to send once you're back online.", 'error');
+        return;
+      }
+      setOutgoingView(clientId, { state: 'preparing', percent: null });
+      patchConvMessages(job.convId, (list) =>
+        list.map((m) => (m.id === job.tempId ? { ...m, deliveryState: 'sending' as const } : m))
+      );
+      runUploadJob(clientId);
+    },
+    [patchConvMessages, runUploadJob, showToast]
+  );
+
+  useEffect(() => {
+    registerOutgoingHandlers({ cancel: cancelUploadJob, retry: retryUploadJob });
+    return () => registerOutgoingHandlers(null);
+  }, [cancelUploadJob, retryUploadJob]);
+
+  /** Put a file into the chat right away and upload it in the background. */
+  const enqueueMediaSend = (opts: {
+    convId: string;
+    file: File;
+    ext: string;
+    category: 'image' | 'document';
+    caption: string;
+    replyToId: string | null;
+    keys: { priv: JsonWebKey; pub: JsonWebKey };
+    peerPubKey: JsonWebKey;
+    albumId?: string;
+    sticker?: boolean;
+    stickerPack?: string;
+  }) => {
+    if (!user?.id) return;
+    const { file, convId } = opts;
+    const clientId = crypto.randomUUID();
+    const tempId = `temp-${clientId}`;
+    const localAttId = newLocalAttachmentId();
+    const visualCat = classifyMediaCategory(file.type, opts.ext);
+    const isVisual = visualCat === 'image' || visualCat === 'video';
+    const baseMeta: EncryptedAttachmentMeta = {
+      fileName: file.name,
+      mimeType: file.type || 'application/octet-stream',
+      fileSize: file.size,
+      ext: opts.ext,
+      ...(opts.albumId ? { album: opts.albumId } : {}),
+      ...(opts.sticker ? { sticker: true } : {}),
+      ...(opts.sticker && opts.stickerPack ? { stickerPack: opts.stickerPack } : {}),
+    };
+    pinLocalAttachment(localAttId, { blob: file, meta: baseMeta }, clientId);
+    const infoPromise: Promise<MediaInfo> = isVisual && !opts.sticker
+      ? buildMediaInfo(file).catch(() => ({}))
+      : Promise.resolve({});
+    const temp: EncryptedMessage = {
+      id: tempId,
+      clientId,
+      conversationId: convId,
+      senderId: user.id,
+      ciphertext: '',
+      iv: '',
+      senderPublicKey: opts.keys.pub,
+      encryptionVersion: 'ECDH-P256-AES-256-GCM-v1',
+      messageType: 'file',
+      replyToId: opts.replyToId,
+      editedAt: null,
+      deletedForEveryone: false,
+      deliveredAt: null,
+      readAt: null,
+      createdAt: new Date().toISOString(),
+      attachment: {
+        id: localAttId,
+        encryptedMeta: '',
+        encryptedMetaIv: '',
+        mimeCategory: opts.category,
+        fileSizeBytes: file.size,
+        sha256Ciphertext: '',
+        decryptedMeta: baseMeta,
+      },
+      plaintext: opts.caption,
+      deliveryState: 'sending',
+    };
+    setOutgoingView(clientId, { state: 'preparing', percent: null });
+    if (activeConvIdRef.current === convId) {
+      scrollBehaviorModeRef.current = 'smooth';
+      shouldScrollToBottomRef.current = true;
+    }
+    patchConvMessages(convId, (list) => [...list, temp]);
+    // Size / duration / poster frame arrive a moment later (same values travel inside the E2EE meta).
+    void infoPromise.then((info) => {
+      if (!info || Object.keys(info).length === 0) return;
+      const meta = { ...baseMeta, ...info };
+      pinLocalAttachment(localAttId, { blob: file, meta }, clientId);
+      patchConvMessages(convId, (list) =>
+        list.map((m) =>
+          m.id === tempId && m.attachment ? { ...m, attachment: { ...m.attachment, decryptedMeta: meta } } : m
+        )
+      );
+    });
+    const uploader = new ResumableEncryptedUploader({
+      file,
+      conversationId: convId,
+      caption: opts.caption,
+      originalExt: opts.ext,
+      mimeCategory: opts.category,
+      replyToId: opts.replyToId,
+      myPrivateKeyJwk: opts.keys.priv,
+      myPublicKeyJwk: opts.keys.pub,
+      peerPublicKeyJwk: opts.peerPubKey,
+      albumId: opts.albumId,
+      sticker: opts.sticker,
+      stickerPack: opts.stickerPack,
+      mediaInfo: infoPromise,
+      clientMessageId: clientId,
+      onProgress: (info) => {
+        if (info.state === 'initializing') setOutgoingView(clientId, { state: 'preparing', percent: null });
+        else if (info.state === 'uploading') setOutgoingView(clientId, { state: 'uploading', percent: info.percent });
+        else if (info.state === 'completing' || info.state === 'completed')
+          setOutgoingView(clientId, { state: 'finishing', percent: 100 });
+      },
+    });
+    uploadJobsRef.current.set(clientId, {
+      clientId,
+      tempId,
+      localAttId,
+      convId,
+      peerPubKey: opts.peerPubKey,
+      uploader,
+      lane: opts.sticker ? 'sticker' : 'media',
+      cancelled: false,
+      running: false,
+    });
+    runUploadJob(clientId);
   };
 
   // ======================= Reply / jump-to-quote / forward (Round 11) =======================
@@ -3152,13 +3427,11 @@ export function ChatWorkspace({
   };
 
   // Own sticker: normal encrypted upload marked as a sticker; the cloud copy is purged after delivery.
+  // Round 41: appears instantly (like Telegram); the upload runs hidden in its own background lane, so a
+  // big video that is still uploading never holds a sticker back.
   const handleSendCustomSticker = async (blob: Blob, stickerPack?: string) => {
     if (platformStatus?.attachmentsEnabled === false || platformStatus?.imageUploadsEnabled === false) {
       showToast('Image uploads are currently disabled by the administrator.', 'error');
-      return;
-    }
-    if (uploaderRef.current) {
-      showToast('Please wait until the current upload finishes.', 'info');
       return;
     }
     const prep = await prepareStickerSend();
@@ -3172,57 +3445,25 @@ export function ChatWorkspace({
     const replyId = replyTo?.id || null;
     setReplyTo(null);
     setEmojiOpen(false);
-    setUploadingFileName('Sticker');
-    const uploader = new ResumableEncryptedUploader({
+    enqueueMediaSend({
+      convId: prep.convId,
       file,
-      conversationId: prep.convId,
+      ext: check.ext,
+      category: 'image',
       caption: 'Sticker',
-      originalExt: check.ext,
-      mimeCategory: 'image',
       replyToId: replyId,
-      myPrivateKeyJwk: prep.keys.priv,
-      myPublicKeyJwk: prep.keys.pub,
-      peerPublicKeyJwk: prep.peerPubKey,
-      onProgress: (info) => setUploadInfo(info),
+      keys: prep.keys,
+      peerPubKey: prep.peerPubKey,
       sticker: true,
       stickerPack,
     });
-    uploaderRef.current = uploader;
-    try {
-      const msg = await uploader.start();
-      if (msg) {
-        // Like finalizeUploadedMessage, but the composer text the user may be typing is kept.
-        const hydrated = await decryptMessageItem(msg, prep.peerPubKey);
-        if (activeConvIdRef.current === prep.convId) {
-          scrollBehaviorModeRef.current = 'smooth';
-          shouldScrollToBottomRef.current = true;
-          setMessages((prev) => {
-            if (prev.some((m) => m.id === hydrated.id)) return prev;
-            const next = [...prev, { ...hydrated, deliveryState: 'sent' as const }];
-            messagesCacheRef.current.set(prep.convId, next);
-            return next;
-          });
-        } else {
-          messagesCacheRef.current.delete(prep.convId);
-        }
-        if (realtimeTransport === 'metered') sendRealtimeEncryptedMessage(msg);
-        loadConversations();
-        refreshUserStorage();
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Sticker upload failed.', 'error');
-    } finally {
-      if (uploaderRef.current === uploader) uploaderRef.current = null;
-      setUploadInfo(null);
-      setUploadingFileName('');
-    }
   };
 
   // Round 40 (hybrid send): a sticker from an imported pack travels as an end-to-end encrypted image
   // (purged from the server after delivery, like own stickers) + the pack reference inside the
   // encrypted details, so the receiver can see it animated and tap "Add pack". Animated (.tgs) and
-  // video (.webm) stickers send their still thumbnail as the encrypted copy. If uploads are off (or
-  // one is running) the sticker goes by reference only (tiny E2EE text, no upload).
+  // video (.webm) stickers send their still thumbnail as the encrypted copy. If uploads are off the
+  // sticker goes by reference only (tiny E2EE text, no upload).
   const handleSendPackSticker = async (packId: string, index: number, fmt: PackStickerFormat, emoji: string) => {
     const byReference = async () => {
       const prep = await prepareStickerSend();
@@ -3239,8 +3480,7 @@ export function ChatWorkspace({
     };
     if (
       platformStatus?.attachmentsEnabled === false ||
-      platformStatus?.imageUploadsEnabled === false ||
-      uploaderRef.current
+      platformStatus?.imageUploadsEnabled === false
     ) {
       await byReference();
       return;
@@ -3339,7 +3579,6 @@ export function ChatWorkspace({
       }
 
       const caption = composerText.trim() || `Shared file: ${pendingFile.name}`;
-      setUploadingFileName(pendingFile.name);
 
       // Round 37: several photos/videos picked together share an album id (kept inside the encrypted meta).
       const extras = pendingExtraFiles.slice();
@@ -3352,65 +3591,44 @@ export function ChatWorkspace({
       const albumId = visualCount >= 2 ? crypto.randomUUID().replace(/-/g, '').slice(0, 16) : undefined;
       const albumFor = (f: File) => (albumId && isVisualFile(f) ? albumId : undefined);
       const sendConvId = activeConversation.id;
+      const replyId = replyTo?.id || null;
 
-      const uploader = new ResumableEncryptedUploader({
+      // Round 41 (Telegram style): every file shows up in the chat at once with a clock; the encrypted
+      // uploads run one after another in the background. The composer is free immediately.
+      enqueueMediaSend({
+        convId: sendConvId,
         file: pendingFile,
-        conversationId: sendConvId,
+        ext: check.ext,
+        category: check.category,
         caption,
-        originalExt: check.ext,
-        mimeCategory: check.category,
-        replyToId: replyTo?.id || null,
-        myPrivateKeyJwk: activeSendKeys.priv,
-        myPublicKeyJwk: activeSendKeys.pub,
-        peerPublicKeyJwk: peerPubKey,
-        onProgress: (info) => setUploadInfo(info),
+        replyToId: replyId,
+        keys: activeSendKeys,
+        peerPubKey,
         albumId: albumFor(pendingFile),
       });
-
-      uploaderRef.current = uploader;
-      let firstSent = false;
-      try {
-        const msg = await uploader.start();
-        if (msg) {
-          firstSent = true;
-          await finalizeUploadedMessage(msg, peerPubKey, sendConvId);
-        }
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Encrypted upload failed.', 'error');
-      }
-      if (!firstSent || extras.length === 0) return;
-      setPendingExtraFiles([]);
-      // The rest go one after another (same E2EE path, no caption / reply - like Telegram albums).
-      for (let k = 0; k < extras.length; k++) {
-        const f = extras[k];
+      for (const f of extras) {
         const c = validateUploadFile(f, effectiveMaxFileSizeMb, effectiveTierLabel);
-        if (!c.valid) continue;
-        setUploadingFileName(`${f.name} (${k + 2}/${extras.length + 1})`);
-        const next = new ResumableEncryptedUploader({
+        if (!c.valid) {
+          showToast(`${f.name}: ${c.error || 'Invalid file.'}`, 'error');
+          continue;
+        }
+        enqueueMediaSend({
+          convId: sendConvId,
           file: f,
-          conversationId: sendConvId,
+          ext: c.ext,
+          category: c.category,
           caption: `Shared file: ${f.name}`,
-          originalExt: c.ext,
-          mimeCategory: c.category,
           replyToId: null,
-          myPrivateKeyJwk: activeSendKeys.priv,
-          myPublicKeyJwk: activeSendKeys.pub,
-          peerPublicKeyJwk: peerPubKey,
-          onProgress: (info) => setUploadInfo(info),
+          keys: activeSendKeys,
+          peerPubKey,
           albumId: albumFor(f),
         });
-        uploaderRef.current = next;
-        try {
-          const m2 = await next.start();
-          if (!m2) break; // cancelled by the user
-          await finalizeUploadedMessage(m2, peerPubKey, sendConvId);
-        } catch (err) {
-          showToast(
-            `${f.name}: ${err instanceof Error ? err.message : 'Encrypted upload failed.'}`,
-            'error'
-          );
-        }
       }
+      composerConsumedRef.current = true;
+      setPendingFile(null);
+      setPendingExtraFiles([]);
+      setComposerText('');
+      setReplyTo(null);
       return;
     }
 
@@ -3633,6 +3851,67 @@ export function ChatWorkspace({
       historicalPrivateKeys,
     }).catch(() => {});
   }, [activeIsGroup, activeConversationId, identityKeys, user?.id, historicalPrivateKeys]);
+
+  // Round 41: tapping an @mention opens that member's profile (Telegram behaviour).
+  useEffect(() => {
+    const onTap = (e: Event) => {
+      const name = (e as CustomEvent<{ username?: string }>).detail?.username;
+      if (name) onNavigate(`/user/${encodeURIComponent(name)}`);
+    };
+    window.addEventListener(MENTION_TAP_EVENT, onTap);
+    return () => window.removeEventListener(MENTION_TAP_EVENT, onTap);
+  }, [onNavigate]);
+
+  // Round 41: invite-link join requests. The server can't let anyone in (it never holds the group key),
+  // so an admin device that is online wraps the next key generation for them - automatically, unless
+  // the group asks admins to approve each request. The owner's device goes first; other admins wait a
+  // little and re-check, so two devices rarely race (a lost race is harmless: the server rejects it).
+  const approvingGroupsRef = useRef<Map<string, number>>(new Map());
+  useEffect(() => {
+    if (!identityKeys || !user?.id) return;
+    const timers: number[] = [];
+    for (const c of conversations) {
+      const g = c.group;
+      if (!c.isGroup || !g?.isAdmin || g.approveJoins || !g.pending?.length) continue;
+      const last = approvingGroupsRef.current.get(c.id) || 0;
+      if (Date.now() - last < 20_000) continue;
+      approvingGroupsRef.current.set(c.id, Date.now());
+      const convId = c.id;
+      const delay = g.isOwner ? 250 : 1500 + Math.floor(Math.random() * 2500);
+      timers.push(
+        window.setTimeout(() => {
+          void (async () => {
+            const me = {
+              userId: user.id,
+              privateKeyJwk: identityKeys.privateKeyJwk,
+              publicKeyJwk: identityKeys.publicKeyJwk,
+              historicalPrivateKeys,
+            };
+            try {
+              const fresh = await fetchGroup(convId, me);
+              if (!fresh.isAdmin || fresh.approveJoins) return;
+              const room = Math.max(0, 50 - fresh.members.length);
+              const ids = (fresh.pending || []).map((p) => p.id).slice(0, room);
+              if (ids.length === 0) return;
+              try {
+                await approveJoinRequests(me, convId, ids);
+              } catch {
+                // One person who can't be added (blocked, no key) must not hold up the others.
+                for (const id of ids) await approveJoinRequests(me, convId, [id]).catch(() => {});
+              }
+              await loadConversations();
+            } catch {
+              /* another admin got there first, or offline: the next refresh tries again */
+            }
+          })();
+        }, delay)
+      );
+    }
+    return () => {
+      for (const t of timers) window.clearTimeout(t);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversations, identityKeys, user?.id]);
 
   const handleStartChatWithUser = useCallback(
     async (targetUserId: string) => {
@@ -4259,6 +4538,10 @@ export function ChatWorkspace({
                 : conv.peer.displayName,
           createdAt: m.createdAt,
           messageId: m.id,
+          ...(() => {
+            const info = readMediaInfo(meta);
+            return { poster: info.thumb, width: info.w, height: info.h };
+          })(),
           load: (onProgress) =>
             fetchDecryptedAttachment(
               m,
@@ -6377,7 +6660,7 @@ export function ChatWorkspace({
                   if (albumGroups.followers.has(msg.id)) return null;
                   return (
                     <MessageBubble
-                      key={msg.id}
+                      key={msg.clientId && msg.senderId === user?.id ? `c:${msg.clientId}` : msg.id}
                       message={msg}
                       albumMessages={albumGroups.leaders.get(msg.id)}
                       resolveUserName={resolveReactorName}
@@ -6433,6 +6716,20 @@ export function ChatWorkspace({
                           destructive: true,
                           onConfirm: async () => {
                             setConfirmState((s) => ({ ...s, open: false }));
+                            if (m.id.startsWith('temp-')) {
+                              // Never reached the server (failed / queued): remove it on this device only.
+                              if (m.clientId && uploadJobsRef.current.has(m.clientId)) {
+                                cancelUploadJob(m.clientId);
+                              } else {
+                                if (user?.id && m.clientId) void removeOutboxMessage(user.id, m.clientId);
+                                setMessages((prev) => {
+                                  const next = prev.filter((item) => item.id !== m.id);
+                                  messagesCacheRef.current.set(activeConversation.id, next);
+                                  return next;
+                                });
+                              }
+                              return;
+                            }
                             try {
                               await apiRequest(`/messages/${m.id}?scope=self`, { method: 'DELETE' });
                               purgeDecryptedMessageCache(m.id);
@@ -6523,6 +6820,14 @@ export function ChatWorkspace({
                 data-buddy-composer-bar="true"
                 className="p2p-float-pass relative bg-transparent p-2.5 sm:p-3 pb-[max(0.625rem,env(safe-area-inset-bottom))]"
               >
+                {mentionItems.length > 0 && !emojiOpen && (
+                  <MentionSuggestions
+                    items={mentionItems}
+                    activeIndex={Math.min(mentionIdx, mentionItems.length - 1)}
+                    onHover={setMentionIdx}
+                    onPick={pickMention}
+                  />
+                )}
                 {/* Emoji Picker Popover */}
                 {emojiOpen && (
                   <div className="absolute bottom-full mb-2 left-3 z-30">
@@ -6578,7 +6883,7 @@ export function ChatWorkspace({
                 )}
 
                 {/* Reply / Edit / Pending File / Resumable Chunked Upload Banners */}
-                {(replyTo || editingMsg || pendingFile || uploadInfo) && (
+                {(replyTo || editingMsg || pendingFile) && (
                   <div className="mb-2 space-y-1.5">
                     {replyTo && (
                       <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-xs">
@@ -6623,7 +6928,7 @@ export function ChatWorkspace({
                       </div>
                     )}
 
-                    {pendingFile && !uploadInfo && (
+                    {pendingFile && (
                       <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-xs">
                         <div className="flex items-center gap-2.5 min-w-0">
                           <FileText className="w-4 h-4 text-[#00A884] shrink-0" />
@@ -6658,92 +6963,6 @@ export function ChatWorkspace({
                       </div>
                     )}
 
-                    {uploadInfo && (
-                      <div className="px-3 py-2.5 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 space-y-1.5">
-                        <div className="flex items-center justify-between gap-2 text-xs">
-                          <div className="min-w-0">
-                            <span className="font-medium text-slate-800 dark:text-slate-100 truncate block">
-                              {uploadInfo.state === 'paused'
-                                ? `Paused: ${uploadingFileName}`
-                                : uploadInfo.state === 'error'
-                                  ? `Interrupted: ${uploadingFileName}`
-                                  : uploadInfo.state === 'completing'
-                                    ? `Finalizing ${uploadingFileName}...`
-                                    : `Encrypting & uploading ${uploadingFileName}`}
-                            </span>
-                            <span className="text-[11px] font-mono text-slate-500">
-                              {formatFileSize(uploadInfo.uploadedBytes)} / {formatFileSize(uploadInfo.totalBytes)} · Chunk {Math.min(uploadInfo.currentChunk + 1, uploadInfo.totalChunks)}/{uploadInfo.totalChunks}
-                            </span>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <span className="font-mono font-semibold text-[#00A884] mr-1">
-                              {uploadInfo.percent}%
-                            </span>
-                            {(uploadInfo.state === 'uploading' || uploadInfo.state === 'initializing') && (
-                              <button
-                                type="button"
-                                onClick={handlePauseUpload}
-                                title="Pause upload"
-                                className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1"
-                              >
-                                <Pause className="w-3 h-3" />
-                                Pause
-                              </button>
-                            )}
-                            {uploadInfo.state === 'paused' && (
-                              <button
-                                type="button"
-                                onClick={handleResumeUpload}
-                                title="Resume upload"
-                                className="px-2 py-1 rounded-md bg-[#00A884] text-white text-[11px] font-medium inline-flex items-center gap-1"
-                              >
-                                <Play className="w-3 h-3" />
-                                Resume
-                              </button>
-                            )}
-                            {uploadInfo.state === 'error' && (
-                              <button
-                                type="button"
-                                onClick={handleResumeUpload}
-                                title="Retry from last chunk"
-                                className="px-2 py-1 rounded-md bg-amber-600 text-white text-[11px] font-medium inline-flex items-center gap-1"
-                              >
-                                <RotateCcw className="w-3 h-3" />
-                                Retry
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={handleCancelUpload}
-                              title="Cancel upload"
-                              className="px-2 py-1 rounded-md text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-[11px] font-medium"
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        </div>
-
-                        {uploadInfo.state === 'error' && uploadInfo.errorMessage && (
-                          <p className="text-[11px] text-red-600 dark:text-red-400">
-                            {uploadInfo.errorMessage}
-                          </p>
-                        )}
-
-                        <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
-                          <div
-                            className={`h-full transition-all duration-150 ${
-                              uploadInfo.state === 'error'
-                                ? 'bg-red-500'
-                                : uploadInfo.state === 'paused'
-                                  ? 'bg-amber-500'
-                                  : 'bg-[#00A884]'
-                            }`}
-                            style={{ width: `${uploadInfo.percent}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
                   </div>
                 )}
 
@@ -6788,9 +7007,32 @@ export function ChatWorkspace({
                         data-buddy-composer="true"
                         rows={1}
                         value={composerText}
-                        onChange={(e) => handleTypingChange(e.target.value)}
+                        onChange={(e) => {
+                          handleTypingChange(e.target.value);
+                          updateMentionQuery(e.target);
+                        }}
+                        onSelect={(e) => updateMentionQuery(e.currentTarget)}
+                        onBlur={() => setMentionQ(null)}
                         onInput={(e) => adjustComposerHeight(e.currentTarget)}
                         onKeyDown={(e) => {
+                          if (mentionItems.length > 0 && !e.nativeEvent.isComposing) {
+                            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              const n = mentionItems.length;
+                              setMentionIdx((i) => (e.key === 'ArrowDown' ? (i + 1) % n : (i - 1 + n) % n));
+                              return;
+                            }
+                            if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                              e.preventDefault();
+                              pickMention(mentionItems[Math.min(mentionIdx, mentionItems.length - 1)]);
+                              return;
+                            }
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setMentionQ(null);
+                              return;
+                            }
+                          }
                           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                             const isCoarsePointer =
                               typeof window !== 'undefined' &&
@@ -6822,14 +7064,7 @@ export function ChatWorkspace({
 
                     <button
                       type="submit"
-                      disabled={
-                        Boolean(
-                          uploadInfo &&
-                            uploadInfo.state !== 'error' &&
-                            uploadInfo.state !== 'cancelled'
-                        ) ||
-                        (!composerText.trim() && !pendingFile)
-                      }
+                      disabled={!composerText.trim() && !pendingFile}
                       aria-label="Send message"
                       className="w-10 h-10 rounded-full bg-[#21C063] hover:bg-[#1bb059] disabled:opacity-45 disabled:cursor-not-allowed text-white flex items-center justify-center shrink-0 shadow-sm active:scale-92 transition-all"
                     >
@@ -7252,6 +7487,22 @@ export function ChatWorkspace({
             setGroupInfoOpen(false);
             void handleStartChatWithUser(id);
           }}
+          onInvite={async (action, approveJoins) => {
+            await manageGroupInvite(activeConversation.id, action, approveJoins);
+            await loadConversations();
+            if (action === 'reset') showToast(activeConversation.group?.invite ? 'New invite link created. The old one no longer works.' : 'Invite link created.', 'success');
+            if (action === 'revoke') showToast('Invite link revoked.', 'info');
+          }}
+          onApproveRequests={async (ids) => {
+            await approveJoinRequests(requireMyKeys(), activeConversation.id, ids);
+            await loadConversations();
+            showToast(ids.length > 1 ? 'Requests approved.' : 'Request approved.', 'success');
+          }}
+          onDeclineRequest={async (id) => {
+            await declineJoinRequest(activeConversation.id, id);
+            await loadConversations();
+          }}
+          onNotice={(text) => showToast(text, 'info')}
         />
       )}
 

@@ -45,6 +45,17 @@ export interface GroupKeyGeneration {
   wrapped: Record<string, WrappedKey>; // userId -> wrapped private key
 }
 
+export interface GroupInvite {
+  token: string;
+  createdAt: string;
+  by: string;
+}
+
+export interface GroupJoinRequest {
+  userId: string;
+  at: string;
+}
+
 export interface GroupMeta {
   v: 1;
   name: string;
@@ -53,6 +64,37 @@ export interface GroupMeta {
   createdAt: string;
   admins: string[];
   keys: GroupKeyGeneration[];
+  /** Round 41: the owner (Telegram "creator"). Missing on older groups -> createdBy. */
+  owner?: string;
+  /** Round 41: shareable invite link (null / missing = no link). */
+  invite?: GroupInvite | null;
+  /** Round 41: when true, people who open the link wait for an admin to tap Approve. */
+  approveJoins?: boolean;
+  /** Round 41: people who opened the invite link and wait for an admin device to wrap the next key. */
+  pending?: GroupJoinRequest[];
+}
+
+const INVITE_PREFIX = 'group_invite:';
+const PENDING_MAX = 100;
+const PENDING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The owner: stored owner if still a member, else the creator if still a member, else the first admin. */
+export function groupOwnerId(meta: GroupMeta, memberIds?: string[]): string {
+  const owner = meta.owner || meta.createdBy;
+  if (!memberIds || memberIds.includes(owner)) return owner;
+  return meta.admins.find((id) => memberIds.includes(id)) || memberIds[0] || owner;
+}
+
+function prunePending(meta: GroupMeta, memberIds: string[]): void {
+  const now = Date.now();
+  const seen = new Set<string>();
+  meta.pending = (meta.pending || []).filter((p) => {
+    if (!p || typeof p.userId !== 'string' || seen.has(p.userId) || memberIds.includes(p.userId)) return false;
+    const t = Date.parse(p.at);
+    if (!Number.isFinite(t) || now - t > PENDING_TTL_MS) return false;
+    seen.add(p.userId);
+    return true;
+  }).slice(-PENDING_MAX);
 }
 
 export function isGroupPairKey(pairKey: string | null | undefined): boolean {
@@ -187,6 +229,7 @@ interface MemberView {
   avatarUrl: string | null;
   publicKeyJwk: JsonWebKey | null;
   isAdmin: boolean;
+  isOwner: boolean;
   joinedAt: string;
 }
 
@@ -209,6 +252,7 @@ export function getGroupMembersView(conversationId: string, meta: GroupMeta): Me
     public_key_jwk: string | null;
   }[];
   const admins = new Set(meta.admins);
+  const ownerId = groupOwnerId(meta, rows.map((r) => r.user_id));
   return rows.map((r) => {
     let jwk: JsonWebKey | null = null;
     try {
@@ -222,7 +266,8 @@ export function getGroupMembersView(conversationId: string, meta: GroupMeta): Me
       displayName: r.display_name || r.username,
       avatarUrl: r.avatar_url || null,
       publicKeyJwk: jwk,
-      isAdmin: admins.has(r.user_id),
+      isAdmin: admins.has(r.user_id) || r.user_id === ownerId,
+      isOwner: r.user_id === ownerId,
       joinedAt: r.joined_at,
     };
   });
@@ -233,12 +278,32 @@ export function buildGroupViewForUser(conversationId: string, userId: string, me
   const m = meta ?? getGroupMeta(conversationId);
   if (!m) return null;
   const members = getGroupMembersView(conversationId, m);
+  const ownerId = groupOwnerId(m, members.map((x) => x.id));
+  const isAdmin = m.admins.includes(userId) || userId === ownerId;
+  let pending: { id: string; username: string; displayName: string; avatarUrl: string | null; at: string }[] | undefined;
+  if (isAdmin) {
+    pending = [];
+    for (const p of m.pending || []) {
+      if (members.some((x) => x.id === p.userId)) continue;
+      const row = db
+        .prepare('SELECT username, display_name, avatar_url FROM profiles WHERE id = ?')
+        .get(p.userId) as { username: string; display_name: string; avatar_url: string | null } | undefined;
+      if (!row) continue;
+      pending.push({ id: p.userId, username: row.username, displayName: row.display_name || row.username, avatarUrl: row.avatar_url || null, at: p.at });
+    }
+  }
   return {
     name: m.name,
     avatarUrl: m.avatarUrl,
     createdBy: m.createdBy,
     createdAt: m.createdAt,
-    isAdmin: m.admins.includes(userId),
+    ownerId,
+    isOwner: userId === ownerId,
+    isAdmin,
+    // Invite link + join requests: admins only.
+    invite: isAdmin ? (m.invite ? { token: m.invite.token, createdAt: m.invite.createdAt } : null) : undefined,
+    approveJoins: isAdmin ? Boolean(m.approveJoins) : undefined,
+    pending,
     memberCount: members.length,
     members,
     keys: m.keys
@@ -298,6 +363,35 @@ function requireGroupMember(req: AuthedRequest, res: Response): { convId: string
     return null;
   }
   return { convId, meta };
+}
+
+function isGroupAdmin(meta: GroupMeta, convId: string, userId: string): boolean {
+  return meta.admins.includes(userId) || groupOwnerId(meta, getGroupMemberIds(convId)) === userId;
+}
+
+function saveInviteIndex(token: string, convId: string): void {
+  const key = `${INVITE_PREFIX}${token}`;
+  db.prepare(
+    'INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+  ).run(key, convId, new Date().toISOString());
+  persistPlatformSettingKeyToCloudBg(key);
+}
+
+function dropInviteIndex(token: string): void {
+  // A stale index row elsewhere is harmless: every lookup re-checks meta.invite.token.
+  db.prepare('DELETE FROM platform_settings WHERE key = ?').run(`${INVITE_PREFIX}${token}`);
+}
+
+/** Group for an invite token, only while that token is the group's CURRENT link. */
+function findGroupByInvite(token: string): { convId: string; meta: GroupMeta } | null {
+  if (!/^[A-Za-z0-9_-]{10,40}$/.test(token)) return null;
+  const row = db.prepare('SELECT value FROM platform_settings WHERE key = ?').get(`${INVITE_PREFIX}${token}`) as
+    | { value: string }
+    | undefined;
+  if (!row || !isGroupConversation(row.value)) return null;
+  const meta = getGroupMeta(row.value);
+  if (!meta || !meta.invite || meta.invite.token !== token) return null;
+  return { convId: row.value, meta };
 }
 
 function addKeyGeneration(meta: GroupMeta, userId: string, bundle: { pub: JsonWebKey; byPub: JsonWebKey; wrapped: Record<string, WrappedKey> }): void {
@@ -370,7 +464,7 @@ export function registerGroupRoutes(router: Router): void {
 
       const convId = crypto.randomUUID();
       const now = new Date().toISOString();
-      const meta: GroupMeta = { v: 1, name, avatarUrl: null, createdBy: me, createdAt: now, admins: [me], keys: [] };
+      const meta: GroupMeta = { v: 1, name, avatarUrl: null, createdBy: me, createdAt: now, admins: [me], keys: [], owner: me };
       addKeyGeneration(meta, me, bundle);
 
       const insertMember = db.prepare(
@@ -410,7 +504,7 @@ export function registerGroupRoutes(router: Router): void {
   router.patch('/groups/:id', requireAuth, rateLimit('group_edit', 60, 60 * 60 * 1000), (req: AuthedRequest, res) => {
     const g = requireGroupMember(req, res);
     if (!g) return;
-    if (!g.meta.admins.includes(req.userId!)) {
+    if (!isGroupAdmin(g.meta, g.convId, req.userId!)) {
       res.status(403).json({ error: 'Only group admins can change the group name.' });
       return;
     }
@@ -432,7 +526,7 @@ export function registerGroupRoutes(router: Router): void {
     const g = requireGroupMember(req, res);
     if (!g) return;
     const me = req.userId!;
-    if (!g.meta.admins.includes(me)) {
+    if (!isGroupAdmin(g.meta, g.convId, me)) {
       res.status(403).json({ error: 'Only group admins can add people.' });
       return;
     }
@@ -468,10 +562,11 @@ export function registerGroupRoutes(router: Router): void {
     );
     for (const id of add) ins.run(crypto.randomUUID(), g.convId, id, now);
     addKeyGeneration(g.meta, me, bundle);
+    prunePending(g.meta, after);
     saveGroupMeta(g.convId, g.meta);
     db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, g.convId);
     await persistConversationToCloud(g.convId).catch(() => {});
-    notifyGroupChanged(g.convId, after, 'members');
+    notifyGroupChanged(g.convId, after, (req.body || {}).fromRequests === true ? 'joined' : 'members');
     res.json({ ok: true, group: buildGroupViewForUser(g.convId, me, g.meta) });
   });
 
@@ -482,11 +577,23 @@ export function registerGroupRoutes(router: Router): void {
     const me = req.userId!;
     const target = String(req.params.userId || '');
     const isLeave = target === me;
-    if (!isLeave && !g.meta.admins.includes(me)) {
-      res.status(403).json({ error: 'Only group admins can remove people.' });
-      return;
-    }
     const current = getGroupMemberIds(g.convId);
+    const ownerId = groupOwnerId(g.meta, current);
+    if (!isLeave) {
+      if (!isGroupAdmin(g.meta, g.convId, me)) {
+        res.status(403).json({ error: 'Only group admins can remove people.' });
+        return;
+      }
+      // Telegram rules: nobody removes the owner; only the owner removes admins.
+      if (target === ownerId) {
+        res.status(403).json({ error: 'The group owner can not be removed.' });
+        return;
+      }
+      if (g.meta.admins.includes(target) && me !== ownerId) {
+        res.status(403).json({ error: 'Only the group owner can remove an admin.' });
+        return;
+      }
+    }
     if (!current.includes(target)) {
       res.status(404).json({ error: 'That person is not in this group.' });
       return;
@@ -503,10 +610,19 @@ export function registerGroupRoutes(router: Router): void {
     db.prepare('DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?').run(g.convId, target);
     removeConversationMemberFromCloud(g.convId, target);
     g.meta.admins = g.meta.admins.filter((id) => id !== target && remaining.includes(id));
+    if (target === ownerId && remaining.length > 0) {
+      // The owner left: ownership passes to the longest-serving admin, else the oldest member.
+      const next = g.meta.admins[0] || remaining[0];
+      g.meta.owner = next;
+      if (!g.meta.admins.includes(next)) g.meta.admins.unshift(next);
+    } else if (!g.meta.owner) {
+      g.meta.owner = ownerId;
+    }
     if (g.meta.admins.length === 0 && remaining.length > 0) {
       g.meta.admins = [remaining[0]]; // oldest remaining member becomes admin
     }
     pruneWrappedKeys(g.meta, remaining);
+    prunePending(g.meta, remaining);
     saveGroupMeta(g.convId, g.meta);
     const now = new Date().toISOString();
     db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, g.convId);
@@ -520,17 +636,27 @@ export function registerGroupRoutes(router: Router): void {
     const g = requireGroupMember(req, res);
     if (!g) return;
     const me = req.userId!;
-    if (!g.meta.admins.includes(me)) {
-      res.status(403).json({ error: 'Only group admins can change admins.' });
-      return;
-    }
     const target = String((req.body || {}).userId || '');
     const makeAdmin = (req.body || {}).admin === true;
-    if (!getGroupMemberIds(g.convId).includes(target)) {
+    const memberIds = getGroupMemberIds(g.convId);
+    const ownerId = groupOwnerId(g.meta, memberIds);
+    // Only the owner appoints / dismisses admins; an admin may step down on their own.
+    const selfStepDown = target === me && !makeAdmin && g.meta.admins.includes(me);
+    if (me !== ownerId && !selfStepDown) {
+      res.status(403).json({ error: 'Only the group owner can change admins.' });
+      return;
+    }
+    if (target === ownerId) {
+      res.status(400).json({ error: 'The owner is always an admin.' });
+      return;
+    }
+    if (!memberIds.includes(target)) {
       res.status(404).json({ error: 'That person is not in this group.' });
       return;
     }
+    if (!g.meta.owner) g.meta.owner = ownerId;
     const set = new Set(g.meta.admins);
+    set.add(ownerId);
     if (makeAdmin) set.add(target);
     else set.delete(target);
     if (set.size === 0) {
@@ -542,6 +668,148 @@ export function registerGroupRoutes(router: Router): void {
     notifyGroupChanged(g.convId, getGroupMemberIds(g.convId), 'admins');
     res.json({ ok: true, group: buildGroupViewForUser(g.convId, me, g.meta) });
   });
+
+  // ---------------------------------------------------------------- Round 41: invite link
+  // { action: 'reset' | 'revoke' | 'approval', approveJoins?: boolean } - admins (owner included).
+  router.post('/groups/:id/invite', requireAuth, rateLimit('group_invite', 30, 60 * 60 * 1000), (req: AuthedRequest, res) => {
+    const g = requireGroupMember(req, res);
+    if (!g) return;
+    const me = req.userId!;
+    if (!isGroupAdmin(g.meta, g.convId, me)) {
+      res.status(403).json({ error: 'Only group admins can manage the invite link.' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const action = String(body.action || '');
+    if (action === 'reset') {
+      if (g.meta.invite) dropInviteIndex(g.meta.invite.token);
+      const token = crypto.randomBytes(12).toString('base64url');
+      g.meta.invite = { token, createdAt: new Date().toISOString(), by: me };
+      saveInviteIndex(token, g.convId);
+    } else if (action === 'revoke') {
+      if (g.meta.invite) dropInviteIndex(g.meta.invite.token);
+      g.meta.invite = null;
+    } else if (action === 'approval') {
+      g.meta.approveJoins = body.approveJoins === true;
+    } else {
+      res.status(400).json({ error: 'Unknown action.' });
+      return;
+    }
+    saveGroupMeta(g.convId, g.meta);
+    // Other admins refresh their sheet (members only get a harmless refresh).
+    notifyGroupChanged(g.convId, g.meta.admins, 'invite');
+    res.json({ ok: true, group: buildGroupViewForUser(g.convId, me, g.meta) });
+  });
+
+  // Decline a join request (admins).
+  router.post('/groups/:id/requests/:userId/decline', requireAuth, rateLimit('group_edit', 60, 60 * 60 * 1000), (req: AuthedRequest, res) => {
+    const g = requireGroupMember(req, res);
+    if (!g) return;
+    const me = req.userId!;
+    if (!isGroupAdmin(g.meta, g.convId, me)) {
+      res.status(403).json({ error: 'Only group admins can answer join requests.' });
+      return;
+    }
+    const target = String(req.params.userId || '');
+    g.meta.pending = (g.meta.pending || []).filter((p) => p.userId !== target);
+    saveGroupMeta(g.convId, g.meta);
+    notifyGroupChanged(g.convId, g.meta.admins, 'requests');
+    sendToUser(target, 'group:join', { conversationId: g.convId, status: 'declined' });
+    res.json({ ok: true, group: buildGroupViewForUser(g.convId, me, g.meta) });
+  });
+
+  // Preview a link (signed-in users): name, photo, member count and MY status.
+  router.get('/group-invites/:token', requireAuth, rateLimit('group_join_view', 120, 60 * 60 * 1000), (req: AuthedRequest, res) => {
+    const found = findGroupByInvite(String(req.params.token || ''));
+    if (!found) {
+      res.status(404).json({ error: 'This invite link was reset or revoked by the group admins.' });
+      return;
+    }
+    const me = req.userId!;
+    const memberIds = getGroupMemberIds(found.convId);
+    const isMember = memberIds.includes(me);
+    const isPending = !isMember && (found.meta.pending || []).some((p) => p.userId === me);
+    res.json({
+      group: {
+        name: found.meta.name,
+        avatarUrl: found.meta.avatarUrl,
+        memberCount: memberIds.length,
+        full: memberIds.length >= GROUP_MAX_MEMBERS,
+        approveJoins: Boolean(found.meta.approveJoins),
+      },
+      status: isMember ? 'member' : isPending ? 'pending' : 'none',
+      conversationId: isMember ? found.convId : undefined,
+    });
+  });
+
+  // Ask to join. The server can't add anyone by itself (it never has the group key): it records the
+  // request and pings the admins; the first online admin device wraps a new key generation that
+  // includes this person (automatically, unless the group asks admins to approve each request).
+  router.post('/group-invites/:token/join', requireAuth, rateLimit('group_join', 20, 60 * 60 * 1000), (req: AuthedRequest, res) => {
+    const found = findGroupByInvite(String(req.params.token || ''));
+    if (!found) {
+      res.status(404).json({ error: 'This invite link was reset or revoked by the group admins.' });
+      return;
+    }
+    const me = req.userId!;
+    const { convId, meta } = found;
+    const memberIds = getGroupMemberIds(convId);
+    if (memberIds.includes(me)) {
+      res.json({ status: 'member', conversationId: convId });
+      return;
+    }
+    if (me === 'companion-miko-001') {
+      res.status(400).json({ error: 'Miko can not join groups.' });
+      return;
+    }
+    const p = db.prepare('SELECT account_status FROM profiles WHERE id = ?').get(me) as { account_status: string } | undefined;
+    if (!p || (p.account_status && p.account_status !== 'active')) {
+      res.status(403).json({ error: 'Your account can not join groups right now.' });
+      return;
+    }
+    if (memberIds.length >= GROUP_MAX_MEMBERS) {
+      res.status(400).json({ error: `This group is full (${GROUP_MAX_MEMBERS} members).` });
+      return;
+    }
+    if (!getIdentityPublicKey(me)) {
+      res.status(400).json({ error: 'Encryption is still being set up on your account. Open your chats once and try again.' });
+      return;
+    }
+    const ownerId = groupOwnerId(meta, memberIds);
+    if (isBlockedBetween(me, ownerId)) {
+      res.status(403).json({ error: 'You can not join this group.' });
+      return;
+    }
+    prunePending(meta, memberIds);
+    if (!(meta.pending || []).some((x) => x.userId === me)) {
+      if ((meta.pending || []).length >= PENDING_MAX) {
+        res.status(429).json({ error: 'This group has too many open join requests. Try again later.' });
+        return;
+      }
+      meta.pending = [...(meta.pending || []), { userId: me, at: new Date().toISOString() }];
+      saveGroupMeta(convId, meta);
+    }
+    const admins = [...new Set([...meta.admins, ownerId])].filter((id) => memberIds.includes(id));
+    notifyGroupChanged(convId, admins, 'join_request', me);
+    res.json({ status: 'pending', approveJoins: Boolean(meta.approveJoins) });
+  });
+
+  // Withdraw my own request.
+  router.post('/group-invites/:token/cancel', requireAuth, rateLimit('group_join', 20, 60 * 60 * 1000), (req: AuthedRequest, res) => {
+    const found = findGroupByInvite(String(req.params.token || ''));
+    if (!found) {
+      res.json({ ok: true });
+      return;
+    }
+    const me = req.userId!;
+    const before = (found.meta.pending || []).length;
+    found.meta.pending = (found.meta.pending || []).filter((x) => x.userId !== me);
+    if (found.meta.pending.length !== before) {
+      saveGroupMeta(found.convId, found.meta);
+      notifyGroupChanged(found.convId, found.meta.admins, 'requests');
+    }
+    res.json({ ok: true });
+  });
 }
 
 /** Group photo (admins only). Returns an error message or null on success. */
@@ -550,7 +818,7 @@ export function canEditGroup(conversationId: string, userId: string): { ok: true
   const meta = getGroupMeta(conversationId);
   if (!meta) return { ok: false, status: 404, error: 'Group not found.' };
   if (!getMemberJoinedAt(conversationId, userId)) return { ok: false, status: 403, error: 'You are not a member of this group.' };
-  if (!meta.admins.includes(userId)) return { ok: false, status: 403, error: 'Only group admins can change the group photo.' };
+  if (!isGroupAdmin(meta, conversationId, userId)) return { ok: false, status: 403, error: 'Only group admins can change the group photo.' };
   return { ok: true };
 }
 

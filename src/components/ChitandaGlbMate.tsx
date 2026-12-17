@@ -4,6 +4,7 @@ import React, {
   useImperativeHandle,
   useRef,
 } from 'react';
+import { isMediaFocusActive } from '../lib/mediaFocus.ts';
 import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
@@ -936,7 +937,7 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       const tick = (ts?: number) => {
         if (disposed || !renderer) return;
 
-        if (pausedRef.current || document.hidden) {
+        if (pausedRef.current || document.hidden || isMediaFocusActive()) {
           lastTs = performance.now();
           frameId = window.setTimeout(() => tick(), 300);
           return;

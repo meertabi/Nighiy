@@ -10,6 +10,7 @@
  * Drop-in replacement for ChitandaGlbMate: same props + BuddyMateHandle.applyPose() API.
  */
 import React, { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
+import { isMediaFocusActive } from '../lib/mediaFocus.ts';
 import * as THREE from 'three';
 import { isPerfLite, isWeakDevice, shouldYieldToScroll } from '../lib/perf.ts';
 import { loadMateAvatar, MATE_TARGET_HEIGHT, type MateAvatar } from '../lib/mate/mateAvatar.ts';
@@ -723,7 +724,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
 
     const tick = (ts?: number) => {
       if (disposed || !renderer) return;
-      if (pausedRef.current || document.hidden) {
+      if (pausedRef.current || document.hidden || isMediaFocusActive()) {
         lastTs = performance.now();
         frameId = window.setTimeout(() => tick(), 300);
         return;
