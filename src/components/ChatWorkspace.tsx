@@ -210,6 +210,8 @@ import {
   getGroupSendKeys,
   isGroupConversationId,
   syncGroupKeysFromConversations,
+  pruneGroupKeys,
+  forgetGroup,
   waitGroupKeys,
 } from '../lib/groupKeys.ts';
 import {
@@ -404,6 +406,8 @@ export function ChatWorkspace({
   const [uploadInfo, setUploadInfo] = useState<ResumableUploadProgress | null>(null);
   const [uploadingFileName, setUploadingFileName] = useState<string>('');
   const [pendingFile, setPendingFile] = useState<File | null>(null);
+  // Round 37: more files picked together (sent one after another; photos/videos become one album).
+  const [pendingExtraFiles, setPendingExtraFiles] = useState<File[]>([]);
   const uploaderRef = useRef<ResumableEncryptedUploader | null>(null);
 
   const [peerTyping, setPeerTyping] = useState<Record<string, boolean>>({});
@@ -1107,6 +1111,12 @@ export function ChatWorkspace({
   const loadConversations = useCallback(async () => {
     try {
       const data = await apiRequest<{ conversations: ConversationSummary[] }>('/conversations');
+      // Round 36: the server list is authoritative -> forget keys + local copies of groups I'm no longer in.
+      const goneGroups = pruneGroupKeys(data.conversations.map((c) => c.id));
+      for (const goneId of goneGroups) {
+        messagesCacheRef.current.delete(goneId);
+        if (user?.id) void removeCachedConversationData(user.id, goneId);
+      }
       const hydrated = await hydrateConversationPreviews(data.conversations);
       lastConvsLoadedAtRef.current = Date.now();
       setConversations(hydrated);
@@ -1456,6 +1466,7 @@ export function ChatWorkspace({
       setReplyTo(null);
       setEditingMsg(null);
       setPendingFile(null);
+      setPendingExtraFiles([]);
       const pendingJump = pendingSearchJumpRef.current;
       if (pendingJump && pendingJump.convId === activeConversationId) {
         setMsgSearchOpen(true);
@@ -1911,6 +1922,13 @@ export function ChatWorkspace({
       // Round 36: a group was created / renamed / changed members -> refresh (new key generation too).
       const convId = String(data.conversationId || '');
       const reason = String(data.reason || '');
+      const targetUserId = String(data.userId || '');
+      if (convId && (reason === 'removed' || reason === 'left') && targetUserId && targetUserId === user?.id) {
+        // Round 36: I was removed / left on another device -> drop this group's keys right away.
+        forgetGroup(convId);
+        messagesCacheRef.current.delete(convId);
+        void removeCachedConversationData(user.id, convId);
+      }
       void loadConversations().then(() => {
         if (
           convId &&
@@ -2658,14 +2676,20 @@ export function ChatWorkspace({
   const finalizeUploadedMessage = useCallback(
     async (msg: EncryptedMessage, peerPubKey: JsonWebKey, convId: string) => {
       const hydrated = await decryptMessageItem(msg, peerPubKey);
-      scrollBehaviorModeRef.current = 'smooth';
-      shouldScrollToBottomRef.current = true;
-      setMessages((prev) => {
-        if (prev.some((m) => m.id === hydrated.id)) return prev;
-        const next = [...prev, { ...hydrated, deliveryState: 'sent' as const }];
-        messagesCacheRef.current.set(convId, next);
-        return next;
-      });
+      if (!activeConvIdRef.current || activeConvIdRef.current === convId) {
+        scrollBehaviorModeRef.current = 'smooth';
+        shouldScrollToBottomRef.current = true;
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === hydrated.id)) return prev;
+          const next = [...prev, { ...hydrated, deliveryState: 'sent' as const }];
+          messagesCacheRef.current.set(convId, next);
+          return next;
+        });
+      } else {
+        // Round 37: the user opened another chat while files were still uploading - don't put the photo
+        // into that chat's list; the original chat reloads it from the server when reopened.
+        messagesCacheRef.current.delete(convId);
+      }
       if (realtimeTransport === 'metered') {
         sendRealtimeEncryptedMessage(msg);
       }
@@ -2714,6 +2738,7 @@ export function ChatWorkspace({
     setUploadInfo(null);
     setUploadingFileName('');
     setPendingFile(null);
+    setPendingExtraFiles([]);
     refreshUserStorage();
     showToast('Encrypted upload cancelled.', 'info');
   };
@@ -3124,9 +3149,21 @@ export function ChatWorkspace({
       const caption = composerText.trim() || `Shared file: ${pendingFile.name}`;
       setUploadingFileName(pendingFile.name);
 
+      // Round 37: several photos/videos picked together share an album id (kept inside the encrypted meta).
+      const extras = pendingExtraFiles.slice();
+      const isVisualFile = (f: File) => {
+        const ext = (f.name.split('.').pop() || '').toLowerCase();
+        const c = classifyMediaCategory(f.type, ext);
+        return c === 'image' || c === 'video';
+      };
+      const visualCount = [pendingFile, ...extras].filter(isVisualFile).length;
+      const albumId = visualCount >= 2 ? crypto.randomUUID().replace(/-/g, '').slice(0, 16) : undefined;
+      const albumFor = (f: File) => (albumId && isVisualFile(f) ? albumId : undefined);
+      const sendConvId = activeConversation.id;
+
       const uploader = new ResumableEncryptedUploader({
         file: pendingFile,
-        conversationId: activeConversation.id,
+        conversationId: sendConvId,
         caption,
         originalExt: check.ext,
         mimeCategory: check.category,
@@ -3135,16 +3172,52 @@ export function ChatWorkspace({
         myPublicKeyJwk: activeSendKeys.pub,
         peerPublicKeyJwk: peerPubKey,
         onProgress: (info) => setUploadInfo(info),
+        albumId: albumFor(pendingFile),
       });
 
       uploaderRef.current = uploader;
+      let firstSent = false;
       try {
         const msg = await uploader.start();
         if (msg) {
-          await finalizeUploadedMessage(msg, peerPubKey, activeConversation.id);
+          firstSent = true;
+          await finalizeUploadedMessage(msg, peerPubKey, sendConvId);
         }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Encrypted upload failed.', 'error');
+      }
+      if (!firstSent || extras.length === 0) return;
+      setPendingExtraFiles([]);
+      // The rest go one after another (same E2EE path, no caption / reply - like Telegram albums).
+      for (let k = 0; k < extras.length; k++) {
+        const f = extras[k];
+        const c = validateUploadFile(f, effectiveMaxFileSizeMb, effectiveTierLabel);
+        if (!c.valid) continue;
+        setUploadingFileName(`${f.name} (${k + 2}/${extras.length + 1})`);
+        const next = new ResumableEncryptedUploader({
+          file: f,
+          conversationId: sendConvId,
+          caption: `Shared file: ${f.name}`,
+          originalExt: c.ext,
+          mimeCategory: c.category,
+          replyToId: null,
+          myPrivateKeyJwk: activeSendKeys.priv,
+          myPublicKeyJwk: activeSendKeys.pub,
+          peerPublicKeyJwk: peerPubKey,
+          onProgress: (info) => setUploadInfo(info),
+          albumId: albumFor(f),
+        });
+        uploaderRef.current = next;
+        try {
+          const m2 = await next.start();
+          if (!m2) break; // cancelled by the user
+          await finalizeUploadedMessage(m2, peerPubKey, sendConvId);
+        } catch (err) {
+          showToast(
+            `${f.name}: ${err instanceof Error ? err.message : 'Encrypted upload failed.'}`,
+            'error'
+          );
+        }
       }
       return;
     }
@@ -3521,27 +3594,40 @@ export function ChatWorkspace({
   };
 
   const handleFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0];
+    const picked = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!f) return;
+    if (picked.length === 0) return;
     if (platformStatus?.attachmentsEnabled === false) {
       showToast('File attachments are currently disabled by the administrator.', 'error');
       return;
     }
-    const check = validateUploadFile(f, effectiveMaxFileSizeMb, effectiveTierLabel);
-    if (!check.valid) {
-      showToast(check.error || 'Unsupported file.', 'error');
-      return;
+    const MAX_FILES = 10;
+    const accepted: File[] = [];
+    let firstError: string | null = null;
+    for (const f of picked) {
+      const check = validateUploadFile(f, effectiveMaxFileSizeMb, effectiveTierLabel);
+      let err: string | null = null;
+      if (!check.valid) err = check.error || 'Unsupported file.';
+      else if (check.category === 'image' && platformStatus?.imageUploadsEnabled === false) {
+        err = 'Image uploads are currently disabled by the administrator.';
+      } else if (check.category === 'document' && platformStatus?.documentUploadsEnabled === false) {
+        err = 'Document uploads are currently disabled by the administrator.';
+      }
+      if (err) {
+        firstError = firstError || (picked.length > 1 ? `${f.name}: ${err}` : err);
+        continue;
+      }
+      accepted.push(f);
     }
-    if (check.category === 'image' && platformStatus?.imageUploadsEnabled === false) {
-      showToast('Image uploads are currently disabled by the administrator.', 'error');
-      return;
+    if (accepted.length > MAX_FILES) {
+      showToast(`You can send up to ${MAX_FILES} files at once. The first ${MAX_FILES} were kept.`, 'info');
+      accepted.length = MAX_FILES;
+    } else if (firstError) {
+      showToast(firstError, 'error');
     }
-    if (check.category === 'document' && platformStatus?.documentUploadsEnabled === false) {
-      showToast('Document uploads are currently disabled by the administrator.', 'error');
-      return;
-    }
-    setPendingFile(f);
+    if (accepted.length === 0) return;
+    setPendingFile(accepted[0]);
+    setPendingExtraFiles(accepted.slice(1));
   };
 
   // Lazily hydrate recent messages across conversations when searching globally
@@ -3931,6 +4017,13 @@ export function ChatWorkspace({
     );
   }, [messages]);
 
+  // Round 37: the viewer reacts with the LATEST messages / handler (it stays open while the chat updates).
+  const viewerReactRef = useRef<{
+    messages: EncryptedMessage[];
+    react: ((m: EncryptedMessage, emoji: string) => void) | null;
+    albumLeaderOf: (id: string) => string;
+  }>({ messages: [], react: null, albumLeaderOf: (id) => id });
+
   // Full-screen photo / video viewer: every photo + video of the loaded chat, oldest first.
   const handleOpenMedia = useCallback(
     (messageId: string) => {
@@ -3989,7 +4082,22 @@ export function ChatWorkspace({
       });
       const start = items.findIndex((it) => it.messageId === messageId);
       if (start < 0) return;
-      openMediaViewer(items, start, { onShowInChat: (id) => handleJumpToMessage(id) });
+      const myIdForReact = myId;
+      openMediaViewer(items, start, {
+        onShowInChat: (id) => handleJumpToMessage(id),
+        // Album photos share the album bubble's reactions (Telegram): react on the album's first message.
+        onReact: (id, emoji) => {
+          const h = viewerReactRef.current;
+          const targetId = h.albumLeaderOf(id);
+          const target = h.messages.find((mm) => mm.id === targetId);
+          if (target && h.react) h.react(target, emoji);
+        },
+        getMyReaction: (id) => {
+          const h = viewerReactRef.current;
+          const target = h.messages.find((mm) => mm.id === h.albumLeaderOf(id));
+          return target?.reactions?.find((r) => r.userId === myIdForReact)?.emoji || null;
+        },
+      });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [activeConversation, displayedMessages, viewHistoricalKeys, viewPrivateKey, identityKeys, user?.id]
@@ -4021,6 +4129,72 @@ export function ChatWorkspace({
     items.sort((a, b) => a.sortTs - b.sortTs);
     return items;
   }, [convCalls, displayedMessages, msgSearchOpen, msgSearchQuery]);
+
+  // Round 37: photos / videos sent together (same encrypted album id, same sender, back to back) are drawn
+  // as ONE album bubble by the first message; the others are hidden from the list but stay real messages.
+  const albumGroups = useMemo(() => {
+    const leaders = new Map<string, EncryptedMessage[]>();
+    const followers = new Set<string>();
+    const albumKey = (m: EncryptedMessage): string | null => {
+      const att = m.attachment;
+      const meta = att?.decryptedMeta;
+      if (!att || !meta?.album || m.deletedForEveryone) return null;
+      const cat = classifyMediaCategory(meta.mimeType, meta.ext, att.mimeCategory);
+      if (cat !== 'image' && cat !== 'video') return null;
+      return `${m.senderId}|${meta.album}`;
+    };
+    let run: EncryptedMessage[] = [];
+    let runKey: string | null = null;
+    const flush = () => {
+      if (run.length > 1) {
+        leaders.set(run[0].id, run.slice(0, 10));
+        for (const m of run.slice(1, 10)) followers.add(m.id);
+        // >10 in one album never happens from the picker; any extra items simply show on their own
+      }
+      run = [];
+      runKey = null;
+    };
+    for (const item of timelineItems) {
+      if (item.kind !== 'message') {
+        flush();
+        continue;
+      }
+      const key = albumKey(item.message);
+      if (key && key === runKey) {
+        run.push(item.message);
+      } else {
+        flush();
+        if (key) {
+          run = [item.message];
+          runKey = key;
+        }
+      }
+    }
+    flush();
+    return { leaders, followers };
+  }, [timelineItems]);
+
+  viewerReactRef.current = {
+    messages,
+    react: activeConversation?.isBlocked ? null : (m, emoji) => void handleReactMessage(m, emoji),
+    albumLeaderOf: (id) => {
+      if (!albumGroups.followers.has(id)) return id;
+      for (const [leaderId, list] of albumGroups.leaders) {
+        if (list.some((mm) => mm.id === id)) return leaderId;
+      }
+      return id;
+    },
+  };
+
+  const resolveReactorName = useCallback(
+    (userId: string) => {
+      const conv = activeConversation;
+      if (!conv) return 'Member';
+      if (conv.group) return conv.group.members.find((gm) => gm.id === userId)?.displayName || 'Former member';
+      return conv.peer.id === userId ? conv.peer.displayName : 'Member';
+    },
+    [activeConversation]
+  );
 
   const filteredCallHistory = useMemo(() => {
     const q = convSearch.trim().toLowerCase();
@@ -6031,10 +6205,13 @@ export function ChatWorkspace({
                   }
 
                   const msg = entry.message;
+                  if (albumGroups.followers.has(msg.id)) return null;
                   return (
                     <MessageBubble
                       key={msg.id}
                       message={msg}
+                      albumMessages={albumGroups.leaders.get(msg.id)}
+                      resolveUserName={resolveReactorName}
                       isMine={msg.senderId === user?.id}
                       isSelfChat={Boolean(activeConversation.isSelfChat)}
                       senderName={
@@ -6263,15 +6440,27 @@ export function ChatWorkspace({
                           <div className="min-w-0">
                             <p className="font-semibold text-slate-900 dark:text-white truncate">
                               {pendingFile.name}
+                              {pendingExtraFiles.length > 0 && (
+                                <span className="ml-1 font-medium text-[#008069] dark:text-emerald-300">
+                                  +{pendingExtraFiles.length} more
+                                </span>
+                              )}
                             </p>
                             <p className="text-slate-500 font-mono">
-                              {formatFileSize(pendingFile.size)} · Ready for chunked E2EE upload ({effectiveTierLabel})
+                              {formatFileSize(
+                                pendingFile.size + pendingExtraFiles.reduce((sum, f) => sum + f.size, 0)
+                              )}{' '}
+                              · Ready for chunked E2EE upload ({effectiveTierLabel})
                             </p>
                           </div>
                         </div>
                         <button
                           type="button"
-                          onClick={() => setPendingFile(null)}
+                          onClick={() => {
+                            setPendingFile(null);
+                            setPendingExtraFiles([]);
+                          }}
+                          aria-label="Remove attachment"
                           className="p-1 text-slate-400 hover:text-slate-600"
                         >
                           <X className="w-4 h-4" />
@@ -6383,6 +6572,7 @@ export function ChatWorkspace({
                         <input
                           ref={fileInputRef}
                           type="file"
+                          multiple
                           onChange={handleFileSelected}
                           className="hidden"
                         />

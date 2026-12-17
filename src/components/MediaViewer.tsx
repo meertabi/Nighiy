@@ -27,7 +27,10 @@ import {
   Play,
   RotateCcw,
   Share2,
+  SmilePlus,
 } from 'lucide-react';
+import { REACTION_EMOJIS } from './MessageActionMenu.tsx';
+import { isExclusiveShortcode } from '../lib/exclusiveEmojis.ts';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
 import {
   closeMediaViewer,
@@ -101,7 +104,10 @@ function canShareFiles(): boolean {
 }
 
 export default function MediaViewer() {
-  const { open, items, index: startIndex, onShowInChat } = useMediaViewerState();
+  const { open, items, index: startIndex, onShowInChat, onReact, getMyReaction } = useMediaViewerState();
+  // Round 37: reactions from inside the viewer. reactedNow = instant local feedback per message.
+  const [reactOpen, setReactOpen] = useState(false);
+  const [reactedNow, setReactedNow] = useState<Record<string, string | null>>({});
   const [index, setIndex] = useState(startIndex);
   const [status, setStatus] = useState<Record<string, LoadStatus>>({});
   const [chrome, setChrome] = useState(true);
@@ -119,6 +125,8 @@ export default function MediaViewer() {
     setIndex(startIndex);
     setChrome(true);
     setSavedKey(null);
+    setReactOpen(false);
+    setReactedNow({});
   }, [open, items, startIndex]);
 
   const revokeAll = useCallback(() => {
@@ -310,6 +318,24 @@ export default function MediaViewer() {
   };
 
   const caption = current?.caption?.trim();
+  const currentMsgId = current?.messageId;
+  const myReactionNow =
+    currentMsgId && Object.prototype.hasOwnProperty.call(reactedNow, currentMsgId)
+      ? reactedNow[currentMsgId]
+      : currentMsgId
+        ? getMyReaction?.(currentMsgId) || null
+        : null;
+  const reactWith = (emoji: string) => {
+    if (!currentMsgId || !onReact) return;
+    const removing = myReactionNow === emoji;
+    setReactedNow((p) => ({ ...p, [currentMsgId]: removing ? null : emoji }));
+    onReact(currentMsgId, emoji);
+    setReactOpen(false);
+    // The strip unmounts with focus inside it -> hand focus back to the lightbox so Esc / arrows keep working.
+    window.requestAnimationFrame(() => {
+      (document.querySelector('.yarl__container') as HTMLElement | null)?.focus({ preventScroll: true });
+    });
+  };
   const isVideoNow = current?.kind === 'video' && currentStatus?.s === 'ready';
 
   return (
@@ -320,7 +346,10 @@ export default function MediaViewer() {
       slides={slides}
       plugins={[Zoom, Video]}
       on={{
-        view: ({ index: i }) => setIndex(i),
+        view: ({ index: i }) => {
+          setIndex(i);
+          setReactOpen(false);
+        },
         click: () => setChrome((v) => !v),
         exited: revokeAll,
       }}
@@ -380,6 +409,24 @@ export default function MediaViewer() {
                     <MessageSquare className="w-5 h-5" />
                   </button>
                 )}
+                {onReact && currentMsgId && (
+                  <button
+                    type="button"
+                    onClick={() => setReactOpen((v) => !v)}
+                    aria-label={myReactionNow ? `Your reaction ${myReactionNow}. Change reaction` : 'React'}
+                    aria-expanded={reactOpen}
+                    title="React"
+                    className={`w-11 h-11 rounded-full flex items-center justify-center active:scale-95 transition ${
+                      reactOpen ? 'bg-white/15' : 'hover:bg-white/10'
+                    }`}
+                  >
+                    {myReactionNow && !isExclusiveShortcode(myReactionNow) ? (
+                      <span className="text-[22px] leading-none">{myReactionNow}</span>
+                    ) : (
+                      <SmilePlus className="w-5 h-5" />
+                    )}
+                  </button>
+                )}
                 {shareSupported && currentStatus?.s === 'ready' && (
                   <button
                     type="button"
@@ -408,6 +455,41 @@ export default function MediaViewer() {
                 </button>
               </div>
             </div>
+
+            {/* Round 37: reaction strip (horizontal, touch + wheel scroll) */}
+            {reactOpen && onReact && currentMsgId && chrome && (
+              <div
+                className="absolute inset-x-0 z-[4] flex justify-center px-3"
+                style={{ top: 'calc(env(safe-area-inset-top, 0px) + 64px)' }}
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+              >
+                <div
+                  role="toolbar"
+                  aria-label="Reactions"
+                  className="max-w-[min(100%,420px)] flex gap-0.5 overflow-x-auto overscroll-contain px-2 py-1.5 rounded-full bg-[#1f1f23]/90 backdrop-blur-md border border-white/10 shadow-2xl [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  onWheel={(e) => {
+                    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY;
+                  }}
+                >
+                  {REACTION_EMOJIS.filter((em) => !isExclusiveShortcode(em)).map((em) => (
+                    <button
+                      key={em}
+                      type="button"
+                      onClick={() => reactWith(em)}
+                      aria-label={`React ${em}`}
+                      aria-pressed={myReactionNow === em}
+                      className={`shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-[24px] leading-none transition-transform hover:scale-110 active:scale-90 ${
+                        myReactionNow === em ? 'bg-white/20' : ''
+                      }`}
+                    >
+                      {em}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Caption */}
             {caption && (

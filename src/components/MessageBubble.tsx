@@ -26,7 +26,15 @@ import type { EncryptedAttachmentMeta, EncryptedMessage } from '../types/index.t
 import { classifyMediaCategory, formatChatTimestamp, formatFileSize } from '../lib/validation.ts';
 import { apiDownloadBufferWithProgress } from '../lib/api.ts';
 import { decryptFileToBlobAuto, decryptTextFromPeer } from '../lib/crypto.ts';
-import { peekDecryptedAttachment, rememberDecryptedAttachment } from '../lib/attachmentMedia.ts';
+import {
+  attachmentErrorText,
+  fetchDecryptedAttachment,
+  peekDecryptedAttachment,
+  rememberDecryptedAttachment,
+} from '../lib/attachmentMedia.ts';
+import { computeMediaBox, formatMediaDuration, readMediaInfo } from '../lib/mediaLayout.ts';
+import { MessageActionMenu, type MessageMenuAction } from './MessageActionMenu.tsx';
+import { MediaAlbum } from './MediaAlbum.tsx';
 import {
   cacheEncryptedMediaBuffer,
   getCachedEncryptedMediaBuffer,
@@ -41,10 +49,8 @@ import {
   releaseTouchGestureOwner,
 } from '../lib/gestureGuard.ts';
 import { canForwardMessage, isFrequentlyForwarded, withForwardInfo } from '../lib/forwarding.ts';
-import { EmojiPicker } from './EmojiPicker.tsx';
 import { ExclusiveEmojiImg, RichEmojiText } from './RichEmojiText.tsx';
 
-const QUICK_REACTIONS = ['👍', '👎', '❤️', '😂', '😮', '😢', '🙏', '🔥'];
 
 /* ---------------- Swipe-to-reply / double-click-to-reply tuning (WhatsApp + Telegram feel) ---------------- */
 /** Movement needed before we decide horizontal (swipe) vs vertical (scroll). */
@@ -222,6 +228,10 @@ interface MessageBubbleProps {
   onReact?: (message: EncryptedMessage, emoji: string) => void;
   onDeleteForMe: (message: EncryptedMessage) => void;
   onDeleteForEveryone: (message: EncryptedMessage) => void;
+  /** Round 37: photos / videos sent together are drawn as one album bubble by its first message. */
+  albumMessages?: EncryptedMessage[];
+  /** Round 37: names for "who reacted" (group members / the other person). */
+  resolveUserName?: (userId: string) => string;
 }
 
 function renderHighlightedText(text: string, query?: string): React.ReactNode {
@@ -285,10 +295,28 @@ function MessageBubbleView({
   onReact,
   onDeleteForMe,
   onDeleteForEveryone,
+  albumMessages,
+  resolveUserName,
 }: MessageBubbleProps) {
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [reactionBarOpen, setReactionBarOpen] = useState(false);
-  const [fullEmojiOpen, setFullEmojiOpen] = useState(false);
+  // Round 37: one Telegram-style action menu (long-press sheet on touch, context menu on mouse).
+  const [actionMenu, setActionMenu] = useState<{
+    mode: 'sheet' | 'context';
+    point?: { x: number; y: number } | null;
+    anchor?: HTMLElement | null;
+    targetId?: string;
+  } | null>(null);
+  const menuOpen = actionMenu !== null;
+  const reactionBarOpen = menuOpen;
+  const [mediaSaving, setMediaSaving] = useState(false);
+  const [previewStatus, setPreviewStatus] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [imageLoaded, setImageLoaded] = useState(false);
+  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
+  const lastTouchAtRef = useRef(0);
+  // Round 37: double-tap ❤️ (touch). tapStart = this touch; lastTap = the previous quick tap.
+  const tapStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const lastTapRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const [heartBurst, setHeartBurst] = useState(0);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [recoveredMeta, setRecoveredMeta] = useState<EncryptedAttachmentMeta | null>(null);
   const [downloadState, setDownloadState] = useState<
@@ -301,7 +329,6 @@ function MessageBubbleView({
   const touchOriginRef = useRef<{ x: number; y: number } | null>(null);
   const pinchStartDistRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
-  const reactionTrayRef = useRef<HTMLDivElement | null>(null);
 
   const meta = message.attachment?.decryptedMeta || recoveredMeta || undefined;
   const fallbackFileNameFromCaption = useMemo(() => {
@@ -368,13 +395,6 @@ function MessageBubbleView({
     []
   );
 
-  useEffect(() => {
-    if (!reactionBarOpen) return;
-    const raf = window.requestAnimationFrame(() => {
-      reactionTrayRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [reactionBarOpen, fullEmojiOpen]);
 
   const triggerHaptic = () => {
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -600,8 +620,9 @@ function MessageBubbleView({
   );
 
   const handleTouchStart = (e: React.TouchEvent) => {
+    lastTouchAtRef.current = Date.now();
     beginSwipeTracking(e);
-    if (!canReact) return;
+    if (message.deliveryState === 'sending') return;
     if (e.touches.length === 2) {
       clearLongPress();
       const dx = e.touches[0].clientX - e.touches[1].clientX;
@@ -614,15 +635,17 @@ function MessageBubbleView({
     longPressTriggeredRef.current = false;
     const touch = e.touches[0];
     touchOriginRef.current = { x: touch.clientX, y: touch.clientY };
+    tapStartRef.current = { x: touch.clientX, y: touch.clientY, t: Date.now() };
     clearLongPress();
+    const pressTarget = e.target as Element | null;
     longPressTimerRef.current = window.setTimeout(() => {
       if (swipeRef.current?.axis === 'h') return;
       swipeRef.current = null;
       longPressTriggeredRef.current = true;
       triggerHaptic();
-      setMenuOpen(false);
-      setFullEmojiOpen(false);
-      setReactionBarOpen(true);
+      // the finger lifts after this -> the tap must not also open the photo / follow a link
+      suppressClickUntilRef.current = Date.now() + 700;
+      openActionSheet(pressTarget);
     }, 420);
   };
 
@@ -636,9 +659,7 @@ function MessageBubbleView({
       if (Math.abs(dist - pinchStartDistRef.current) > 12) {
         pinchStartDistRef.current = null;
         triggerHaptic();
-        setMenuOpen(false);
-        setFullEmojiOpen(false);
-        setReactionBarOpen(true);
+        openActionSheet(e.target as Element | null);
       }
       return;
     }
@@ -654,13 +675,42 @@ function MessageBubbleView({
     }
   };
 
+  const DOUBLE_TAP_SKIP = 'button, a[href], input, textarea, audio, video, [data-media-box], [data-media-album], [role="button"]';
   const handleTouchEnd = (e: React.TouchEvent) => {
     const s = swipeRef.current;
+    const wasSwipe = Boolean(s && s.axis === 'h');
     if (s && findTouchById(e.changedTouches, s.touchId)) {
       finishSwipe(true);
     }
     pinchStartDistRef.current = null;
     clearLongPress();
+    // Double-tap -> ❤️ (Telegram / Instagram). Taps on buttons, links, photos and players keep their own job.
+    const start = tapStartRef.current;
+    tapStartRef.current = null;
+    const touch = e.changedTouches[0];
+    if (!start || !touch || wasSwipe || longPressTriggeredRef.current || e.touches.length > 0) return;
+    const now = Date.now();
+    const moved = Math.hypot(touch.clientX - start.x, touch.clientY - start.y);
+    if (now - start.t > 280 || moved > 12) {
+      lastTapRef.current = null;
+      return;
+    }
+    const target = e.target as Element | null;
+    if (target && typeof target.closest === 'function' && target.closest(DOUBLE_TAP_SKIP)) {
+      lastTapRef.current = null;
+      return;
+    }
+    const prev = lastTapRef.current;
+    if (prev && now - prev.t < 320 && Math.hypot(touch.clientX - prev.x, touch.clientY - prev.y) < 36) {
+      lastTapRef.current = null;
+      if (!canReact || !onReact) return;
+      e.preventDefault(); // no zoom / synthetic click
+      triggerHaptic();
+      if (myActiveReaction !== '❤️') setHeartBurst((n) => n + 1);
+      onReact(message, '❤️'); // a second double-tap removes it again (same as Telegram)
+      return;
+    }
+    lastTapRef.current = { x: touch.clientX, y: touch.clientY, t: now };
   };
 
   const handleTouchCancel = () => {
@@ -706,15 +756,53 @@ function MessageBubbleView({
     // The user is selecting text (drag-select / triple-click) -> keep the selection, no reply.
     if (sel && !sel.isCollapsed && sel.toString().trim() && rowRef.current?.contains(sel.anchorNode)) return;
     e.preventDefault();
-    setMenuOpen(false);
+    setActionMenu(null);
     onReply(message);
   };
 
-  const handleSelectReaction = (emoji: string) => {
-    if (!onReact) return;
-    onReact(message, emoji);
-    setReactionBarOpen(false);
-    setFullEmojiOpen(false);
+  /** Album tiles carry data-album-msg-id -> actions (reply / forward / save / delete) apply to that item. */
+  const albumTargetFrom = (el: Element | null): string | undefined => {
+    if (!el || typeof el.closest !== 'function') return undefined;
+    const tile = el.closest('[data-album-msg-id]') as HTMLElement | null;
+    return tile?.dataset.albumMsgId || undefined;
+  };
+
+  const openActionSheet = (fromEl?: Element | null) => {
+    if (message.deliveryState === 'sending') return;
+    setActionMenu({ mode: 'sheet', anchor: bubbleRef.current, targetId: albumTargetFrom(fromEl || null) });
+  };
+
+  const openActionContext = (point: { x: number; y: number } | null, anchor: HTMLElement | null, fromEl?: Element | null) => {
+    if (message.deliveryState === 'sending') return;
+    setActionMenu({ mode: 'context', point, anchor, targetId: albumTargetFrom(fromEl || null) });
+  };
+
+  const handleBubbleContextMenu = (e: React.MouseEvent) => {
+    if (message.deliveryState === 'sending') return;
+    const target = e.target as Element | null;
+    const touchish =
+      lastPointerTypeRef.current === 'touch' ||
+      lastPointerTypeRef.current === 'pen' ||
+      longPressTriggeredRef.current ||
+      Date.now() - lastTouchAtRef.current < 1200;
+    if (touchish) {
+      // Android WebView / Chrome fire `contextmenu` on long-press too: never show the browser menu,
+      // the long-press sheet is (or is about to be) open.
+      e.preventDefault();
+      clearLongPress();
+      if (!actionMenu) {
+        longPressTriggeredRef.current = true;
+        suppressClickUntilRef.current = Date.now() + 700;
+        openActionSheet(target);
+      }
+      return;
+    }
+    // Mouse: keep the browser menu for links and for selected text (copy / search with the browser).
+    if (target && typeof target.closest === 'function' && target.closest('a[href]')) return;
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+    if (sel && !sel.isCollapsed && sel.toString().trim() && bubbleRef.current?.contains(sel.anchorNode)) return;
+    e.preventDefault();
+    openActionContext({ x: e.clientX, y: e.clientY }, null, target);
   };
 
   // Auto-decrypt image previews locally (trying all candidate key pairs & purging corrupt cache if needed)
@@ -741,6 +829,7 @@ function MessageBubbleView({
         candidateKeys.length === 0
       ) {
         setPreviewUrl(null);
+        setPreviewStatus('idle');
         return;
       }
       try {
@@ -751,8 +840,11 @@ function MessageBubbleView({
           const url = URL.createObjectURL(memHit.blob);
           revokedUrl = url;
           setPreviewUrl(url);
+          setPreviewStatus('ready');
           return;
         }
+        setPreviewStatus('loading');
+        setPreviewError(null);
         let activeMeta = meta;
         if (!activeMeta) {
           for (const priv of privateCandidates) {
@@ -819,6 +911,8 @@ function MessageBubbleView({
         if (!encBuf) {
           if (typeof navigator !== 'undefined' && navigator.onLine === false) {
             setPreviewUrl(null);
+            setPreviewStatus('failed');
+            setPreviewError("You're offline and this photo isn't saved on this device yet.");
             return;
           }
           encBuf = await apiDownloadBufferWithProgress(
@@ -840,7 +934,12 @@ function MessageBubbleView({
           }
         }
 
-        if (!decryptedBlob || cancelled) return;
+        if (cancelled) return;
+        if (!decryptedBlob) {
+          setPreviewStatus('failed');
+          setPreviewError("This device's key can't open this photo.");
+          return;
+        }
         // Round 36: keep the photo on this device; the cloud copy is removed once everyone has it.
         void afterMediaDecrypted({
           userId: uid,
@@ -855,8 +954,13 @@ function MessageBubbleView({
         const url = URL.createObjectURL(decryptedBlob);
         revokedUrl = url;
         setPreviewUrl(url);
-      } catch {
-        if (!cancelled) setPreviewUrl(null);
+        setPreviewStatus('ready');
+      } catch (err) {
+        if (!cancelled) {
+          setPreviewUrl(null);
+          setPreviewStatus('failed');
+          setPreviewError(attachmentErrorText(err));
+        }
       }
     }
 
@@ -1091,6 +1195,325 @@ function MessageBubbleView({
   const isQueuedSend = message.deliveryState === 'queued';
   const isFailedSend = message.deliveryState === 'failed';
 
+  // ============================== Round 37: media + action menu helpers ==============================
+  const isVisualMedia = Boolean(message.attachment) && !message.deletedForEveryone && (isImage || isVideo);
+  const isAutoCaption = (text: string) => !text.trim() || /^Shared file: /.test(text);
+  const hasRealCaption = isVisualMedia && !isAutoCaption(message.plaintext || '');
+  // Photos / videos never show the automatic "Shared file: name" text (Telegram shows no caption).
+  const bodyText = isVisualMedia ? (hasRealCaption ? message.plaintext || '' : '') : message.plaintext || '';
+  const albumList = isVisualMedia && albumMessages && albumMessages.length > 1 ? albumMessages : null;
+  const mediaKeyCtx = {
+    currentUserId: currentUserId || '',
+    myPrivateKeyJwk,
+    myPublicKeyJwk,
+    historicalPrivateKeys,
+    peerPublicKeyJwk,
+  };
+  const mediaInfo = readMediaInfo(meta);
+
+  const reactorNames = (emoji: string): string =>
+    (message.reactions || [])
+      .filter((r) => r.emoji === emoji)
+      .map((r) => (r.userId === currentUserId ? 'You' : resolveUserName?.(r.userId) || 'Member'))
+      .join(', ');
+
+  const closeActionMenu = () => setActionMenu(null);
+
+  const menuTarget: EncryptedMessage =
+    (actionMenu?.targetId && albumMessages?.find((m) => m.id === actionMenu.targetId)) || message;
+
+  const saveAttachment = async (target: EncryptedMessage) => {
+    if (!target.attachment || target.deletedForEveryone) return;
+    const tMeta = target.attachment.decryptedMeta || (target.id === message.id ? meta : undefined);
+    const cat = classifyMediaCategory(tMeta?.mimeType, tMeta?.ext, target.attachment.mimeCategory);
+    if (target.id === message.id && cat !== 'image' && cat !== 'video') {
+      void handleDownloadAttachment(); // documents keep their progress bar
+      return;
+    }
+    setMediaSaving(true);
+    try {
+      const res = await fetchDecryptedAttachment(target, mediaKeyCtx);
+      const m = res.meta || tMeta;
+      triggerBlobDownload(
+        res.blob,
+        sanitizePreserveFileName(m?.fileName, target.attachment.id, m?.mimeType, m?.ext, target.attachment.mimeCategory)
+      );
+    } catch (err) {
+      onDownloadError?.(attachmentErrorText(err));
+    } finally {
+      setMediaSaving(false);
+    }
+  };
+
+  const buildMenuActions = (t: EncryptedMessage): MessageMenuAction[] => {
+    const list: MessageMenuAction[] = [];
+    const tFailed = t.deliveryState === 'failed';
+    const tMeta = t.attachment?.decryptedMeta || (t.id === message.id ? meta : undefined);
+    const tCat = t.attachment ? classifyMediaCategory(tMeta?.mimeType, tMeta?.ext, t.attachment.mimeCategory) : null;
+    const tVisual = tCat === 'image' || tCat === 'video';
+    const iconCls = 'w-[18px] h-[18px]';
+    if (!disableReply && !t.deletedForEveryone && !tFailed) {
+      list.push({ key: 'reply', label: 'Reply', icon: <Reply className={iconCls} />, onSelect: () => onReply(t) });
+    }
+    if (!t.deletedForEveryone && !t.isDecrypting && !tFailed) {
+      const text = t.plaintext || '';
+      const payload = t.attachment
+        ? tVisual
+          ? isAutoCaption(text)
+            ? ''
+            : text
+          : t.id === message.id
+            ? copyPayload
+            : `${tMeta?.fileName || 'File'}${text ? `\n${text}` : ''}`
+        : text;
+      if (payload) {
+        list.push({ key: 'copy', label: 'Copy', icon: <Copy className={iconCls} />, onSelect: () => onCopy(payload) });
+      }
+    }
+    if (onForward && canForwardMessage(t)) {
+      list.push({ key: 'forward', label: 'Forward', icon: <Forward className={iconCls} />, onSelect: () => onForward(t) });
+    }
+    if (
+      !disableEdit &&
+      isMine &&
+      !t.deletedForEveryone &&
+      t.messageType === 'text' &&
+      !tFailed &&
+      !(t.forwardHops ?? 0)
+    ) {
+      list.push({ key: 'edit', label: 'Edit', icon: <Edit3 className={iconCls} />, onSelect: () => onEdit(t) });
+    }
+    if (t.attachment && !t.deletedForEveryone && !tFailed) {
+      list.push({
+        key: 'save',
+        label: tVisual ? 'Save to device' : 'Download',
+        icon: <Download className={iconCls} />,
+        onSelect: () => void saveAttachment(t),
+      });
+    }
+    if (!disableDelete) {
+      list.push({
+        key: 'delete-me',
+        label: 'Delete for me',
+        icon: <Trash2 className={iconCls} />,
+        onSelect: () => onDeleteForMe(t),
+      });
+    }
+    if (!disableDelete && !disableDeleteForEveryone && !t.deletedForEveryone && !tFailed) {
+      list.push({
+        key: 'delete-all',
+        label: 'Delete for everyone',
+        icon: <Trash2 className={iconCls} />,
+        onSelect: () => onDeleteForEveryone(t),
+        destructive: true,
+      });
+    }
+    return list;
+  };
+
+  const menuStatusLine =
+    isMine && !menuTarget.deletedForEveryone && menuTarget.deliveryState !== 'failed' && !isSelfChat ? (
+      <div className="px-3.5 py-2 border-b border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between gap-2 text-[12px] text-slate-500 dark:text-slate-400">
+        <span className="inline-flex items-center gap-1.5 font-medium">
+          {menuTarget.readAt ? (
+            <>
+              <CheckCheck className="w-4 h-4 text-sky-500" />
+              <span className="text-sky-600 dark:text-sky-400">Read</span>
+            </>
+          ) : menuTarget.deliveredAt ? (
+            <>
+              <CheckCheck className="w-4 h-4" />
+              <span>Delivered</span>
+            </>
+          ) : (
+            <>
+              <Check className="w-4 h-4" />
+              <span>Sent</span>
+            </>
+          )}
+        </span>
+        <span className="font-mono text-[11px]">
+          {formatChatTimestamp(menuTarget.readAt || menuTarget.deliveredAt || menuTarget.createdAt)}
+        </span>
+      </div>
+    ) : null;
+
+  /** Time + ticks. `onMedia` = white pill drawn over a photo / video (WhatsApp / Telegram). */
+  const renderFooter = (onMedia: boolean) => {
+    const muted = onMedia ? 'text-white' : 'text-slate-500 dark:text-slate-300';
+    return (
+      <div
+        className={
+          onMedia
+            ? 'inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full bg-black/45 backdrop-blur-sm text-[11px] text-white select-none'
+            : `mt-1 flex items-center justify-end gap-1.5 text-[11px] text-slate-500 dark:text-slate-300/80 select-none ${
+                isVisualMedia ? 'px-2 pb-0.5' : ''
+              }`
+        }
+      >
+        {message.expiresAt && !message.deletedForEveryone && (
+          <span title={`Disappears at ${new Date(message.expiresAt).toLocaleString()}`}>
+            <Timer className={`w-3 h-3 ${onMedia ? 'text-white' : 'text-[#00A884]'}`} />
+          </span>
+        )}
+        {message.editedAt && !message.deletedForEveryone && <span>edited</span>}
+        {isQueuedSend && (
+          <span className={onMedia ? 'text-amber-200 font-medium' : 'text-amber-600 dark:text-amber-300 font-medium'}>
+            queued offline
+          </span>
+        )}
+        <span className="font-mono">{formatChatTimestamp(message.createdAt)}</span>
+        {isMine && !message.deletedForEveryone && (
+          <span
+            title={
+              isFailedSend
+                ? 'Failed to send'
+                : isQueuedSend
+                  ? 'Queued offline — sends automatically on reconnect'
+                  : isPendingSend
+                    ? 'Sending...'
+                    : isSelfChat
+                      ? 'Saved'
+                      : message.readAt
+                        ? `Read · ${formatChatTimestamp(message.readAt)}`
+                        : message.deliveredAt
+                          ? `Delivered · ${formatChatTimestamp(message.deliveredAt)}`
+                          : 'Sent'
+            }
+            className={`inline-flex items-center gap-1 ${onMedia ? 'pointer-events-auto' : ''}`}
+          >
+            {isFailedSend ? (
+              <>
+                <AlertCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                {onRetry && (
+                  <button
+                    type="button"
+                    onClick={() => onRetry(message)}
+                    className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-red-600 dark:text-red-300 hover:underline ml-0.5"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Retry
+                  </button>
+                )}
+              </>
+            ) : isPendingSend || isQueuedSend ? (
+              <Clock className={`w-3.5 h-3.5 ${isQueuedSend ? 'text-amber-500' : `${muted} animate-pulse`}`} />
+            ) : isSelfChat ? (
+              <Check className={`w-3.5 h-3.5 ${onMedia ? 'text-white' : 'text-[#00A884] dark:text-emerald-300'}`} />
+            ) : message.readAt ? (
+              <CheckCheck className={`w-3.5 h-3.5 ${onMedia ? 'text-sky-300' : 'text-sky-600 dark:text-sky-400'}`} />
+            ) : message.deliveredAt ? (
+              <CheckCheck className={`w-3.5 h-3.5 ${muted}`} />
+            ) : (
+              <Check className={`w-3.5 h-3.5 ${muted}`} />
+            )}
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  /** One photo or video: sized box, blur preview -> decrypted photo fades in, play badge for videos. */
+  const renderSingleMedia = () => {
+    const box = computeMediaBox(mediaInfo.w || naturalSize?.w, mediaInfo.h || naturalSize?.h);
+    const showPhoto = isImage && previewUrl;
+    const label = isVideo ? `Play ${displayFileName}` : `Open ${displayFileName}`;
+    const layers = (
+      <>
+        {mediaInfo.thumb && (
+          <img
+            src={mediaInfo.thumb}
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+            className={`absolute inset-0 w-full h-full object-cover ${isVideo ? '' : 'scale-110 blur-md'} transition-opacity duration-300 ${
+              showPhoto && imageLoaded ? 'opacity-0' : 'opacity-100'
+            }`}
+          />
+        )}
+        {isVideo && !mediaInfo.thumb && (
+          <span className="absolute inset-0 bg-gradient-to-br from-slate-700 via-slate-800 to-black" />
+        )}
+        {showPhoto && (
+          <img
+            src={previewUrl}
+            alt={displayFileName}
+            referrerPolicy="no-referrer"
+            draggable={false}
+            onLoad={(e) => {
+              setImageLoaded(true);
+              const el = e.currentTarget;
+              if (!mediaInfo.w && el.naturalWidth && el.naturalHeight) {
+                setNaturalSize({ w: el.naturalWidth, h: el.naturalHeight });
+              }
+            }}
+            className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
+              imageLoaded ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+        )}
+      </>
+    );
+    return (
+      <div
+        className="relative overflow-hidden rounded-[14px] bg-black/[0.06] dark:bg-white/[0.06]"
+        style={{ width: box.w, maxWidth: '100%', aspectRatio: `${box.w} / ${box.h}` }}
+        data-no-dblclick-reply="true"
+        data-media-box="true"
+      >
+        {onOpenMedia && (isVideo || showPhoto) ? (
+          <button
+            type="button"
+            onClick={() => onOpenMedia(message.id)}
+            aria-label={label}
+            className="absolute inset-0 block w-full h-full p-0 m-0 border-0 bg-transparent cursor-zoom-in"
+          >
+            {layers}
+          </button>
+        ) : (
+          layers
+        )}
+        {isImage && !showPhoto && previewStatus !== 'failed' && (
+          <span className="absolute inset-0 flex items-center justify-center pointer-events-none">
+            <span className="w-11 h-11 rounded-full bg-black/40 backdrop-blur-sm flex items-center justify-center">
+              <Loader2 className="w-5 h-5 text-white animate-spin" />
+            </span>
+          </span>
+        )}
+        {isImage && !showPhoto && previewStatus === 'failed' && (
+          <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 px-4 text-center bg-black/25 pointer-events-none">
+            <AlertCircle className="w-5 h-5 text-white" />
+            <span className="text-[11.5px] font-medium text-white leading-snug drop-shadow">
+              {previewError || 'Photo unavailable on this device.'}
+            </span>
+          </span>
+        )}
+        {isVideo && (
+          <span className="absolute inset-0 flex items-center justify-center pointer-events-none">
+            <span className="w-14 h-14 rounded-full bg-black/45 backdrop-blur-sm border border-white/25 flex items-center justify-center shadow-lg">
+              <Play className="w-6 h-6 fill-white text-white ml-0.5" />
+            </span>
+          </span>
+        )}
+        {isVideo && (
+          <span className="absolute left-2 top-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-black/50 text-white text-[11px] font-medium tabular-nums pointer-events-none">
+            <Video className="w-3 h-3" />
+            {mediaInfo.dur ? `${formatMediaDuration(mediaInfo.dur)} · ` : ''}
+            {formatFileSize(meta?.fileSize || message.attachment?.fileSizeBytes || 0)}
+          </span>
+        )}
+        {(mediaSaving || downloadState === 'downloading' || downloadState === 'decrypting') && (
+          <span className="absolute left-2 bottom-2 w-8 h-8 rounded-full bg-black/55 flex items-center justify-center pointer-events-none">
+            <Loader2 className="w-4 h-4 text-white animate-spin" />
+          </span>
+        )}
+        {!hasRealCaption && (
+          <div className="absolute bottom-1.5 right-1.5 pointer-events-none">{renderFooter(true)}</div>
+        )}
+      </div>
+    );
+  };
+
   if (
     message.decryptionError &&
     !message.deletedForEveryone &&
@@ -1108,21 +1531,10 @@ function MessageBubbleView({
       className={`group relative flex w-full ${isMine ? 'justify-end' : 'justify-start'} ${
         aggregatedReactions.length > 0 ? 'mb-3.5' : 'mb-1.5'
       }`}
-      onMouseLeave={() => setMenuOpen(false)}
       onPointerDown={handleRowPointerDown}
       onMouseDown={handleRowMouseDown}
       onDoubleClick={handleRowDoubleClick}
     >
-      {reactionBarOpen && (
-        <div
-          className="fixed inset-0 z-30 bg-black/5 dark:bg-black/20"
-          onClick={() => {
-            setReactionBarOpen(false);
-            setFullEmojiOpen(false);
-          }}
-        />
-      )}
-
       {canReplyGesture && (
         <div
           ref={replyIconRef}
@@ -1142,16 +1554,10 @@ function MessageBubbleView({
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchCancel}
         onClickCapture={handleClickCapture}
-        onContextMenu={(e) => {
-          if (!canReact) return;
-          e.preventDefault();
-          setMenuOpen(false);
-          setFullEmojiOpen(false);
-          setReactionBarOpen(true);
-        }}
-        className={`relative max-w-[85%] sm:max-w-[70%] rounded-[20px] px-3.5 py-2 shadow-xs border transition-all ${
-          reactionBarOpen ? 'z-40 scale-[1.01]' : ''
-        } ${
+        onContextMenu={handleBubbleContextMenu}
+        className={`relative max-w-[85%] sm:max-w-[70%] rounded-[20px] ${
+          isVisualMedia ? 'p-[3px]' : 'px-3.5 py-2'
+        } shadow-xs border transition-all [@media(pointer:coarse)]:select-none [-webkit-touch-callout:none] ${
           isSearchFocused
             ? 'ring-2 ring-amber-400 dark:ring-amber-300 shadow-md'
             : ''
@@ -1161,51 +1567,7 @@ function MessageBubbleView({
             : 'bg-white/95 dark:bg-[#1F1F23]/95 border-black/[0.06] dark:border-white/[0.08] text-slate-900 dark:text-slate-100 rounded-tl-[6px]'
         } ${isFailedSend ? 'border-red-400 dark:border-red-500/80' : ''}`}
       >
-        {/* Floating Quick Reaction Tray (positioned below the message bubble) */}
-        {reactionBarOpen && canReact && (
-          <div
-            ref={reactionTrayRef}
-            className={`absolute top-full mt-2 ${
-              isMine ? 'right-0' : 'left-0'
-            } z-40 flex flex-col ${isMine ? 'items-end' : 'items-start'} gap-2`}
-          >
-            <div className="flex items-center gap-0.5 sm:gap-1 px-2 py-1.5 rounded-full bg-white dark:bg-[#233138] border border-slate-200 dark:border-slate-700 shadow-2xl max-w-[90vw] overflow-x-auto">
-              {QUICK_REACTIONS.map((emoji) => {
-                const isSelected = myActiveReaction === emoji;
-                return (
-                  <button
-                    key={emoji}
-                    type="button"
-                    onClick={() => handleSelectReaction(emoji)}
-                    className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center text-lg sm:text-xl transition-transform hover:scale-125 active:scale-95 shrink-0 ${
-                      isSelected
-                        ? 'bg-[#00A884]/20 ring-1 ring-[#00A884]'
-                        : 'hover:bg-slate-100 dark:hover:bg-slate-700/80'
-                    }`}
-                  >
-                    {emoji}
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                onClick={() => setFullEmojiOpen((prev) => !prev)}
-                aria-label="More emojis"
-                className="w-8 h-8 rounded-full flex items-center justify-center text-slate-500 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 shrink-0"
-              >
-                <Plus className="w-4 h-4" />
-              </button>
-            </div>
-            {fullEmojiOpen && (
-              <div className="shadow-2xl rounded-2xl overflow-hidden">
-                <EmojiPicker
-                  onSelect={(emoji) => handleSelectReaction(emoji)}
-                  onClose={() => setFullEmojiOpen(false)}
-                />
-              </div>
-            )}
-          </div>
-        )}
+        <div className={isVisualMedia ? 'px-2 pt-1' : undefined}>
         {senderName && !isMine && (
           <div
             className="mb-0.5 pr-6 text-[12.5px] font-semibold truncate select-none"
@@ -1275,6 +1637,8 @@ function MessageBubbleView({
           </div>
         )}
 
+        </div>
+
         {/* Deleted state */}
         {message.deletedForEveryone ? (
           <p className="text-sm italic text-slate-500 dark:text-slate-300 pr-6 flex items-center gap-1.5">
@@ -1284,112 +1648,19 @@ function MessageBubbleView({
         ) : (
           <>
             {/* Attachment rendering */}
-            {message.attachment && (
+            {/* Round 37: photos & videos - Telegram-style sized box (aspect ratio kept, never stretched) */}
+            {message.attachment && isVisualMedia && (albumList ? (
+              <MediaAlbum
+                messages={albumList}
+                keyCtx={mediaKeyCtx}
+                onOpenMedia={onOpenMedia}
+                overlay={hasRealCaption ? null : renderFooter(true)}
+              />
+            ) : (
+              renderSingleMedia()
+            ))}
+            {message.attachment && !isVisualMedia && (
               <div className="mb-1.5 space-y-2" data-no-dblclick-reply="true">
-                {isImage && previewUrl && (
-                  <div className="relative inline-block overflow-hidden rounded-xl bg-black/5 dark:bg-black/20">
-                    {onOpenMedia ? (
-                      <button
-                        type="button"
-                        onClick={() => onOpenMedia(message.id)}
-                        aria-label={`Open ${displayFileName}`}
-                        className="block p-0 m-0 border-0 bg-transparent cursor-zoom-in"
-                      >
-                        <img
-                          src={previewUrl}
-                          alt={displayFileName}
-                          referrerPolicy="no-referrer"
-                          draggable={false}
-                          className="max-h-72 w-auto rounded-xl object-contain"
-                        />
-                      </button>
-                    ) : (
-                      <img
-                        src={previewUrl}
-                        alt={displayFileName}
-                        referrerPolicy="no-referrer"
-                        className="max-h-72 w-auto rounded-xl object-contain"
-                      />
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => void handleDownloadAttachment()}
-                      disabled={downloadState === 'downloading' || downloadState === 'decrypting'}
-                      title={`Download ${displayFileName}`}
-                      aria-label={`Download ${displayFileName}`}
-                      className={`absolute bottom-2 right-2 w-10 h-10 rounded-full flex items-center justify-center shadow-lg backdrop-blur-md transition-all duration-200 active:scale-95 ${
-                        downloadState === 'done'
-                          ? 'bg-[#00A884] text-white scale-105'
-                          : downloadState === 'error'
-                            ? 'bg-red-600/90 text-white hover:bg-red-600'
-                            : 'bg-black/60 hover:bg-black/80 text-white'
-                      }`}
-                    >
-                      {downloadState === 'downloading' ? (
-                        <div className="relative flex items-center justify-center w-full h-full">
-                          <svg className="w-9 h-9 -rotate-90" viewBox="0 0 36 36">
-                            <circle
-                              cx="18"
-                              cy="18"
-                              r="14"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeOpacity="0.25"
-                              strokeWidth="3"
-                            />
-                            <circle
-                              cx="18"
-                              cy="18"
-                              r="14"
-                              fill="none"
-                              stroke="#00E6B4"
-                              strokeWidth="3"
-                              strokeLinecap="round"
-                              strokeDasharray={87.96}
-                              strokeDashoffset={
-                                downloadPercent !== null
-                                  ? 87.96 - (87.96 * downloadPercent) / 100
-                                  : 60
-                              }
-                              className={`transition-all duration-150 ${
-                                downloadPercent === null ? 'animate-spin origin-center' : ''
-                              }`}
-                            />
-                          </svg>
-                          <span className="absolute text-[9px] font-mono font-bold">
-                            {downloadPercent !== null ? `${downloadPercent}%` : '•••'}
-                          </span>
-                        </div>
-                      ) : downloadState === 'decrypting' ? (
-                        <Loader2 className="w-4 h-4 animate-spin text-[#00E6B4]" />
-                      ) : downloadState === 'done' ? (
-                        <Check className="w-4 h-4 stroke-[2.5] animate-bounce" />
-                      ) : downloadState === 'error' ? (
-                        <RotateCcw className="w-4 h-4" />
-                      ) : (
-                        <Download className="w-4 h-4" />
-                      )}
-                    </button>
-                  </div>
-                )}
-                {isVideo && onOpenMedia && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenMedia(message.id)}
-                    aria-label={`Play ${displayFileName}`}
-                    className="relative block w-[240px] max-w-full aspect-video rounded-xl overflow-hidden bg-gradient-to-br from-slate-800 via-slate-900 to-black text-white active:scale-[0.985] transition-transform"
-                  >
-                    <span className="absolute inset-0 flex items-center justify-center">
-                      <span className="w-14 h-14 rounded-full bg-black/45 backdrop-blur-sm border border-white/25 flex items-center justify-center shadow-lg">
-                        <Play className="w-6 h-6 fill-white text-white ml-0.5" />
-                      </span>
-                    </span>
-                    <span className="absolute left-2 bottom-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-white/90">
-                      <Video className="w-3.5 h-3.5" />
-                      {formatFileSize(meta?.fileSize || message.attachment.fileSizeBytes)}
-                    </span>
-                  </button>
-                )}
                 <div className="p-2.5 rounded-xl bg-black/5 dark:bg-black/25 border border-black/5 dark:border-white/10">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5 min-w-0">
@@ -1523,10 +1794,14 @@ function MessageBubbleView({
                 <span>Decrypting message...</span>
               </p>
             ) : (
-              message.plaintext && (
-                <p className="text-[14.5px] leading-relaxed whitespace-pre-wrap break-words pr-6">
+              bodyText && (
+                <p
+                  className={`text-[14.5px] leading-relaxed whitespace-pre-wrap break-words ${
+                    isVisualMedia ? 'px-2 pt-1.5' : 'pr-6'
+                  }`}
+                >
                   <RichEmojiText
-                    text={message.plaintext}
+                    text={bodyText}
                     highlightQuery={highlightQuery}
                     size="msg"
                   />
@@ -1537,72 +1812,19 @@ function MessageBubbleView({
         )}
 
         {/* Footer metadata: Disappearing timer + Edited + Timestamp + Delivery State / Ticks */}
-        <div className="mt-1 flex items-center justify-end gap-1.5 text-[11px] text-slate-500 dark:text-slate-300/80 select-none">
-          {message.expiresAt && !message.deletedForEveryone && (
-            <span title={`Disappears at ${new Date(message.expiresAt).toLocaleString()}`}>
-              <Timer className="w-3 h-3 text-[#00A884]" />
-            </span>
-          )}
-          {message.editedAt && !message.deletedForEveryone && <span>edited</span>}
-          {isQueuedSend && <span className="text-amber-600 dark:text-amber-300 font-medium">queued offline</span>}
-          <span className="font-mono">{formatChatTimestamp(message.createdAt)}</span>
-          {isMine && !message.deletedForEveryone && (
-            <span
-              title={
-                isFailedSend
-                  ? 'Failed to send'
-                  : isQueuedSend
-                    ? 'Queued offline — sends automatically on reconnect'
-                    : isPendingSend
-                      ? 'Sending...'
-                      : isSelfChat
-                        ? 'Saved'
-                        : message.readAt
-                          ? `Read · ${formatChatTimestamp(message.readAt)}`
-                          : message.deliveredAt
-                            ? `Delivered · ${formatChatTimestamp(message.deliveredAt)}`
-                            : 'Sent'
-              }
-              className="inline-flex items-center gap-1"
-            >
-              {isFailedSend ? (
-                <>
-                  <AlertCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
-                  {onRetry && (
-                    <button
-                      type="button"
-                      onClick={() => onRetry(message)}
-                      className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-red-600 dark:text-red-300 hover:underline ml-0.5"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      Retry
-                    </button>
-                  )}
-                </>
-              ) : isPendingSend || isQueuedSend ? (
-                <Clock className={`w-3.5 h-3.5 ${isQueuedSend ? 'text-amber-500' : 'text-slate-500 dark:text-slate-300 animate-pulse'}`} />
-              ) : isSelfChat ? (
-                <Check className="w-3.5 h-3.5 text-[#00A884] dark:text-emerald-300" />
-              ) : message.readAt ? (
-                <CheckCheck className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
-              ) : message.deliveredAt ? (
-                <CheckCheck className="w-3.5 h-3.5 text-slate-500 dark:text-slate-300" />
-              ) : (
-                <Check className="w-3.5 h-3.5 text-slate-500 dark:text-slate-300" />
-              )}
-            </span>
-          )}
-        </div>
+        {!(isVisualMedia && !hasRealCaption) && renderFooter(false)}
 
         {/* Aggregated emoji reactions */}
         {aggregatedReactions.length > 0 && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+          <div className={`mt-1.5 flex flex-wrap items-center gap-1 ${isVisualMedia ? 'px-1.5 pb-1' : ''}`}>
             {aggregatedReactions.map((r) => (
               <button
                 key={r.emoji}
                 type="button"
                 onClick={() => canReact && onReact?.(message, r.emoji)}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs border transition-colors ${
+                title={reactorNames(r.emoji)}
+                aria-label={`${r.emoji} ${r.count}: ${reactorNames(r.emoji)}`}
+                className={`p2p-reaction-pop inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs border transition-colors ${
                   r.reactedByMe
                     ? 'bg-[#00A884]/15 border-[#00A884]/50 text-[#008069] dark:text-emerald-300 font-semibold'
                     : 'bg-white/85 dark:bg-[#111B21]/85 border-slate-200/90 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-[#111B21]'
@@ -1624,143 +1846,53 @@ function MessageBubbleView({
           <div className="absolute top-1.5 right-1.5 flex items-center gap-0.5">
             <button
               type="button"
-              onClick={() => {
-                setReactionBarOpen(false);
-                setMenuOpen((prev) => !prev);
+              onClick={(e) => {
+                if (menuOpen) {
+                  setActionMenu(null);
+                  return;
+                }
+                openActionContext(null, e.currentTarget as HTMLElement);
               }}
               aria-label="Message options"
-              className="p-1 rounded-md opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-black/10 dark:hover:bg-white/10 transition-opacity"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              className={`p-1 rounded-md opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity ${
+                isVisualMedia
+                  ? 'bg-black/35 text-white hover:bg-black/50 z-[2]'
+                  : 'hover:bg-black/10 dark:hover:bg-white/10'
+              }`}
             >
               <MoreVertical className="w-3.5 h-3.5" />
             </button>
           </div>
         )}
 
-        {/* Action menu */}
-        {menuOpen && !isPendingSend && (
-          <div
-            className={`absolute top-8 ${
-              isMine ? 'right-1' : 'left-1'
-            } z-20 w-52 rounded-xl bg-white dark:bg-[#233138] border border-slate-200 dark:border-slate-700 shadow-xl py-1 text-xs font-medium text-slate-700 dark:text-slate-200`}
+        {heartBurst > 0 && (
+          <span
+            key={heartBurst}
+            aria-hidden="true"
+            className="p2p-heart-burst pointer-events-none absolute inset-0 z-[3] flex items-center justify-center text-[44px]"
+            onAnimationEnd={() => setHeartBurst(0)}
           >
-            {isMine && !message.deletedForEveryone && !isFailedSend && !isSelfChat && (
-              <div className="px-3 py-1.5 border-b border-slate-100 dark:border-slate-700/80 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                <span className="inline-flex items-center gap-1.5 font-medium">
-                  {message.readAt ? (
-                    <>
-                      <CheckCheck className="w-3.5 h-3.5 text-sky-500" />
-                      <span className="text-sky-600 dark:text-sky-400">Read</span>
-                    </>
-                  ) : message.deliveredAt ? (
-                    <>
-                      <CheckCheck className="w-3.5 h-3.5" />
-                      <span>Delivered</span>
-                    </>
-                  ) : (
-                    <>
-                      <Check className="w-3.5 h-3.5" />
-                      <span>Sent</span>
-                    </>
-                  )}
-                </span>
-                <span className="font-mono text-[10px]">
-                  {formatChatTimestamp(message.readAt || message.deliveredAt || message.createdAt)}
-                </span>
-              </div>
-            )}
-            {canReact && (
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  setFullEmojiOpen(false);
-                  setReactionBarOpen(true);
-                }}
-                className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-700/70 text-left"
-              >
-                <SmilePlus className="w-3.5 h-3.5 text-[#00A884]" />
-                React with emoji
-              </button>
-            )}
-            {!message.deletedForEveryone && !message.isDecrypting && !isFailedSend && (
-              <button
-                type="button"
-                onClick={() => {
-                  onCopy(copyPayload);
-                  setMenuOpen(false);
-                }}
-                className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-700/70 text-left"
-              >
-                <Copy className="w-3.5 h-3.5" />
-                Copy message
-              </button>
-            )}
-            {!disableReply && !message.deletedForEveryone && !isFailedSend && (
-              <button
-                type="button"
-                onClick={() => {
-                  onReply(message);
-                  setMenuOpen(false);
-                }}
-                className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-700/70 text-left"
-              >
-                <Reply className="w-3.5 h-3.5" />
-                Reply
-              </button>
-            )}
-            {onForward && canForwardMessage(message) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  onForward(message);
-                }}
-                className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-700/70 text-left"
-              >
-                <Forward className="w-3.5 h-3.5" />
-                Forward
-              </button>
-            )}
-            {!disableEdit && isMine && !message.deletedForEveryone && message.messageType === 'text' && !isFailedSend && !(message.forwardHops ?? 0) && (
-              <button
-                type="button"
-                onClick={() => {
-                  onEdit(message);
-                  setMenuOpen(false);
-                }}
-                className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-700/70 text-left"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                Edit message
-              </button>
-            )}
-            {!disableDelete && (
-              <button
-                type="button"
-                onClick={() => {
-                  onDeleteForMe(message);
-                  setMenuOpen(false);
-                }}
-                className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-700/70 text-left"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Delete for me
-              </button>
-            )}
-            {!disableDelete && !disableDeleteForEveryone && !message.deletedForEveryone && !isFailedSend && (
-              <button
-                type="button"
-                onClick={() => {
-                  onDeleteForEveryone(message);
-                  setMenuOpen(false);
-                }}
-                className="w-full px-3 py-2 flex items-center gap-2.5 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 text-left"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Delete for everyone
-              </button>
-            )}
-          </div>
+            ❤️
+          </span>
+        )}
+        {actionMenu && (
+          <MessageActionMenu
+            mode={actionMenu.mode}
+            anchorEl={actionMenu.mode === 'sheet' ? bubbleRef.current : actionMenu.anchor || null}
+            point={actionMenu.point}
+            isMine={isMine}
+            canReact={canReact}
+            myReaction={myActiveReaction}
+            reactions={message.reactions || []}
+            currentUserId={currentUserId}
+            resolveUserName={resolveUserName}
+            statusLine={menuStatusLine}
+            actions={buildMenuActions(menuTarget)}
+            onReact={(emoji) => onReact?.(message, emoji)}
+            onClose={closeActionMenu}
+          />
         )}
       </div>
     </div>

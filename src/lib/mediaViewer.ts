@@ -34,6 +34,10 @@ export interface MediaViewerState {
   index: number;
   /** Optional: jump to the message in the chat. */
   onShowInChat?: (messageId: string) => void;
+  /** Round 37: react to the photo's message from inside the viewer (same backend as the chat). */
+  onReact?: (messageId: string, emoji: string) => void;
+  /** Round 37: my current reaction on that message (read live, the chat may update while open). */
+  getMyReaction?: (messageId: string) => string | null;
 }
 
 let state: MediaViewerState = { open: false, items: [], index: 0 };
@@ -46,7 +50,11 @@ function emit(): void {
 export function openMediaViewer(
   items: ViewerMediaItem[],
   index: number,
-  opts?: { onShowInChat?: (messageId: string) => void }
+  opts?: {
+    onShowInChat?: (messageId: string) => void;
+    onReact?: (messageId: string, emoji: string) => void;
+    getMyReaction?: (messageId: string) => string | null;
+  }
 ): void {
   if (!items.length) return;
   state = {
@@ -54,6 +62,8 @@ export function openMediaViewer(
     items,
     index: Math.max(0, Math.min(index, items.length - 1)),
     onShowInChat: opts?.onShowInChat,
+    onReact: opts?.onReact,
+    getMyReaction: opts?.getMyReaction,
   };
   emit();
 }

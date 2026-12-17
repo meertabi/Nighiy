@@ -269,9 +269,14 @@ export function buildGroupPeer(conversationId: string, meta: GroupMeta) {
   };
 }
 
-function notifyGroupChanged(conversationId: string, userIds: string[], reason: string): void {
+function notifyGroupChanged(
+  conversationId: string,
+  userIds: string[],
+  reason: string,
+  targetUserId?: string
+): void {
   for (const id of new Set(userIds)) {
-    sendToUser(id, 'group:update', { conversationId, reason });
+    sendToUser(id, 'group:update', targetUserId ? { conversationId, reason, userId: targetUserId } : { conversationId, reason });
   }
 }
 
@@ -506,7 +511,7 @@ export function registerGroupRoutes(router: Router): void {
     const now = new Date().toISOString();
     db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, g.convId);
     await persistConversationToCloud(g.convId).catch(() => {});
-    notifyGroupChanged(g.convId, [...remaining, target], isLeave ? 'left' : 'removed');
+    notifyGroupChanged(g.convId, [...remaining, target], isLeave ? 'left' : 'removed', target);
     res.json({ ok: true });
   });
 

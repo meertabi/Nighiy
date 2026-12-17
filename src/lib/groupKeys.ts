@@ -7,7 +7,7 @@
  * the pairwise ECDH key between the member who created that generation and the member (the server only
  * stores ciphertext).
  */
-import { decryptTextFromPeer, encryptTextForPeer } from './crypto';
+import { decryptTextFromPeer, encryptTextForPeer, onCryptoSessionCleared } from './crypto';
 import type { ConversationSummary, GroupInfo, GroupMember } from '../types';
 
 interface GenKeys {
@@ -173,7 +173,28 @@ export function clearGroupKeyStore(): void {
   pending.clear();
   groupConvIds.clear();
   infoByConv.clear();
+  keysVersion += 1;
 }
+
+/**
+ * Drops keys of every group that is no longer in the authoritative server list (I was removed or left).
+ * Returns the conversation ids that were forgotten so the caller can wipe their local caches too.
+ */
+export function pruneGroupKeys(keepConversationIds: Iterable<string>): string[] {
+  const keep = new Set(keepConversationIds);
+  const gone: string[] = [];
+  for (const convId of new Set([...groupConvIds, ...store.keys()])) {
+    if (!keep.has(convId)) {
+      forgetGroup(convId);
+      gone.push(convId);
+    }
+  }
+  if (gone.length) keysVersion += 1;
+  return gone;
+}
+
+// Logout, account switch, forced sign-out and key resets all call clearCryptoSessionCaches().
+onCryptoSessionCleared(clearGroupKeyStore);
 
 /**
  * Creates a NEW key generation and wraps it for every given member (their identity public keys).

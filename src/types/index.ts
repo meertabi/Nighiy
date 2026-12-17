@@ -63,6 +63,13 @@ export interface EncryptedAttachmentMeta {
   mimeType: string;
   fileSize: number;
   ext: string;
+  /** Round 37 (optional, inside the E2EE meta): photo / video size, video duration, tiny preview. */
+  w?: number;
+  h?: number;
+  dur?: number;
+  thumb?: string;
+  /** Round 37: random id shared by photos / videos sent together (drawn as one album). */
+  album?: string;
 }
 
 export interface ChatAttachment {

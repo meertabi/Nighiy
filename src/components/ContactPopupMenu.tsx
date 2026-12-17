@@ -18,6 +18,7 @@ import {
 import type { ChatThemeId, ConversationSummary } from '../types/index.ts';
 import { Avatar } from './Avatar.tsx';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
+import { GroupAvatar } from './GroupDialogs.tsx';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
 
 interface ContactPopupMenuProps {
@@ -139,6 +140,12 @@ export function ContactPopupMenu({
                     <div className="w-9 h-9 rounded-full bg-[#21C063] text-white flex items-center justify-center shrink-0">
                       <Bookmark className="w-4 h-4" />
                     </div>
+                  ) : conversation.isGroup ? (
+                    <GroupAvatar
+                      src={conversation.group?.avatarUrl || conversation.peer.avatarUrl}
+                      name={conversation.peer.displayName}
+                      size="sm"
+                    />
                   ) : (
                     <Avatar
                       src={conversation.peer.avatarUrl}
@@ -150,7 +157,7 @@ export function ContactPopupMenu({
                     <p className="text-[15px] font-semibold truncate">
                       {conversation.isSelfChat ? 'Saved Messages' : conversation.peer.displayName}
                     </p>
-                    {!conversation.isSelfChat && (
+                    {!conversation.isSelfChat && !conversation.isGroup && (
                       <VerifiedBadge badge={conversation.peer.verificationBadge} size="sm" />
                     )}
                   </div>

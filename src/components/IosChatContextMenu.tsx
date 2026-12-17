@@ -22,6 +22,7 @@ import { formatChatTimestamp } from '../lib/validation.ts';
 import { Avatar } from './Avatar.tsx';
 import { formatLinkDisplayText } from './RichEmojiText.tsx';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
+import { GroupAvatar } from './GroupDialogs.tsx';
 import { stripForwardMark } from '../lib/forwarding.ts';
 
 interface IosChatContextMenuProps {
@@ -95,6 +96,12 @@ export function IosChatContextMenu({
                 <div className="w-10 h-10 rounded-full bg-[#21C063] text-white flex items-center justify-center shrink-0">
                   <Bookmark className="w-5 h-5" />
                 </div>
+              ) : conversation.isGroup ? (
+                <GroupAvatar
+                  src={conversation.group?.avatarUrl || conversation.peer.avatarUrl}
+                  name={peerName}
+                  size="sm"
+                />
               ) : (
                 <Avatar
                   src={conversation.peer.avatarUrl}
@@ -109,7 +116,7 @@ export function IosChatContextMenu({
                     <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
                       {peerName}
                     </p>
-                    {!conversation.isSelfChat && (
+                    {!conversation.isSelfChat && !conversation.isGroup && (
                       <VerifiedBadge badge={conversation.peer.verificationBadge} size="xs" />
                     )}
                   </div>

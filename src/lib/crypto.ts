@@ -241,9 +241,24 @@ export function purgeDecryptedMessageCache(messageId: string): void {
   }
 }
 
+const sessionClearListeners = new Set<() => void>();
+
+/** Round 36: other key stores (e.g. group keys) register here so every logout / session reset wipes them too. */
+export function onCryptoSessionCleared(listener: () => void): () => void {
+  sessionClearListeners.add(listener);
+  return () => sessionClearListeners.delete(listener);
+}
+
 export function clearCryptoSessionCaches(): void {
   sharedAesKeyCache.clear();
   decryptedMessageCache.clear();
+  for (const listener of sessionClearListeners) {
+    try {
+      listener();
+    } catch {
+      // never block logout
+    }
+  }
 }
 
 async function deriveSharedAesKeyUncached(

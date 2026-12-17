@@ -1,4 +1,5 @@
 import { keepableCategory, keepMediaOnDevice } from './mediaKeeper.ts';
+import { buildMediaInfo } from './mediaLayout.ts';
 import { PINNED_MEDIA_MAX_BYTES } from './offlineStore.ts';
 import type { EncryptedMessage } from '../types/index.ts';
 import {
@@ -47,6 +48,8 @@ export interface ResumableUploadParams {
   myPublicKeyJwk: JsonWebKey;
   peerPublicKeyJwk: JsonWebKey;
   onProgress: (info: ResumableUploadProgress) => void;
+  /** Round 37: photos / videos picked together share this id (inside the E2EE meta) -> one album. */
+  albumId?: string;
 }
 
 export class ResumableEncryptedUploader {
@@ -149,11 +152,15 @@ export class ResumableEncryptedUploader {
           this.params.peerPublicKeyJwk
         );
 
+        // Round 37: size / duration / tiny preview for photos & videos (encrypted with the rest of the meta).
+        const mediaInfo = await buildMediaInfo(this.params.file).catch(() => ({}));
         const metaJson = JSON.stringify({
           fileName: this.params.file.name,
           mimeType: this.params.file.type || 'application/octet-stream',
           fileSize: this.params.file.size,
           ext: this.params.originalExt,
+          ...mediaInfo,
+          ...(this.params.albumId ? { album: this.params.albumId } : {}),
         });
 
         const { encryptedMeta, encryptedMetaIv } = await encryptAttachmentMetadata(
