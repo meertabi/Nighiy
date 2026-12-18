@@ -129,6 +129,7 @@ import {
   upsertPushSubscription,
 } from './push.ts';
 import { createBooksRouter } from './books.ts';
+import { createBookShopRouter } from './bookShop.ts';
 import {
   deleteFcmDeviceToken,
   deleteFcmTokensForDevice,
@@ -8060,6 +8061,8 @@ export function createApiRouter(): express.Router {
   // P2P BOOKS (metadata only: name, position, highlights, reader settings)
   // ============================================================================
   router.use('/books', createBooksRouter());
+  // P2P Books Store: books the admin publishes for everyone (files in Backblaze B2).
+  router.use(createBookShopRouter());
 
   router.use('/translate', createTranslateRouter());
   router.use('/khuljasimsim/translate', createKhuljasimsimTranslateRouter());

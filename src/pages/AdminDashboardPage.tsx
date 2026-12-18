@@ -45,6 +45,7 @@ import { adminApiRequest, getAdminToken, setAdminToken } from '../lib/api.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import { formatFileSize } from '../lib/validation.ts';
 import { AdminAppReleasesTab } from '../components/AdminAppReleasesTab.tsx';
+import { AdminBookStoreTab } from '../components/AdminBookStoreTab.tsx';
 import { AdminExclusivesTab } from '../components/AdminExclusivesTab.tsx';
 import { AdminBuddyModelsTab } from '../components/AdminBuddyModelsTab.tsx';
 import { AdminUsersApiTab } from '../components/AdminUsersApiTab.tsx';
@@ -383,6 +384,7 @@ type AdminTab =
   | 'apikeys'
   | 'usersapi'
   | 'releases'
+  | 'bookstore'
   | 'reports'
   | 'settings';
 
@@ -1127,6 +1129,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 { id: 'apikeys', label: 'API Keys & Secrets', icon: KeyRound },
                 { id: 'usersapi', label: 'Users API', icon: KeyRound },
                 { id: 'releases', label: 'App Releases', icon: Download },
+                { id: 'bookstore', label: 'Book Store', icon: BookOpen },
                 { id: 'reports', label: 'Reports', icon: Flag },
                 { id: 'settings', label: 'Platform Settings', icon: Settings },
               ] as const
@@ -1158,6 +1161,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         {tab === 'apikeys' && <AdminApiKeysTab />}
         {tab === 'usersapi' && <AdminUsersApiTab />}
         {tab === 'releases' && <AdminAppReleasesTab />}
+        {tab === 'bookstore' && <AdminBookStoreTab />}
 
         {loadingData && !overview ? (
           <div className="p-8 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 text-sm text-slate-500">

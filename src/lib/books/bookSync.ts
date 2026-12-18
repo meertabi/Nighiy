@@ -249,7 +249,9 @@ export class BookImportError extends Error {}
 export async function importBookFile(
   uid: string,
   file: File,
-  source: 'translate' | 'import' = 'import'
+  source: 'translate' | 'import' | 'store' = 'import',
+  /** R48: a book from the Store keeps the title / author / cover the admin gave it */
+  overrides?: { title?: string; author?: string; cover?: Blob | null }
 ): Promise<LocalBook> {
   if (file.size > MAX_BOOK_BYTES) throw new BookImportError('This file is larger than 300 MB.');
   if (!file.size) throw new BookImportError('This file is empty.');
@@ -260,7 +262,15 @@ export async function importBookFile(
   requestPersistentStorage();
   await putFile(uid, hash, file, file.name || `book.${format}`);
   const needInfo = !existing || !existing.cover || !existing.hasFile;
-  const info = needInfo ? await readBookInfo(file, format, file.name || 'book') : null;
+  const read = needInfo ? await readBookInfo(file, format, file.name || 'book') : null;
+  const info = read
+    ? {
+        ...read,
+        title: overrides?.title || read.title,
+        author: overrides?.author || read.author,
+        cover: overrides?.cover || read.cover,
+      }
+    : null;
   const now = Date.now();
   const rec: LocalBook = existing
     ? {
@@ -317,7 +327,7 @@ export async function importBookFile(
 export const OPEN_BOOKS_EVENT = 'p2p:books-open';
 
 export interface PendingOpen {
-  source: 'translate' | 'import';
+  source: 'translate' | 'import' | 'store';
   /** A file that is already on the device. */
   file?: File;
   /** Or: a file that still has to be downloaded (P2P Books opens first and shows the progress). */

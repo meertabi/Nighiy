@@ -212,6 +212,17 @@ export default defineConfig(() => {
               },
             },
             {
+              // R48: P2P Books Store covers. The URL carries the cover version (?v=), so a cached cover
+              // never goes stale and the Store shows covers at once (and offline) after the first visit.
+              urlPattern: ({ url }) => url.pathname.startsWith('/api/bookstore/cover/') && url.searchParams.has('v'),
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'p2p-bookstore-covers-v1',
+                expiration: { maxEntries: 800, maxAgeSeconds: 60 * 60 * 24 * 180, purgeOnQuotaError: true },
+                cacheableResponse: { statuses: [200] },
+              },
+            },
+            {
               urlPattern: ({ url }) => url.pathname.startsWith('/api/exclusives/asset/'),
               handler: 'CacheFirst',
               options: {

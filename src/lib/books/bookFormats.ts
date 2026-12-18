@@ -471,6 +471,97 @@ const langText = (x: unknown): string => {
   return '';
 };
 
+/** Full details for the admin Store form (title, author, description, publisher, cover ...). */
+export async function readBookDetails(file: File): Promise<{
+  format: BookFormat | null;
+  title: string;
+  subtitle: string;
+  author: string;
+  description: string;
+  publisher: string;
+  language: string;
+  published: string;
+  subjects: string[];
+  series: string;
+  seriesNo: number | null;
+  pages: number;
+  cover: Blob | null;
+}> {
+  const empty = {
+    format: null as BookFormat | null,
+    title: stripExt(file.name),
+    subtitle: '',
+    author: '',
+    description: '',
+    publisher: '',
+    language: '',
+    published: '',
+    subjects: [] as string[],
+    series: '',
+    seriesNo: null as number | null,
+    pages: 0,
+    cover: null as Blob | null,
+  };
+  const format = await detectFormat(file).catch(() => null);
+  if (!format) return empty;
+  empty.format = format;
+  try {
+    const book = await openBookObject(file, format, file.name);
+    const m = (book?.metadata || {}) as Record<string, unknown>;
+    const htmlToText = (html: string) => {
+      try {
+        const doc = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html');
+        doc.querySelectorAll('br').forEach((b) => b.replaceWith('\n'));
+        doc.querySelectorAll('p,div,li').forEach((b) => b.append('\n'));
+        return (doc.body.textContent || '').replace(/[ \t]+/g, ' ').replace(/\n\s*\n\s*/g, '\n\n').trim();
+      } catch {
+        return html.replace(/<[^>]+>/g, ' ').trim();
+      }
+    };
+    const lang = Array.isArray(m.language) ? langText(m.language[0]) : langText(m.language);
+    const subjects = (Array.isArray(m.subject) ? m.subject : m.subject ? [m.subject] : [])
+      .map((x) => langText(x).trim())
+      .filter((x) => x && x.length <= 60)
+      .slice(0, 8);
+    const coll = (m.belongsTo as Record<string, unknown> | undefined)?.series ?? (m.belongsTo as Record<string, unknown> | undefined)?.collection;
+    const series0 = (Array.isArray(coll) ? coll[0] : coll) as Record<string, unknown> | string | undefined;
+    const seriesName = typeof series0 === 'string' ? series0 : langText(series0?.name);
+    const seriesPos = typeof series0 === 'object' && series0 ? Number(series0.position) : NaN;
+    let pages = 0;
+    if (format === 'pdf') pages = Number(book?.sections?.length) || 0;
+    let cover: Blob | null = null;
+    try {
+      const raw = (await book?.getCover?.()) as Blob | null;
+      cover = raw && raw.size ? raw : null;
+    } catch {
+      cover = null;
+    }
+    try {
+      book?.destroy?.();
+    } catch {
+      // ignore
+    }
+    const published = langText(m.published).slice(0, 10);
+    return {
+      format,
+      title: (langText(m.title).trim() || empty.title).slice(0, 300),
+      subtitle: langText(m.subtitle).trim().slice(0, 300),
+      author: langText(m.author).trim().slice(0, 200),
+      description: htmlToText(langText(m.description)).slice(0, 8000),
+      publisher: langText(m.publisher).trim().slice(0, 160),
+      language: lang.trim().slice(0, 40),
+      published,
+      subjects,
+      series: seriesName.trim().slice(0, 200),
+      seriesNo: Number.isFinite(seriesPos) && seriesPos > 0 ? seriesPos : null,
+      pages,
+      cover,
+    };
+  } catch {
+    return empty;
+  }
+}
+
 export async function shrinkCover(blob: Blob | null | undefined): Promise<Blob | null> {
   if (!blob || !blob.size) return null;
   try {

@@ -55,7 +55,7 @@ export interface LocalBook {
   updatedAt: number;
   deletedAt: number | null;
   dirty: boolean; // has local changes the server has not seen yet
-  source?: 'translate' | 'import';
+  source?: 'translate' | 'import' | 'store';
   /** detected language of the book (device only; picks the automatic reading font) */
   lang?: string;
   /** second languages of a bilingual book, e.g. ["ur"] for English + Urdu (device only; their fonts are saved for offline use too) */

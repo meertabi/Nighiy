@@ -771,7 +771,8 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
       : loc?.chapterPages
         ? `${pct}%`
         : '';
-  const scrubValue = scrub ?? (loc?.fraction ?? 0) * 1000;
+  // fraction can be NaN for a moment while a freshly added book lays out its first page
+  const scrubValue = scrub ?? (Number.isFinite(loc?.fraction) ? (loc!.fraction as number) : 0) * 1000;
   const glass = 'pb-glass';
   const flat = useMemo(() => flatToc(toc), [toc]);
   const tocActiveIdx = loc?.chapter ? flat.findIndex(({ item }) => item.label?.trim() === loc.chapter) : -1;

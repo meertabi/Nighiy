@@ -25,6 +25,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  ShoppingBag,
   SquarePlus,
   Trash2,
   X,
@@ -65,6 +66,8 @@ import { type SharedHint, isAndroidAppShare, readSharedHint, takeSharedBooks } f
 import { prefetchFonts } from '../../lib/books/bookFonts.ts';
 import BookReader from './BookReader.tsx';
 import AddToHomeSheet from './AddToHomeSheet.tsx';
+import { StoreDetail, StoreHome, useBookStore } from './BookStoreView.tsx';
+import type { StoreBook } from '../../lib/books/storeClient.ts';
 import './books.css';
 
 interface Props {
@@ -76,7 +79,7 @@ interface Props {
   startWithAddToHome?: boolean;
 }
 
-type Tab = 'home' | 'library';
+type Tab = 'home' | 'library' | 'store';
 type Filter = 'all' | 'reading' | 'finished' | 'cloud';
 type Sort = 'recent' | 'title' | 'author';
 type ToastT = { msg: string; type: 'success' | 'error' | 'info' } | null;
@@ -139,6 +142,8 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
   const [addHome, setAddHome] = useState(startWithAddToHome);
   // Android app: a book was sent here with Share; one tap hands it over (see sharedInbox.ts)
   const [sharedAsk, setSharedAsk] = useState<SharedHint | null>(null);
+  /** R48: book page of a Store book */
+  const [storeBook, setStoreBook] = useState<StoreBook | null>(null);
   const openNextPickRef = useRef(false);
   // Inside the installed P2P Books app there is nothing to add.
   // Opened from the P2P Books home-screen icon: it is its own app, so no X (it would open the chats
@@ -202,7 +207,7 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
   );
 
   const importFiles = useCallback(
-    async (files: File[], source: 'translate' | 'import' = 'import', openFirst = false) => {
+    async (files: File[], source: 'translate' | 'import' | 'store' = 'import', openFirst = false) => {
       let firstBook: LocalBook | null = null;
       let ok = 0;
       for (const f of files) {
@@ -316,6 +321,30 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
     setMenuOpen(false);
   });
   useBackHandler('books-add-home', addHome, () => setAddHome(false));
+  useBackHandler('books-store-book', Boolean(storeBook), () => setStoreBook(null));
+
+  // ---------------------------------------------------------------------------
+  // Store (R48): the only online part of P2P Books, and only while the Store tab is open.
+  // ---------------------------------------------------------------------------
+  const importStoreFile = useCallback(
+    async (file: File, overrides: { title?: string; author?: string; cover?: Blob | null }) => {
+      setImporting(overrides.title || file.name);
+      try {
+        return await importBookFile(userId, file, 'store', overrides);
+      } finally {
+        setImporting(null);
+        await reload();
+      }
+    },
+    [reload, userId]
+  );
+  const store = useBookStore({ userId, active: tab === 'store' && !reading, books, importFile: importStoreFile, showToast });
+  const readStoreBook = useCallback((b: LocalBook) => {
+    // Reading starts → BookReader turns reading mode on → the app is offline at once
+    // (storeClient aborts every Store request still running).
+    setStoreBook(null);
+    setReading({ book: b, rect: null });
+  }, []);
 
   const openAddHome = () => {
     if (nativeShortcut) {
@@ -497,7 +526,7 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
   const content = (
     <div
       className={`pb-root ${glassOn ? '' : 'pb-solid'} ${reading ? 'pb-reading' : ''} ${
-        actionFor || infoFor || menuOpen || addHome || sharedAsk ? 'pb-calm' : ''
+        actionFor || infoFor || menuOpen || addHome || sharedAsk || storeBook ? 'pb-calm' : ''
       }`}
       onTouchStart={(e) => e.stopPropagation()}
       onTouchMove={(e) => e.stopPropagation()}
@@ -674,6 +703,10 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
                   </div>
                 )}
               </motion.div>
+            ) : tab === 'store' ? (
+              <motion.div key="store" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.22 }}>
+                <StoreHome store={store} onOpen={setStoreBook} />
+              </motion.div>
             ) : (
               <motion.div key="library" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.22 }}>
                 <h1 className="text-[34px] font-extrabold tracking-tight mb-3">Library</h1>
@@ -727,6 +760,7 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
             [
               ['home', 'Home', <House key="h" className="w-[22px] h-[22px]" />],
               ['library', 'Library', <Library key="l" className="w-[22px] h-[22px]" />],
+              ['store', 'Store', <ShoppingBag key="s" className="w-[22px] h-[22px]" />],
             ] as [Tab, string, React.ReactNode][]
           ).map(([id, label, icon]) => (
             <button key={id} type="button" className={`pb-tab pb-press ${tab === id ? 'is-on' : ''}`} onClick={() => setTab(id)}>
@@ -842,6 +876,20 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
               </div>
             </motion.div>
           </>
+        )}
+      </AnimatePresence>
+
+      {/* ---------- Store book page ---------- */}
+      <AnimatePresence>
+        {storeBook && (
+          <StoreDetail
+            key="store-detail"
+            book={storeBook}
+            store={store}
+            onClose={() => setStoreBook(null)}
+            onOpenBook={setStoreBook}
+            onRead={readStoreBook}
+          />
         )}
       </AnimatePresence>
 

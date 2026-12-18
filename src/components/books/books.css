@@ -424,4 +424,160 @@
 /* PDFs in dark themes: invert the page (images keep their hue) */
 .pb-invert foliate-view::part(filter) { filter: invert(0.92) hue-rotate(180deg); }
 
+/* ---- R48: Store (Apple Books "Book Store" + book page) ---- */
+.pb-serif { font-family: 'New York', ui-serif, 'Iowan Old Style', 'Charter', Georgia, 'Times New Roman', serif; }
+.pb-store-title {
+  font-family: 'New York', ui-serif, 'Iowan Old Style', 'Charter', Georgia, serif;
+  font-size: 34px;
+  line-height: 1.05;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+/* category names are always shown in full: the chip grows and wraps, never cuts the text */
+.pb-chip.pb-chip-wrap {
+  height: auto;
+  min-height: 32px;
+  padding: 6px 14px;
+  line-height: 1.3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  max-width: 100%;
+}
+.pb-skel { background: rgba(127, 127, 127, 0.16); animation: pb-fade-in 0.9s ease-in-out infinite alternate; }
+.pb-store-feature {
+  width: min(86vw, 440px);
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  padding: 16px;
+  border-radius: 22px;
+  box-shadow: 0 12px 30px -14px rgba(0, 0, 0, 0.55);
+}
+.pb-store-sheet {
+  border-radius: 14px 14px 0 0;
+  overflow: hidden;
+  background: #fff;
+  color: var(--pb-fg);
+  box-shadow: 0 -10px 40px -10px rgba(0, 0, 0, 0.35);
+}
+.dark .pb-store-sheet, .pb-dark .pb-store-sheet { background: #1c1c1e; }
+.pb-grabber { width: 38px; height: 5px; border-radius: 9999px; background: rgba(127, 127, 127, 0.45); }
+.pb-store-round {
+  width: 32px;
+  height: 32px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--pb-fg);
+  background: rgba(118, 118, 128, 0.2);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+/* the book's own colour fades in behind the cover, like Apple's product page */
+.pb-store-hero {
+  background: linear-gradient(180deg, rgba(127, 127, 127, 0.16), transparent);
+  background: linear-gradient(180deg,
+      color-mix(in srgb, var(--pb-tint) 42%, transparent) 0,
+      color-mix(in srgb, var(--pb-tint) 14%, transparent) 55%,
+      transparent 100%);
+}
+.pb-store-hero-cover {
+  width: min(200px, 52vw);
+  border-radius: 4px;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.12), 0 24px 44px -16px rgba(0, 0, 0, 0.6);
+}
+.pb-store-series {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  color: var(--pb-fg-2);
+  overflow-wrap: anywhere;
+}
+.pb-store-dots {
+  width: 32px;
+  height: 32px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--pb-fg);
+  color: #fff;
+}
+.dark .pb-store-dots, .pb-dark .pb-store-dots { color: #000; }
+/* GET / READ: full-width black pill (white in dark mode) */
+.pb-store-primary {
+  width: 100%;
+  height: 50px;
+  border-radius: 9999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  background: var(--pb-fg);
+  color: #fff;
+}
+.dark .pb-store-primary, .pb-dark .pb-store-primary { color: #000; }
+.pb-store-secondary {
+  width: 100%;
+  height: 44px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--pb-fg);
+  background: rgba(118, 118, 128, 0.14);
+  border: 1px solid rgba(118, 118, 128, 0.28);
+}
+.pb-store-secondary.is-on { color: var(--pb-accent); }
+.pb-store-info {
+  flex: none;
+  min-width: 108px;
+  max-width: 160px;
+  padding: 2px 14px;
+  text-align: center;
+}
+.pb-store-info:first-child { padding-left: 0; }
+.pb-store-info.has-line { border-left: 1px solid rgba(127, 127, 127, 0.25); }
+.pb-store-info-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--pb-fg-2);
+}
+.pb-store-info-value {
+  height: 34px;
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 21px;
+  font-weight: 700;
+  color: var(--pb-fg-2);
+}
+.pb-store-info-sub {
+  font-size: 12px;
+  color: var(--pb-fg-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+}
+/* three tabs + the + button on narrow phones */
+@media (max-width: 380px) {
+  .pb-tab { min-width: 70px; padding: 0 10px; }
+}
+
 } /* @layer components */

@@ -99,6 +99,9 @@ async function startServer() {
       cleanPath.startsWith('/api/attachments/upload/') ||
       cleanPath === '/api/attachments/upload' ||
       cleanPath.startsWith('/api/khuljasimsim/releases/') ||
+      // R48: P2P Books Store uploads (book files in 6 MB parts, covers up to 3 MB)
+      cleanPath.startsWith('/api/khuljasimsim/bookstore/upload/') ||
+      /^\/api\/khuljasimsim\/bookstore\/books\/[A-Za-z0-9_]{1,40}\/cover$/.test(cleanPath) ||
       cleanPath === '/api/khuljasimsim/exclusives' ||
       cleanPath.startsWith('/api/khuljasimsim/exclusives/') ||
       cleanPath === '/api/khuljasimsim/buddy-models' ||
