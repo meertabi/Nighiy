@@ -143,7 +143,17 @@ function ReactionStrip({
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ id: number; x: number; left: number; moved: boolean } | null>(null);
   const suppressClickRef = useRef(false);
+  const suppressClickTimerRef = useRef<number | null>(null);
   const [edges, setEdges] = useState({ start: false, end: true });
+
+  useEffect(
+    () => () => {
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+      }
+    },
+    []
+  );
 
   const updateEdges = useCallback(() => {
     const el = scrollerRef.current;
@@ -194,7 +204,11 @@ function ReactionStrip({
     if (!d || d.id !== e.pointerId) return;
     if (d.moved) {
       suppressClickRef.current = true;
-      window.setTimeout(() => {
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+      }
+      suppressClickTimerRef.current = window.setTimeout(() => {
+        suppressClickTimerRef.current = null;
         suppressClickRef.current = false;
       }, 0);
     }
@@ -379,6 +393,11 @@ function ActionList({ actions, onClose, dense }: { actions: MessageMenuAction[];
           role="menuitem"
           onClick={() => {
             onClose();
+            if (a.key === 'reply' || a.key === 'edit') {
+              // Run synchronously inside the user gesture so iOS Safari / Android WebView open the keyboard.
+              a.onSelect();
+              return;
+            }
             // run after the overlay is gone so confirm dialogs / the forward sheet open on top cleanly
             window.setTimeout(a.onSelect, 0);
           }}

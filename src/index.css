@@ -1063,6 +1063,12 @@ html.lg-on:not(.dark) .lg-strip {
 .p2p-float-layer {
   pointer-events: none;
 }
+[data-keyboard-open="true"] [data-buddy-composer-bar="true"] {
+  padding-bottom: 0.5rem;
+}
+[data-keyboard-open="true"] .p2p-blocked-bar {
+  padding-bottom: 0.5rem;
+}
 .p2p-float-layer::before {
   content: '';
   position: absolute;

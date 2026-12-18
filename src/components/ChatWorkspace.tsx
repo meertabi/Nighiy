@@ -596,9 +596,12 @@ export function ChatWorkspace({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   // Round 39: floating stage refs (header + composer overlay the scrolling chat)
+  const chatRootRef = useRef<HTMLDivElement | null>(null);
   const chatStageRef = useRef<HTMLDivElement | null>(null);
   const chatTopLayerRef = useRef<HTMLDivElement | null>(null);
   const chatBottomLayerRef = useRef<HTMLDivElement | null>(null);
+  const composerRevealCleanupRef = useRef<(() => void) | null>(null);
+  const composerScrollRafRef = useRef<number | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const typingTimeoutRef = useRef<number | null>(null);
   const shownTrustedPeersRef = useRef<Set<string>>(new Set());
@@ -609,6 +612,14 @@ export function ChatWorkspace({
   useEffect(() => {
     const timers = peerTypingTimersRef.current;
     return () => {
+      if (composerRevealCleanupRef.current) {
+        composerRevealCleanupRef.current();
+        composerRevealCleanupRef.current = null;
+      }
+      if (composerScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(composerScrollRafRef.current);
+        composerScrollRafRef.current = null;
+      }
       if (typingTimeoutRef.current !== null) {
         window.clearTimeout(typingTimeoutRef.current);
       }
@@ -1762,6 +1773,7 @@ export function ChatWorkspace({
       loadMessages(activeConversationId);
       setReplyTo(null);
       setEditingMsg(null);
+      setEmojiOpen(false);
       setPendingFile(null);
       setPendingExtraFiles([]);
       const pendingJump = pendingSearchJumpRef.current;
@@ -2485,13 +2497,33 @@ export function ChatWorkspace({
   const adjustComposerHeight = useCallback((targetEl?: HTMLTextAreaElement | null) => {
     const el = targetEl ?? composerInputRef.current;
     if (!el) return;
+    // 6 lines * 22px line-height + 10px vertical padding (py-[5px]) = 142px
+    const maxHeight = 142;
+    const minHeight = 32;
+    const prevScrollTop = el.scrollTop;
+    const prevOverflow = el.style.overflowY;
+    const prevHeight = el.style.height;
     el.style.overflowY = 'hidden';
     el.style.height = 'auto';
-    const maxHeight = 176;
     const scrollHeight = el.scrollHeight;
-    const nextHeight = Math.min(Math.max(32, scrollHeight), maxHeight);
-    el.style.height = `${nextHeight}px`;
-    el.style.overflowY = scrollHeight > maxHeight ? 'auto' : 'hidden';
+    const nextHeight = Math.min(Math.max(minHeight, scrollHeight), maxHeight);
+    const nextOverflow = scrollHeight > maxHeight ? 'auto' : 'hidden';
+    const nextHeightStr = `${nextHeight}px`;
+    if (prevHeight !== nextHeightStr) {
+      el.style.height = nextHeightStr;
+    } else {
+      el.style.height = prevHeight;
+    }
+    if (prevOverflow !== nextOverflow) {
+      el.style.overflowY = nextOverflow;
+    } else {
+      el.style.overflowY = prevOverflow;
+    }
+    if (!el.value) {
+      el.scrollTop = 0;
+    } else if (scrollHeight > maxHeight) {
+      el.scrollTop = prevScrollTop;
+    }
   }, []);
 
   // Round 39: measure the floating header / composer layers and expose their heights as CSS variables on
@@ -2510,7 +2542,7 @@ export function ChatWorkspace({
       const b = Math.round(bottom.getBoundingClientRect().height);
       if (t === lastTop && b === lastBottom) return;
       const sc = messagesScrollRef.current;
-      const wasAtBottom = sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight < 48 : false;
+      const wasAtBottom = sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight < 72 : false;
       lastTop = t;
       lastBottom = b;
       stage.style.setProperty('--p2p-chat-top', `${t}px`);
@@ -2524,6 +2556,96 @@ export function ChatWorkspace({
     ro.observe(bottom);
     return () => ro.disconnect();
   }, [activeConversation?.id, activeConversation?.isBlocked]);
+
+  // Keep the composer glued directly above the mobile software keyboard (iOS Safari, PWA, Android WebView)
+  // using visualViewport, with zero gap/jump and keeping the message list pinned to bottom when at bottom.
+  useEffect(() => {
+    const root = chatRootRef.current;
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    if (!root || !vv) return;
+    let rafId = 0;
+    let baseHeight = Math.max(window.innerHeight, Math.round(vv.height));
+
+    const resetRootStyles = () => {
+      root.style.position = '';
+      root.style.top = '';
+      root.style.left = '';
+      root.style.right = '';
+      root.style.height = '';
+      delete root.dataset.keyboardOpen;
+    };
+
+    const syncViewport = () => {
+      rafId = 0;
+      if (vv.scale > 1.01) {
+        resetRootStyles();
+        return;
+      }
+      const vh = Math.round(vv.height);
+      const offsetTop = Math.round(vv.offsetTop);
+      const winH = window.innerHeight;
+      if (vh > baseHeight || Math.abs(winH - baseHeight) > 220) {
+        baseHeight = Math.max(winH, vh);
+      }
+      const keyboardLikelyOpen =
+        winH - vh > 80 || (baseHeight - vh > 120 && document.activeElement === composerInputRef.current);
+      const viewportShifted = Math.abs(offsetTop) > 1 || Math.abs(winH - vh) > 2;
+
+      const sc = messagesScrollRef.current;
+      const wasAtBottom = sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight < 96 : false;
+
+      if (keyboardLikelyOpen || viewportShifted) {
+        root.style.position = 'fixed';
+        root.style.left = '0px';
+        root.style.right = '0px';
+        root.style.top = `${Math.max(0, offsetTop)}px`;
+        root.style.height = `${vh}px`;
+        if (keyboardLikelyOpen) {
+          root.dataset.keyboardOpen = 'true';
+        } else {
+          delete root.dataset.keyboardOpen;
+        }
+      } else {
+        resetRootStyles();
+      }
+
+      if (sc && wasAtBottom) {
+        if (composerScrollRafRef.current !== null) {
+          window.cancelAnimationFrame(composerScrollRafRef.current);
+        }
+        composerScrollRafRef.current = window.requestAnimationFrame(() => {
+          composerScrollRafRef.current = null;
+          if (messagesScrollRef.current) {
+            messagesScrollRef.current.scrollTop = messagesScrollRef.current.scrollHeight;
+          }
+        });
+      }
+    };
+
+    const scheduleSync = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(syncViewport);
+    };
+
+    const onOrientationChange = () => {
+      baseHeight = window.innerHeight;
+      scheduleSync();
+    };
+
+    vv.addEventListener('resize', scheduleSync, { passive: true });
+    vv.addEventListener('scroll', scheduleSync, { passive: true });
+    window.addEventListener('resize', scheduleSync, { passive: true });
+    window.addEventListener('orientationchange', onOrientationChange, { passive: true });
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      vv.removeEventListener('resize', scheduleSync);
+      vv.removeEventListener('scroll', scheduleSync);
+      window.removeEventListener('resize', scheduleSync);
+      window.removeEventListener('orientationchange', onOrientationChange);
+      resetRootStyles();
+    };
+  }, []);
 
   useLayoutEffect(() => {
     adjustComposerHeight();
@@ -3292,6 +3414,10 @@ export function ChatWorkspace({
   // bring a focused box above the keyboard by themselves after a TAP on it, so once the keyboard is
   // up, scroll the composer into the visible area (same result as tapping the message box).
   const keepComposerAboveKeyboard = useCallback(() => {
+    if (composerRevealCleanupRef.current) {
+      composerRevealCleanupRef.current();
+      composerRevealCleanupRef.current = null;
+    }
     const vv = window.visualViewport;
     const input = composerInputRef.current;
     if (!vv || !input) return;
@@ -3299,9 +3425,13 @@ export function ChatWorkspace({
     let stopped = false;
     const timers: number[] = [];
     const stop = () => {
+      if (stopped) return;
       stopped = true;
       vv.removeEventListener('resize', reveal);
       timers.forEach((t) => window.clearTimeout(t));
+      if (composerRevealCleanupRef.current === stop) {
+        composerRevealCleanupRef.current = null;
+      }
     };
     function reveal() {
       if (stopped) return;
@@ -3309,9 +3439,11 @@ export function ChatWorkspace({
         stop();
         return;
       }
+      // If the root container is already fixed to the visualViewport, avoid scrollIntoView jumps.
+      if (chatRootRef.current?.style.position === 'fixed') return;
       const r = bar.getBoundingClientRect();
       const visibleBottom = vv!.offsetTop + vv!.height;
-      if (r.bottom > visibleBottom + 2) {
+      if (r.bottom > visibleBottom + 4) {
         try {
           bar.scrollIntoView({ block: 'end', inline: 'nearest' });
         } catch {
@@ -3319,31 +3451,70 @@ export function ChatWorkspace({
         }
       }
     }
+    composerRevealCleanupRef.current = stop;
     vv.addEventListener('resize', reveal);
     [150, 400, 750, 1200].forEach((ms) => timers.push(window.setTimeout(reveal, ms)));
     timers.push(window.setTimeout(stop, 1800));
   }, []);
 
-  const handleReplyToMessage = useCallback((m: EncryptedMessage) => {
-    setEditingMsg(null);
-    setReplyTo(m);
-    // Focus synchronously (still inside the user gesture) so mobile keyboards open like WhatsApp/Telegram.
-    const input = composerInputRef.current;
-    if (input) {
+  const focusComposerAtEnd = useCallback(
+    (expectedLength?: number) => {
+      const input = composerInputRef.current;
+      if (!input) return;
+      // Focus synchronously (still inside the user gesture) so mobile keyboards open like WhatsApp/Telegram.
       try {
         input.focus({ preventScroll: true });
       } catch {
         input.focus();
       }
-      try {
-        const len = input.value.length;
-        input.setSelectionRange(len, len);
-      } catch {
-        // Ignore inputs that don't support selection ranges
+      const setCaret = (len: number) => {
+        try {
+          input.setSelectionRange(len, len);
+        } catch {
+          // Ignore inputs that don't support selection ranges
+        }
+      };
+      setCaret(expectedLength ?? input.value.length);
+      if (expectedLength !== undefined) {
+        window.requestAnimationFrame(() => {
+          const el = composerInputRef.current;
+          if (!el || document.activeElement !== el) return;
+          const len = el.value.length;
+          try {
+            el.setSelectionRange(len, len);
+          } catch {
+            // Ignore inputs that don't support selection ranges
+          }
+          adjustComposerHeight(el);
+        });
       }
       keepComposerAboveKeyboard();
-    }
-  }, [keepComposerAboveKeyboard]);
+    },
+    [adjustComposerHeight, keepComposerAboveKeyboard]
+  );
+
+  const handleReplyToMessage = useCallback(
+    (m: EncryptedMessage) => {
+      if (editingMsgRef.current) {
+        setEditingMsg(null);
+        setComposerText('');
+      }
+      setReplyTo(m);
+      focusComposerAtEnd();
+    },
+    [focusComposerAtEnd]
+  );
+
+  const handleEditMessage = useCallback(
+    (m: EncryptedMessage) => {
+      const nextText = m.plaintext || '';
+      setReplyTo(null);
+      setEditingMsg(m);
+      setComposerText(nextText);
+      focusComposerAtEnd(nextText.length);
+    },
+    [focusComposerAtEnd]
+  );
 
   const handleJumpToMessage = useCallback(
     (messageId: string) => {
@@ -3898,13 +4069,15 @@ export function ChatWorkspace({
 
     // Handle editing an existing message
     if (editingMsg) {
+      const editConvId = activeConversation.id;
+      const editMsgId = editingMsg.id;
       try {
         const { ciphertext, iv } = await encryptTextForPeer(
           trimmed,
           activeSendKeys.priv,
           peerPubKey
         );
-        const res = await apiRequest<{ editedAt: string }>(`/messages/${editingMsg.id}`, {
+        const res = await apiRequest<{ editedAt: string }>(`/messages/${editMsgId}`, {
           method: 'PATCH',
           body: JSON.stringify({
             ciphertext,
@@ -3913,22 +4086,37 @@ export function ChatWorkspace({
             recoveryPlaintext: trimmed,
           }),
         });
-        purgeDecryptedMessageCache(editingMsg.id);
+        purgeDecryptedMessageCache(editMsgId);
         setCachedDecryptedMessage(
-          buildMessageDecryptCacheKey(editingMsg.id, res.editedAt, ciphertext, iv),
+          buildMessageDecryptCacheKey(editMsgId, res.editedAt, ciphertext, iv),
           { plaintext: trimmed }
         );
-        setMessages((prev) => {
-          const next = prev.map((m) =>
-            m.id === editingMsg.id
-              ? { ...m, ciphertext, iv, plaintext: trimmed, editedAt: res.editedAt }
-              : m
+        const cachedForConv = messagesCacheRef.current.get(editConvId);
+        if (cachedForConv) {
+          messagesCacheRef.current.set(
+            editConvId,
+            cachedForConv.map((m) =>
+              m.id === editMsgId
+                ? { ...m, ciphertext, iv, plaintext: trimmed, editedAt: res.editedAt }
+                : m
+            )
           );
-          messagesCacheRef.current.set(activeConversation.id, next);
-          return next;
-        });
-        setEditingMsg(null);
-        setComposerText('');
+        }
+        if (activeConvIdRef.current === editConvId) {
+          setMessages((prev) => {
+            const next = prev.map((m) =>
+              m.id === editMsgId
+                ? { ...m, ciphertext, iv, plaintext: trimmed, editedAt: res.editedAt }
+                : m
+            );
+            messagesCacheRef.current.set(editConvId, next);
+            return next;
+          });
+          if (editingMsgRef.current?.id === editMsgId) {
+            setEditingMsg(null);
+            setComposerText('');
+          }
+        }
         loadConversations();
         showToast('Message updated.', 'success');
       } catch (err) {
@@ -5293,7 +5481,10 @@ export function ChatWorkspace({
   };
 
   return (
-    <div className="h-[100dvh] w-full flex bg-white dark:bg-black overflow-hidden overscroll-x-none">
+    <div
+      ref={chatRootRef}
+      className="h-[100dvh] w-full flex bg-white dark:bg-black overflow-hidden overscroll-x-none"
+    >
       {/* ==================================================================== */}
       {/* LEFT SIDEBAR (iOS 26 Liquid Glass Shell)                             */}
       {/* ==================================================================== */}
@@ -7075,11 +7266,7 @@ export function ChatWorkspace({
                       onForward={handleOpenForward}
                       onJumpToMessage={handleJumpToMessage}
                       onOpenMedia={handleOpenMedia}
-                      onEdit={(m) => {
-                        setReplyTo(null);
-                        setEditingMsg(m);
-                        setComposerText(m.plaintext || '');
-                      }}
+                      onEdit={handleEditMessage}
                       onRetry={handleRetryMessage}
                       onReact={handleReactMessage}
                       onDeleteForMe={(m) => {
@@ -7176,7 +7363,7 @@ export function ChatWorkspace({
             {/* Composer Area (floating layer at the bottom of the stage) */}
             <div ref={chatBottomLayerRef} className="p2p-float-layer absolute inset-x-0 bottom-0 z-20">
             {activeConversation.isBlocked ? (
-              <div className="p2p-float-pass bg-transparent px-2.5 sm:px-3 pt-1 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
+              <div className="p2p-blocked-bar p2p-float-pass bg-transparent px-2.5 sm:px-3 pt-1 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
                 <div className="px-4 py-3 rounded-2xl ios-glass-pill flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
                     <ShieldAlert className="w-4 h-4 text-red-500 shrink-0" />
@@ -7221,14 +7408,23 @@ export function ChatWorkspace({
                         if (input && typeof input.selectionStart === 'number' && typeof input.selectionEnd === 'number') {
                           const start = input.selectionStart;
                           const end = input.selectionEnd;
-                          setComposerText((prev) => prev.slice(0, start) + em + prev.slice(end));
+                          const nextVal = composerText.slice(0, start) + em + composerText.slice(end);
+                          handleTypingChange(nextVal);
                           window.requestAnimationFrame(() => {
-                            input.focus();
-                            const caret = start + em.length;
-                            input.setSelectionRange(caret, caret);
+                            try {
+                              input.focus({ preventScroll: true });
+                            } catch {
+                              input.focus();
+                            }
+                            try {
+                              const caret = start + em.length;
+                              input.setSelectionRange(caret, caret);
+                            } catch {
+                              // Ignore inputs that don't support selection ranges
+                            }
                           });
                         } else {
-                          setComposerText((prev) => prev + em);
+                          handleTypingChange(composerText + em);
                         }
                       }}
                       onClose={() => setEmojiOpen(false)}
@@ -7275,88 +7471,113 @@ export function ChatWorkspace({
                 )}
 
                 {/* Reply / Edit / Pending File / Resumable Chunked Upload Banners */}
-                {(replyTo || editingMsg || pendingFile) && (
-                  <div className="mb-2 space-y-1.5">
-                    {replyTo && (
-                      <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-xs">
-                        <div className="min-w-0">
-                          <span className="font-semibold text-[#00A884]">Replying to message</span>
-                          <p className="text-slate-600 dark:text-slate-300 truncate">
-                            {replyTo.deletedForEveryone
-                              ? 'This message was deleted'
-                              : replyTo.attachment?.decryptedMeta?.sticker
-                                ? 'Sticker'
-                              : replyTo.attachment
-                                ? replyTo.attachment.decryptedMeta?.fileName || 'Attachment'
-                                : <RichEmojiText text={stickerAwareText(replyTo.plaintext) || 'Message'} size="sm" plainLinks />}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setReplyTo(null)}
-                          className="p-1 text-slate-400 hover:text-slate-600"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </div>
-                    )}
-
-                    {editingMsg && (
-                      <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-white dark:bg-[#111B21] border border-emerald-300 dark:border-emerald-700 text-xs">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Edit3 className="w-3.5 h-3.5 text-[#00A884] shrink-0" />
-                          <span className="font-semibold text-[#00A884]">Editing message</span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingMsg(null);
-                            setComposerText('');
-                          }}
-                          className="p-1 text-slate-400 hover:text-slate-600"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </div>
-                    )}
-
-                    {pendingFile && (
-                      <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-xs">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <FileText className="w-4 h-4 text-[#00A884] shrink-0" />
-                          <div className="min-w-0">
-                            <p className="font-semibold text-slate-900 dark:text-white truncate">
-                              {pendingFile.name}
-                              {pendingExtraFiles.length > 0 && (
-                                <span className="ml-1 font-medium text-[#008069] dark:text-emerald-300">
-                                  +{pendingExtraFiles.length} more
-                                </span>
-                              )}
-                            </p>
-                            <p className="text-slate-500 font-mono">
-                              {formatFileSize(
-                                pendingFile.size + pendingExtraFiles.reduce((sum, f) => sum + f.size, 0)
-                              )}{' '}
-                              · Ready for chunked E2EE upload ({effectiveTierLabel})
-                            </p>
+                <AnimatePresence initial={false}>
+                  {(replyTo || editingMsg || pendingFile) && (
+                    <motion.div
+                      key="composer-banners"
+                      initial={{ opacity: 0, height: 0 }}
+                      animate={{ opacity: 1, height: 'auto' }}
+                      exit={{ opacity: 0, height: 0 }}
+                      transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                      className="overflow-hidden"
+                    >
+                      <div className="mb-2 space-y-1.5">
+                        {replyTo && (
+                          <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-xs">
+                            <div className="min-w-0">
+                              <span className="font-semibold text-[#00A884]">Replying to message</span>
+                              <p className="text-slate-600 dark:text-slate-300 truncate">
+                                {replyTo.deletedForEveryone
+                                  ? 'This message was deleted'
+                                  : replyTo.attachment?.decryptedMeta?.sticker
+                                    ? 'Sticker'
+                                  : replyTo.attachment
+                                    ? replyTo.attachment.decryptedMeta?.fileName || 'Attachment'
+                                    : <RichEmojiText text={stickerAwareText(replyTo.plaintext) || 'Message'} size="sm" plainLinks />}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label="Cancel reply"
+                              onPointerDown={(e) => e.preventDefault()}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => setReplyTo(null)}
+                              className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 shrink-0"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
                           </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPendingFile(null);
-                            setPendingExtraFiles([]);
-                          }}
-                          aria-label="Remove attachment"
-                          className="p-1 text-slate-400 hover:text-slate-600"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </div>
-                    )}
+                        )}
 
-                  </div>
-                )}
+                        {editingMsg && (
+                          <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-white dark:bg-[#111B21] border border-emerald-300 dark:border-emerald-700 text-xs">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Edit3 className="w-3.5 h-3.5 text-[#00A884] shrink-0" />
+                              <div className="min-w-0">
+                                <span className="font-semibold text-[#00A884]">Editing message</span>
+                                {editingMsg.plaintext && (
+                                  <p className="text-slate-500 dark:text-slate-400 truncate">
+                                    {stickerAwareText(editingMsg.plaintext)}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label="Cancel edit"
+                              onPointerDown={(e) => e.preventDefault()}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => {
+                                setEditingMsg(null);
+                                setComposerText('');
+                                setMentionQ(null);
+                                setCmdItems([]);
+                              }}
+                              className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 shrink-0"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
+
+                        {pendingFile && (
+                          <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-xs">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <FileText className="w-4 h-4 text-[#00A884] shrink-0" />
+                              <div className="min-w-0">
+                                <p className="font-semibold text-slate-900 dark:text-white truncate">
+                                  {pendingFile.name}
+                                  {pendingExtraFiles.length > 0 && (
+                                    <span className="ml-1 font-medium text-[#008069] dark:text-emerald-300">
+                                      +{pendingExtraFiles.length} more
+                                    </span>
+                                  )}
+                                </p>
+                                <p className="text-slate-500 font-mono">
+                                  {formatFileSize(
+                                    pendingFile.size + pendingExtraFiles.reduce((sum, f) => sum + f.size, 0)
+                                  )}{' '}
+                                  · Ready for chunked E2EE upload ({effectiveTierLabel})
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPendingFile(null);
+                                setPendingExtraFiles([]);
+                              }}
+                              aria-label="Remove attachment"
+                              className="p-1 text-slate-400 hover:text-slate-600"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
 
                 {platformStatus?.messagingEnabled === false ? (
                   <div className="py-2 px-3 rounded-full ios-glass-pill text-xs text-amber-800 dark:text-amber-300 text-center">
@@ -7408,8 +7629,10 @@ export function ChatWorkspace({
                           setMentionQ(null);
                           setCmdItems([]);
                         }}
-                        onFocus={(e) => updateCommandQuery(e.currentTarget)}
-                        onInput={(e) => adjustComposerHeight(e.currentTarget)}
+                        onFocus={(e) => {
+                          updateCommandQuery(e.currentTarget);
+                          keepComposerAboveKeyboard();
+                        }}
                         onKeyDown={(e) => {
                           if (activeIsMiko && cmdItems.length > 0 && !e.nativeEvent.isComposing) {
                             if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -7452,6 +7675,26 @@ export function ChatWorkspace({
                               return;
                             }
                           }
+                          if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                            if (emojiOpen) {
+                              e.preventDefault();
+                              setEmojiOpen(false);
+                              return;
+                            }
+                            if (editingMsg) {
+                              e.preventDefault();
+                              setEditingMsg(null);
+                              setComposerText('');
+                              setMentionQ(null);
+                              setCmdItems([]);
+                              return;
+                            }
+                            if (replyTo) {
+                              e.preventDefault();
+                              setReplyTo(null);
+                              return;
+                            }
+                          }
                           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                             const isCoarsePointer =
                               typeof window !== 'undefined' &&
@@ -7469,7 +7712,7 @@ export function ChatWorkspace({
                               ? 'Write a note or saved message...'
                               : 'Message'
                         }
-                        className="flex-1 min-w-0 w-full bg-transparent text-[16px] md:text-sm leading-[22px] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none resize-none py-[5px] min-h-[32px] max-h-[176px] box-border break-words whitespace-pre-wrap p2p-scroll"
+                        className="flex-1 min-w-0 w-full bg-transparent text-[16px] md:text-sm leading-[22px] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none resize-none py-[5px] min-h-[32px] max-h-[142px] box-border break-words whitespace-pre-wrap p2p-scroll"
                       />
                       {activeIsMiko && !composerText && (
                         // Round 43: Telegram's "/" button in bot chats - opens Miko's command list.
@@ -7496,6 +7739,8 @@ export function ChatWorkspace({
                       )}
                       <button
                         type="button"
+                        onPointerDown={(e) => e.preventDefault()}
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={() => setEmojiOpen((v) => !v)}
                         aria-label="Toggle emoji picker"
                         className="w-8 h-8 mb-[1px] rounded-full text-slate-500 dark:text-zinc-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.1] flex items-center justify-center shrink-0"
@@ -7507,7 +7752,9 @@ export function ChatWorkspace({
                     <button
                       type="submit"
                       disabled={!composerText.trim() && !pendingFile}
-                      aria-label="Send message"
+                      onPointerDown={(e) => e.preventDefault()}
+                      onMouseDown={(e) => e.preventDefault()}
+                      aria-label={editingMsg ? 'Save edited message' : 'Send message'}
                       className="w-10 h-10 rounded-full bg-[#21C063] hover:bg-[#1bb059] disabled:opacity-45 disabled:cursor-not-allowed text-white flex items-center justify-center shrink-0 shadow-sm active:scale-92 transition-all"
                     >
                       {editingMsg ? (
