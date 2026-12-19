@@ -165,7 +165,14 @@ export class ContinuousScroller extends HTMLElement {
       #container {
         position: absolute; inset: 0; overflow-x: hidden; overflow-y: auto;
         overscroll-behavior: contain; -webkit-overflow-scrolling: touch; overflow-anchor: none;
-        scrollbar-width: thin;
+        -ms-overflow-style: none;
+        scrollbar-width: none;
+      }
+      #container::-webkit-scrollbar {
+        display: none;
+        width: 0;
+        height: 0;
+        background: transparent;
       }
       #content { position: relative; width: 100%; box-sizing: border-box; }
       .slot { position: relative; width: 100%; overflow: hidden; contain: layout paint; }
