@@ -582,6 +582,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
     };
 
     const selTimers = new WeakMap<Document, number>();
+    const touchSelectCleanups: Array<() => void> = [];
     const checkSelection = (doc: Document) => {
       if (ownSel) return; // R50: iOS uses our own selection (touchSelect.ts)
       const prev = selTimers.get(doc);
@@ -709,24 +710,26 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           // R50: no system callout on pictures; on iOS no system selection menu at all (own selection)
           injectSelectionCss(doc, ownSel);
           if (ownSel) {
-            attachTouchSelect(doc, {
-              onSelect: (d, _range, a, b, final) => {
-                if (!ownSegRef.current) ownSelCfiRef.current = locRef.current ? pageKey(locRef.current) : null;
-                ownSegRef.current = { doc: d, a, b };
-                if (final) showOwnMenu();
-                else {
-                  setMenuHidden(true);
-                  drawOwnSel();
-                }
-              },
-              onPicture: (d, el) => void openPicture(d, el),
-              hasSelection: () => !!ownSegRef.current,
-              onClear: () => {
-                clearOwnSel();
-                selRangeRef.current = null;
-                setSel(null);
-              },
-            });
+            touchSelectCleanups.push(
+              attachTouchSelect(doc, {
+                onSelect: (d, _range, a, b, final) => {
+                  if (!ownSegRef.current) ownSelCfiRef.current = locRef.current ? pageKey(locRef.current) : null;
+                  ownSegRef.current = { doc: d, a, b };
+                  if (final) showOwnMenu();
+                  else {
+                    setMenuHidden(true);
+                    drawOwnSel();
+                  }
+                },
+                onPicture: (d, el) => void openPicture(d, el),
+                hasSelection: () => !!ownSegRef.current,
+                onClear: () => {
+                  clearOwnSel();
+                  selRangeRef.current = null;
+                  setSel(null);
+                },
+              })
+            );
           }
           let lastPointer = '';
           doc.addEventListener('pointerdown', (ev: PointerEvent) => (lastPointer = ev.pointerType), true);
@@ -900,6 +903,14 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
 
     return () => {
       cancelled = true;
+      for (const cleanup of touchSelectCleanups) {
+        try {
+          cleanup();
+        } catch {
+          // ignore closed iframe document
+        }
+      }
+      touchSelectCleanups.length = 0;
       window.removeEventListener('keydown', onKey);
       host?.removeEventListener('wheel', onWheel);
       document.removeEventListener('visibilitychange', onVis);

@@ -75,7 +75,16 @@ export async function pictureUrl(el: Element): Promise<{ url: string; revoke: bo
       const raw =
         (el as SVGImageElement).href?.baseVal || el.getAttribute('href') || el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '';
       if (!raw) return null;
-      return { url: new URL(raw, el.ownerDocument.baseURI).href, revoke: false };
+      const resolved = new URL(raw, el.ownerDocument.baseURI);
+      if (
+        resolved.protocol !== 'http:' &&
+        resolved.protocol !== 'https:' &&
+        resolved.protocol !== 'blob:' &&
+        !(resolved.protocol === 'data:' && resolved.href.toLowerCase().startsWith('data:image/'))
+      ) {
+        return null;
+      }
+      return { url: resolved.href, revoke: false };
     }
     if (tag === 'canvas') {
       const blob = await new Promise<Blob | null>((r) => (el as HTMLCanvasElement).toBlob(r));
@@ -194,7 +203,9 @@ export function segRange(doc: Document, a: Seg, b: Seg): Range {
 export function compareSeg(a: Seg, b: Seg): number {
   if (a.node === b.node) return a.start - b.start;
   const pos = a.node.compareDocumentPosition(b.node);
-  return pos & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+  if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+  if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+  return 0;
 }
 
 export type { Seg };
@@ -313,20 +324,27 @@ export function attachTouchSelect(doc: Document, hooks: TouchSelectHooks): () =>
     }
   };
 
+  const onCancel = () => {
+    cancel();
+    active = false;
+    anchor = null;
+    focus = null;
+  };
+
   const onMenu = (e: Event) => e.preventDefault();
 
   doc.addEventListener('touchstart', onStart, { capture: true, passive: true });
   doc.addEventListener('touchmove', onMove, { capture: true, passive: false });
   doc.addEventListener('touchend', onEnd, { capture: true });
-  doc.addEventListener('touchcancel', cancel, { capture: true });
+  doc.addEventListener('touchcancel', onCancel, { capture: true });
   doc.addEventListener('click', onClick, { capture: true });
   doc.addEventListener('contextmenu', onMenu, { capture: true });
   return () => {
-    cancel();
+    onCancel();
     doc.removeEventListener('touchstart', onStart, { capture: true });
     doc.removeEventListener('touchmove', onMove, { capture: true });
     doc.removeEventListener('touchend', onEnd, { capture: true });
-    doc.removeEventListener('touchcancel', cancel, { capture: true });
+    doc.removeEventListener('touchcancel', onCancel, { capture: true });
     doc.removeEventListener('click', onClick, { capture: true });
     doc.removeEventListener('contextmenu', onMenu, { capture: true });
   };

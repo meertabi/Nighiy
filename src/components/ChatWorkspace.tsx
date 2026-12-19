@@ -457,6 +457,8 @@ export function ChatWorkspace({
   const [openingSavedChat, setOpeningSavedChat] = useState(false);
 
   const [composerText, setComposerText] = useState('');
+  const composerTextRef = useRef('');
+  composerTextRef.current = composerText;
   // Round 41: @mention picker (groups)
   const [mentionQ, setMentionQ] = useState<MentionQuery | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
@@ -479,8 +481,10 @@ export function ChatWorkspace({
   // R49: on phones the emoji panel takes the keyboard's place (Telegram style) instead of floating above it
   const [emojiDocked, setEmojiDocked] = useState(false);
   const [emojiDockH, setEmojiDockH] = useState(300);
+  const [kbInset, setKbInset] = useState(0);
   const kbHeightRef = useRef<number>(readKeyboardHeight());
   const dockCaretRef = useRef<number | null>(null);
+  const isAtBottomRef = useRef(true);
   // Round 39: stickers (built-in animated packs + own stickers made from photos)
   const [stickerMakerOpen, setStickerMakerOpen] = useState(false);
   const [stickerRefreshKey, setStickerRefreshKey] = useState(0);
@@ -2563,7 +2567,7 @@ export function ChatWorkspace({
       const b = Math.round(bottom.getBoundingClientRect().height);
       if (t === lastTop && b === lastBottom) return;
       const sc = messagesScrollRef.current;
-      const wasAtBottom = sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight < 72 : false;
+      const wasAtBottom = isAtBottomRef.current || (sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight < 96 : false);
       lastTop = t;
       lastBottom = b;
       stage.style.setProperty('--p2p-chat-top', `${t}px`);
@@ -2578,6 +2582,19 @@ export function ChatWorkspace({
     return () => ro.disconnect();
   }, [activeConversation?.id, activeConversation?.isBlocked]);
 
+  // Track whether the user is currently scrolled to the bottom so multi-frame keyboard / banner
+  // animations keep the latest messages pinned above the composer without jumping scrolled-up readers.
+  useEffect(() => {
+    const sc = messagesScrollRef.current;
+    if (!sc) return;
+    const onScroll = () => {
+      isAtBottomRef.current = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 96;
+    };
+    onScroll();
+    sc.addEventListener('scroll', onScroll, { passive: true });
+    return () => sc.removeEventListener('scroll', onScroll);
+  }, [activeConversation?.id]);
+
   // Keep the composer glued directly above the mobile software keyboard (iOS Safari, PWA, Android WebView)
   // using visualViewport, with zero gap/jump and keeping the message list pinned to bottom when at bottom.
   useEffect(() => {
@@ -2586,6 +2603,7 @@ export function ChatWorkspace({
     if (!root || !vv) return;
     let rafId = 0;
     let baseHeight = Math.max(window.innerHeight, Math.round(vv.height));
+    let lastKbInset = 0;
 
     const resetRootStyles = () => {
       root.style.position = '';
@@ -2594,6 +2612,10 @@ export function ChatWorkspace({
       root.style.right = '';
       root.style.height = '';
       delete root.dataset.keyboardOpen;
+      if (lastKbInset !== 0) {
+        lastKbInset = 0;
+        setKbInset(0);
+      }
     };
 
     const syncViewport = () => {
@@ -2611,9 +2633,14 @@ export function ChatWorkspace({
       const keyboardLikelyOpen =
         winH - vh > 80 || (baseHeight - vh > 120 && document.activeElement === composerInputRef.current);
       const viewportShifted = Math.abs(offsetTop) > 1 || Math.abs(winH - vh) > 2;
+      const nextKbInset = keyboardLikelyOpen ? Math.max(0, winH - vh) : 0;
+      if (Math.abs(nextKbInset - lastKbInset) > 2) {
+        lastKbInset = nextKbInset;
+        setKbInset(nextKbInset);
+      }
 
       const sc = messagesScrollRef.current;
-      const wasAtBottom = sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight < 96 : false;
+      const wasAtBottom = isAtBottomRef.current || (sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight < 96 : false);
 
       if (keyboardLikelyOpen || viewportShifted) {
         root.style.position = 'fixed';
@@ -2638,6 +2665,7 @@ export function ChatWorkspace({
           composerScrollRafRef.current = null;
           if (messagesScrollRef.current) {
             messagesScrollRef.current.scrollTop = messagesScrollRef.current.scrollHeight;
+            isAtBottomRef.current = true;
           }
         });
       }
@@ -2660,6 +2688,10 @@ export function ChatWorkspace({
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (composerScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(composerScrollRafRef.current);
+        composerScrollRafRef.current = null;
+      }
       vv.removeEventListener('resize', scheduleSync);
       vv.removeEventListener('scroll', scheduleSync);
       window.removeEventListener('resize', scheduleSync);
@@ -2753,6 +2785,7 @@ export function ChatWorkspace({
   };
 
   const handleTypingChange = (val: string) => {
+    composerTextRef.current = val;
     setComposerText(val);
     if (
       !activeConversationId ||
@@ -3579,23 +3612,31 @@ export function ChatWorkspace({
     (m: EncryptedMessage) => {
       if (editingMsgRef.current) {
         setEditingMsg(null);
+        composerTextRef.current = '';
         setComposerText('');
+        setMentionQ(null);
+        setCmdItems([]);
       }
+      if (emojiOpen && emojiDocked) setEmojiOpen(false);
       setReplyTo(m);
       focusComposerAtEnd();
     },
-    [focusComposerAtEnd]
+    [emojiDocked, emojiOpen, focusComposerAtEnd]
   );
 
   const handleEditMessage = useCallback(
     (m: EncryptedMessage) => {
       const nextText = m.plaintext || '';
+      if (emojiOpen && emojiDocked) setEmojiOpen(false);
       setReplyTo(null);
       setEditingMsg(m);
+      composerTextRef.current = nextText;
       setComposerText(nextText);
+      setMentionQ(null);
+      setCmdItems([]);
       focusComposerAtEnd(nextText.length);
     },
-    [focusComposerAtEnd]
+    [emojiDocked, emojiOpen, focusComposerAtEnd]
   );
 
   const handleJumpToMessage = useCallback(
@@ -4196,7 +4237,10 @@ export function ChatWorkspace({
           });
           if (editingMsgRef.current?.id === editMsgId) {
             setEditingMsg(null);
+            composerTextRef.current = '';
             setComposerText('');
+            setMentionQ(null);
+            setCmdItems([]);
           }
         }
         loadConversations();
@@ -4212,10 +4256,14 @@ export function ChatWorkspace({
     const replyId = replyTo?.id || null;
     const clientId = crypto.randomUUID();
     composerConsumedRef.current = true;
+    isAtBottomRef.current = true;
     // The bubble is about to show, so the same text may be sent again on purpose from now on.
     sendLockRef.current = null;
+    composerTextRef.current = '';
     setComposerText('');
     setReplyTo(null);
+    setMentionQ(null);
+    setCmdItems([]);
     setEmojiOpen(false);
     if (!activeConversation.isSelfChat) {
       if (typingTimeoutRef.current) {
@@ -7490,10 +7538,11 @@ export function ChatWorkspace({
                     <EmojiPicker
                       onSelect={(em) => {
                         const input = composerInputRef.current;
+                        const curVal = input?.value ?? composerTextRef.current;
                         if (input && typeof input.selectionStart === 'number' && typeof input.selectionEnd === 'number') {
                           const start = input.selectionStart;
                           const end = input.selectionEnd;
-                          const nextVal = composerText.slice(0, start) + em + composerText.slice(end);
+                          const nextVal = curVal.slice(0, start) + em + curVal.slice(end);
                           handleTypingChange(nextVal);
                           window.requestAnimationFrame(() => {
                             try {
@@ -7509,7 +7558,7 @@ export function ChatWorkspace({
                             }
                           });
                         } else {
-                          handleTypingChange(composerText + em);
+                          handleTypingChange(curVal + em);
                         }
                       }}
                       onClose={() => setEmojiOpen(false)}
@@ -7810,12 +7859,23 @@ export function ChatWorkspace({
                             const input = composerInputRef.current;
                             handleTypingChange('/');
                             setEmojiOpen(false);
-                            window.requestAnimationFrame(() => {
-                              if (!input) return;
-                              input.focus();
-                              input.setSelectionRange(1, 1);
-                              updateCommandQuery(input);
-                            });
+                            if (input) {
+                              // Focus synchronously inside the tap gesture so mobile keyboards open reliably
+                              try {
+                                input.focus({ preventScroll: true });
+                              } catch {
+                                input.focus();
+                              }
+                              window.requestAnimationFrame(() => {
+                                if (!composerInputRef.current) return;
+                                try {
+                                  composerInputRef.current.setSelectionRange(1, 1);
+                                } catch {
+                                  // ignore
+                                }
+                                updateCommandQuery(composerInputRef.current);
+                              });
+                            }
                           }}
                           aria-label="Miko commands"
                           title="Commands"
@@ -7858,15 +7918,20 @@ export function ChatWorkspace({
                 )}
               </div>
               {emojiOpen && emojiDocked && (
-                <div data-emoji-dock="true" className="relative z-30" style={{ height: emojiDockH }}>
+                <div
+                  data-emoji-dock="true"
+                  className="relative z-30 overflow-hidden"
+                  style={{ height: Math.max(0, emojiDockH - kbInset) }}
+                >
                   <EmojiPicker
                     variant="dock"
                     onSelect={(em) => {
-                      // the keyboard stays closed: insert where the caret was
-                      const len = composerText.length;
+                      // the keyboard stays closed: insert where the caret was (read ref so rapid taps never clobber)
+                      const curVal = composerTextRef.current;
+                      const len = curVal.length;
                       const pos = Math.min(Math.max(dockCaretRef.current ?? len, 0), len);
                       dockCaretRef.current = pos + em.length;
-                      handleTypingChange(composerText.slice(0, pos) + em + composerText.slice(pos));
+                      handleTypingChange(curVal.slice(0, pos) + em + curVal.slice(pos));
                     }}
                     onClose={() => setEmojiOpen(false)}
                     stickers={

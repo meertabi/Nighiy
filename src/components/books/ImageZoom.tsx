@@ -29,36 +29,10 @@ export default function ImageZoom({ pic, bg, fg, onClose }: { pic: ZoomPicture; 
   const z = useRef({ s: 1, x: 0, y: 0 });
   const [zoomed, setZoomed] = useState(false);
   const [closing, setClosing] = useState(false);
-
-  useBackHandler('books-image-zoom', true, () => close());
-
-  useEffect(() => {
-    const onResize = () => setView({ w: window.innerWidth, h: window.innerHeight });
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        close();
-      }
-    };
-    window.addEventListener('resize', onResize);
-    window.addEventListener('keydown', onKey, true);
-    return () => {
-      window.removeEventListener('resize', onResize);
-      window.removeEventListener('keydown', onKey, true);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // fitted size of the picture on screen (scale 1)
-  const pad = 16;
-  const fit = (() => {
-    if (!nat) return null;
-    const maxW = view.w - pad * 2;
-    const maxH = view.h - pad * 2;
-    // big pictures shrink to fit the screen; small ones grow (up to 3× their own size) to fill it
-    const k = Math.min(maxW / nat.w, maxH / nat.h, 3);
-    return { w: nat.w * k, h: nat.h * k };
-  })();
+  const closeTimerRef = useRef<number | null>(null);
+  const closingRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const paint = useCallback(
     (animate = false) => {
@@ -71,6 +45,53 @@ export default function ImageZoom({ pic, bg, fg, onClose }: { pic: ZoomPicture; 
     },
     []
   );
+
+  const close = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    setClosing(true);
+    z.current = { s: 1, x: 0, y: 0 };
+    paint(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      onCloseRef.current();
+    }, 200);
+  }, [paint]);
+
+  useBackHandler('books-image-zoom', true, close);
+
+  useEffect(() => {
+    const onResize = () => setView({ w: window.innerWidth, h: window.innerHeight });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        close();
+      }
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [close]);
+
+  // fitted size of the picture on screen (scale 1)
+  const pad = 16;
+  const fit = (() => {
+    if (!nat) return null;
+    const maxW = view.w - pad * 2;
+    const maxH = view.h - pad * 2;
+    // big pictures shrink to fit the screen; small ones grow (up to 3× their own size) to fill it
+    const k = Math.min(maxW / nat.w, maxH / nat.h, 3);
+    return { w: nat.w * k, h: nat.h * k };
+  })();
+
+
 
   // keep the zoomed picture from being dragged off screen
   const clamp = useCallback(() => {
@@ -117,7 +138,11 @@ export default function ImageZoom({ pic, bg, fg, onClose }: { pic: ZoomPicture; 
 
   const onPointerDown = (e: React.PointerEvent) => {
     if ((e.target as HTMLElement).closest('[data-zoom-close]')) return;
-    (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore synthetic/released pointers
+    }
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     moved.current = false;
     startGesture();
@@ -193,13 +218,7 @@ export default function ImageZoom({ pic, bg, fg, onClose }: { pic: ZoomPicture; 
     zoomAt(ns, e.clientX, e.clientY, false);
   };
 
-  const close = () => {
-    if (closing) return;
-    setClosing(true);
-    z.current = { s: 1, x: 0, y: 0 };
-    paint(true);
-    window.setTimeout(onClose, 200);
-  };
+
 
   // grow out of the picture's place on the page (Apple Books)
   const fromStyle = (() => {
