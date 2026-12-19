@@ -30,6 +30,7 @@ import {
 import type { LocalBook } from '../../lib/books/bookStore.ts';
 import { BookImportError } from '../../lib/books/bookSync.ts';
 import { isReadingPaused } from '../../lib/books/readingMode.ts';
+import { orderVolumes, seriesKey, volumeMap } from '../../lib/books/volumes.ts';
 import {
   type StoreBook,
   type StoreCatalog,
@@ -282,17 +283,20 @@ export function StoreHome({ store, onOpen }: { store: BookStoreApi; onOpen: (b: 
   const cats = catalog?.categories || [];
 
   const term = q.trim().toLowerCase();
+  // R50: volumes of one series always show in reading order (1, 2, 3 ...), whatever order they were uploaded in
+  const vmap = useMemo(() => volumeMap(books), [books]);
   const searchHits = useMemo(
     () =>
       term
-        ? books.filter((b) => `${b.title} ${b.subtitle} ${b.author} ${b.series}`.toLowerCase().includes(term))
+        ? orderVolumes(books.filter((b) => `${b.title} ${b.subtitle} ${b.author} ${b.series}`.toLowerCase().includes(term)), vmap)
         : [],
-    [books, term]
+    [books, term, vmap]
   );
   const featured = useMemo(() => books.filter((b) => b.featured).slice(0, 6), [books]);
-  const newest = useMemo(() => books.slice().sort((a, b) => b.addedAt - a.addedAt).slice(0, 20), [books]);
+  const newestAll = useMemo(() => orderVolumes(books.slice().sort((a, b) => b.addedAt - a.addedAt), vmap), [books, vmap]);
+  const newest = useMemo(() => newestAll.slice(0, 20), [newestAll]);
   const wantBooks = useMemo(() => store.want.map((id) => books.find((b) => b.id === id)).filter(Boolean) as StoreBook[], [books, store.want]);
-  const inCat = useCallback((id: string) => books.filter((b) => b.categoryIds.includes(id)), [books]);
+  const inCat = useCallback((id: string) => orderVolumes(books.filter((b) => b.categoryIds.includes(id)), vmap), [books, vmap]);
   const catName = cat === 'want' ? 'Want to Read' : cat === '__new' ? 'New & Trending' : cats.find((c) => c.id === cat)?.name || '';
   useEffect(() => {
     if (cat !== 'all' && cat !== 'want' && cat !== '__new' && catalog && !cats.some((c) => c.id === cat)) setCat('all');
@@ -399,7 +403,7 @@ export function StoreHome({ store, onOpen }: { store: BookStoreApi; onOpen: (b: 
       ) : cat !== 'all' ? (
         <section>
           <h2 className="text-[22px] font-bold mb-4 break-words whitespace-normal">{catName}</h2>
-          {grid(cat === 'want' ? wantBooks : cat === '__new' ? books.slice().sort((a, b) => b.addedAt - a.addedAt) : inCat(cat))}
+          {grid(cat === 'want' ? wantBooks : cat === '__new' ? newestAll : inCat(cat))}
         </section>
       ) : (
         books.length > 0 && (
@@ -516,31 +520,39 @@ export function StoreDetail({
     setMenu(false);
   }, [book.id]);
 
-  const moreSeries = useMemo(
-    () =>
-      book.series
-        ? all
-            .filter((b) => b.id !== book.id && b.series && b.series.toLowerCase() === book.series.toLowerCase())
-            .sort((a, b) => (a.seriesNo || 0) - (b.seriesNo || 0))
-        : [],
-    [all, book]
-  );
+  // R50: series + volume typed by the admin, or found in the title ("Vol. 3", "جلد 3" ...)
+  const vmap = useMemo(() => volumeMap(all), [all]);
+  const vol = vmap.get(book.id) || null;
+  const seriesName = book.series || (vol ? vol.series : '');
+  const volNo = book.seriesNo || (vol && Number.isFinite(vol.no) ? vol.no : null);
+  const moreSeries = useMemo(() => {
+    const k = vol ? seriesKey(vol.series) : '';
+    if (!k) return [];
+    return orderVolumes(
+      all.filter((b) => {
+        const v = vmap.get(b.id);
+        return !!v && seriesKey(v.series) === k;
+      }),
+      vmap
+    ).filter((b) => b.id !== book.id);
+  }, [all, book.id, vmap, vol]);
   const moreAuthor = useMemo(
     () =>
       book.author
-        ? all.filter((b) => b.id !== book.id && b.author.toLowerCase() === book.author.toLowerCase() && !moreSeries.includes(b))
+        ? orderVolumes(all.filter((b) => b.id !== book.id && b.author.toLowerCase() === book.author.toLowerCase() && !moreSeries.includes(b)), vmap)
         : [],
-    [all, book, moreSeries]
+    [all, book, moreSeries, vmap]
   );
   const firstCat = cats.find((c) => book.categoryIds.includes(c.id));
   const moreCat = useMemo(
     () =>
       firstCat
-        ? all
-            .filter((b) => b.id !== book.id && b.categoryIds.includes(firstCat.id) && !moreSeries.includes(b) && !moreAuthor.includes(b))
-            .slice(0, 20)
+        ? orderVolumes(
+            all.filter((b) => b.id !== book.id && b.categoryIds.includes(firstCat.id) && !moreSeries.includes(b) && !moreAuthor.includes(b)),
+            vmap
+          ).slice(0, 20)
         : [],
-    [all, book, firstCat, moreAuthor, moreSeries]
+    [all, book, firstCat, moreAuthor, moreSeries, vmap]
   );
 
   const primary = async () => {
@@ -624,10 +636,10 @@ export function StoreDetail({
             style={{ ['--pb-tint' as string]: book.tint || '#8e8e93' } as React.CSSProperties}
           >
             <StoreCover book={book} className="pb-store-hero-cover mx-auto" />
-            {book.series && (
-              <p className="pb-store-series mt-5">
-                {book.seriesNo ? `Book ${book.seriesNo}, ` : ''}
-                {book.series}
+            {seriesName && (moreSeries.length > 0 || book.series) && (
+              <p className="pb-store-series mt-5" data-store-volume={volNo ?? ''}>
+                {volNo ? `Book ${volNo}, ` : ''}
+                {seriesName}
               </p>
             )}
             <h2 className="pb-serif text-[24px] font-bold leading-tight mt-2 break-words">{book.title}</h2>
@@ -751,8 +763,8 @@ export function StoreDetail({
             </section>
 
             {moreSeries.length > 0 && (
-              <section>
-                <SectionHead title="More in This Series" sub={book.series} />
+              <section data-store-more-series="true">
+                <SectionHead title="More in This Series" sub={seriesName} />
                 <CoverRow list={moreSeries} store={store} onOpen={onOpenBook} />
               </section>
             )}

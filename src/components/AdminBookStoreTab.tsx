@@ -21,6 +21,7 @@ import { formatFileSize } from '../lib/validation.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 import type { CompressProgress, CompressResult } from '../lib/books/bookCompress.ts';
+import { detectVolumeInText, orderVolumes, volumeMap, type VolumeSource } from '../lib/books/volumes.ts';
 
 /**
  * Admin → Book Store. Books uploaded here appear in every user's P2P Books → Store tab.
@@ -90,6 +91,8 @@ interface FormState {
   optimized: CompressResult | null;
   useOptimized: boolean;
   optimizing: CompressProgress | null;
+  // R50: where the volume number came from (shown under the Volume field)
+  volSource: VolumeSource | null;
 }
 
 const BOOK_ACCEPT = '.epub,.pdf,.mobi,.azw3,.azw,.prc,.fb2,.fbz,.cbz,.txt';
@@ -119,6 +122,7 @@ function emptyForm(): FormState {
     optimized: null,
     useOptimized: true,
     optimizing: null,
+    volSource: null,
   };
 }
 
@@ -341,14 +345,23 @@ export function AdminBookStoreTab() {
   const cats = data?.categories || [];
   const catName = useMemo(() => new Map(cats.map((c) => [c.id, c.name])), [cats]);
 
+  // R50: the volumes of one series are listed together in order 1, 2, 3 ... (same order as the Store)
+  const vmap = useMemo(() => volumeMap(data?.books || []), [data]);
   const books = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return (data?.books || []).filter(
-      (b) =>
-        (filterCat === 'all' || (filterCat === 'none' ? b.categoryIds.length === 0 : b.categoryIds.includes(filterCat))) &&
-        (!q || `${b.title} ${b.author}`.toLowerCase().includes(q))
+    return orderVolumes(
+      (data?.books || []).filter(
+        (b) =>
+          (filterCat === 'all' || (filterCat === 'none' ? b.categoryIds.length === 0 : b.categoryIds.includes(filterCat))) &&
+          (!q || `${b.title} ${b.author} ${b.series}`.toLowerCase().includes(q))
+      ),
+      vmap
     );
-  }, [data, filterCat, query]);
+  }, [data, filterCat, query, vmap]);
+  const seriesNames = useMemo(
+    () => Array.from(new Set((data?.books || []).map((b) => b.series || vmap.get(b.id)?.series || '').filter(Boolean))).sort(),
+    [data, vmap]
+  );
 
   const compressJobRef = useRef(0);
   const formOpen = !!form;
@@ -364,6 +377,7 @@ export function AdminBookStoreTab() {
       return;
     }
     const job = ++compressJobRef.current;
+    const alive = () => compressJobRef.current === job;
     patch({ file, optimized: null, optimizing: null, useOptimized: true });
     setReading(true);
     let detectedFormat: string | null = null;
@@ -402,8 +416,22 @@ export function AdminBookStoreTab() {
           pages: fill(f.pages, info.pages ? String(info.pages) : ''),
           series: fill(f.series, info.series),
           seriesNo: fill(f.seriesNo, info.seriesNo ? String(info.seriesNo) : ''),
+          volSource: f.seriesNo.trim() ? f.volSource : info.seriesNo ? 'file' : null,
         };
       });
+      // R50: volume number from the book file (EPUB series data, FB2 sequence), the title or the file name
+      try {
+        const { detectVolumeForUpload } = await import('../lib/books/volumes.ts');
+        const vol = await detectVolumeForUpload(file, info.format, info.title, data?.books || []);
+        if (vol && alive()) {
+          setForm((f) => {
+            if (!f || f.file !== file || f.seriesNo.trim()) return f;
+            return { ...f, series: f.series.trim() ? f.series : vol.series, seriesNo: String(vol.no), volSource: vol.source };
+          });
+        }
+      } catch {
+        // detection is only a help: the admin can always type the volume
+      }
     } finally {
       setReading(false);
     }
@@ -758,6 +786,16 @@ export function AdminBookStoreTab() {
                     {b.title}
                   </p>
                   {b.author && <p className="text-xs text-slate-500 break-words">{b.author}</p>}
+                  {(() => {
+                    const v = vmap.get(b.id);
+                    if (!v || !Number.isFinite(v.no)) return null;
+                    return (
+                      <p className="text-[11px] font-semibold text-indigo-500 break-words" data-bookstore-row-volume={v.no}>
+                        Volume {v.no} · {v.series}
+                        {!b.seriesNo ? ' (from the title)' : ''}
+                      </p>
+                    );
+                  })()}
                   <p className="text-[11px] text-slate-400">
                     {b.format.toUpperCase()} · {formatFileSize(b.sizeBytes)} · {b.storage === 'b2' ? 'B2' : 'local'}
                     {b.hidden ? ' · hidden' : ''}
@@ -850,9 +888,48 @@ export function AdminBookStoreTab() {
                   <label><span className={labelCls}>Language</span><input className={inputCls} value={form.language} maxLength={40} placeholder="e.g. English" onChange={(e) => patch({ language: e.target.value })} /></label>
                   <label><span className={labelCls}>Released</span><input className={inputCls} value={form.published} maxLength={40} placeholder="e.g. 1895 or 2024-05-01" onChange={(e) => patch({ published: e.target.value })} /></label>
                   <label><span className={labelCls}>Pages</span><input className={inputCls} value={form.pages} inputMode="numeric" onChange={(e) => patch({ pages: e.target.value.replace(/[^\d]/g, '').slice(0, 6) })} /></label>
-                  <div className="grid grid-cols-[1fr_70px] gap-2">
-                    <label><span className={labelCls}>Series</span><input className={inputCls} value={form.series} maxLength={200} onChange={(e) => patch({ series: e.target.value })} /></label>
-                    <label><span className={labelCls}>No.</span><input className={inputCls} value={form.seriesNo} inputMode="decimal" onChange={(e) => patch({ seriesNo: e.target.value.replace(/[^\d.]/g, '').slice(0, 5) })} /></label>
+                  <div className="sm:col-span-2" data-bookstore-volume-box>
+                    <div className="grid grid-cols-[1fr_96px] gap-2">
+                      <label>
+                        <span className={labelCls}>Series / book name</span>
+                        <input className={inputCls} value={form.series} maxLength={200} list="bookstore-series-names" placeholder="e.g. One Piece" onChange={(e) => patch({ series: e.target.value })} data-bookstore-series />
+                      </label>
+                      <label>
+                        <span className={labelCls}>Volume</span>
+                        <input className={inputCls} value={form.seriesNo} inputMode="decimal" placeholder="1, 2, 3…" onChange={(e) => patch({ seriesNo: e.target.value.replace(/[^\d.]/g, '').slice(0, 5), volSource: 'admin' })} data-bookstore-volume />
+                      </label>
+                    </div>
+                    <datalist id="bookstore-series-names">
+                      {seriesNames.map((n) => (
+                        <option key={n} value={n} />
+                      ))}
+                    </datalist>
+                    {(() => {
+                      if (form.seriesNo.trim()) {
+                        const from = form.volSource === 'file' ? 'the book file' : form.volSource === 'title' ? 'the title' : form.volSource === 'filename' ? 'the file name' : '';
+                        return (
+                          <p className="mt-1 text-[11px] text-[#00A884]" data-bookstore-volume-hint={form.volSource || 'admin'}>
+                            {from ? `Volume ${form.seriesNo} found in ${from}. Change it if it is wrong.` : `Volume ${form.seriesNo}.`} The Store shows the volumes of “{form.series.trim() || form.title.trim() || 'this series'}” in order 1, 2, 3…
+                          </p>
+                        );
+                      }
+                      const guess = detectVolumeInText(form.title) || (form.file ? detectVolumeInText(form.file.name) : null);
+                      if (guess) {
+                        return (
+                          <p className="mt-1 text-[11px] text-slate-500 flex flex-wrap items-center gap-2" data-bookstore-volume-hint="suggest">
+                            <span>Looks like volume {guess.no} of “{guess.series}”.</span>
+                            <button type="button" className="px-2 py-0.5 rounded-md bg-[#00A884] text-white font-semibold" onClick={() => patch({ series: form.series.trim() ? form.series : guess.series, seriesNo: String(guess.no), volSource: 'title' })} data-bookstore-volume-use>
+                              Use
+                            </button>
+                          </p>
+                        );
+                      }
+                      return (
+                        <p className="mt-1 text-[11px] text-slate-500" data-bookstore-volume-hint="none">
+                          Part of a series with several volumes? Type the same series name for every volume and its number here — the Store shows them in order 1, 2, 3…, whatever order you upload them in.
+                        </p>
+                      );
+                    })()}
                   </div>
                   <label className="sm:col-span-2"><span className={labelCls}>Description</span><textarea className={`${inputCls} min-h-[120px]`} value={form.description} maxLength={8000} onChange={(e) => patch({ description: e.target.value })} data-bookstore-desc /></label>
                 </div>

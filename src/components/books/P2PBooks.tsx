@@ -39,6 +39,7 @@ import {
   readingStreakDays,
   updateBook,
 } from '../../lib/books/bookStore.ts';
+import { naturalCompare, orderVolumes } from '../../lib/books/volumes.ts';
 import {
   BookImportError,
   LIBRARY_CHANGED,
@@ -378,7 +379,8 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
         .sort((a, b) => b.openedAt - a.openedAt)[0] || null,
     [books]
   );
-  const recentAdded = useMemo(() => books.slice().sort((a, b) => b.addedAt - a.addedAt).slice(0, 12), [books]);
+  // R50: volumes of one book stay together in reading order (1, 2, 3 ...)
+  const recentAdded = useMemo(() => orderVolumes(books.slice().sort((a, b) => b.addedAt - a.addedAt)).slice(0, 12), [books]);
   const finishedThisYear = useMemo(() => {
     const y = new Date().getFullYear();
     return books.filter((b) => b.status === 'finished' && new Date(b.updatedAt).getFullYear() === y).length;
@@ -408,12 +410,12 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
     });
     list = list.sort((a, b) =>
       sort === 'title'
-        ? a.title.localeCompare(b.title)
+        ? naturalCompare(a.title, b.title)
         : sort === 'author'
           ? (a.author || '~').localeCompare(b.author || '~')
           : Math.max(b.openedAt, b.addedAt) - Math.max(a.openedAt, a.addedAt)
     );
-    return list;
+    return orderVolumes(list);
   }, [books, filter, q, sort]);
 
   const minutesToday = Math.floor(readingSecondsToday() / 60);

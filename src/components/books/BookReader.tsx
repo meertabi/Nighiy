@@ -44,6 +44,18 @@ import { applyFontPlan, preloadFontPlan } from '../../lib/books/bookFonts.ts';
 import { enterReadingMode, exitReadingMode } from '../../lib/books/readingMode.ts';
 import { useBackHandler } from '../../hooks/useBackHandler.ts';
 import {
+  type Seg,
+  attachTouchSelect,
+  compareSeg,
+  injectSelectionCss,
+  pictureAt,
+  pictureUrl,
+  segRange,
+  wantsOwnTextSelection,
+  wordAt,
+} from '../../lib/books/touchSelect.ts';
+import ImageZoom, { type ZoomPicture } from './ImageZoom.tsx';
+import {
   FONTS,
   HIGHLIGHT_HEX,
   HIGHLIGHT_ORDER,
@@ -154,6 +166,26 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   const [searching, setSearching] = useState(false);
   const [results, setResults] = useState<{ label: string; items: { cfi: string; pre: string; match: string; post: string }[] }[]>([]);
   const [coverAnim, setCoverAnim] = useState(Boolean(originRect && coverUrl));
+  // R50: full-screen illustration (double-tap / long-press a picture)
+  const [zoomPic, setZoomPic] = useState<(ZoomPicture & { revoke: boolean }) | null>(null);
+  const zoomOpenRef = useRef(false);
+  zoomOpenRef.current = !!zoomPic;
+  const picTapRef = useRef<{ el: Element | null; t: number; timer: number }>({ el: null, t: 0, timer: 0 });
+  // R50: iPhone / iPad — our own text selection (no iOS Copy · Look Up · Translate menu over the highlight menu)
+  const ownSel = useMemo(() => wantsOwnTextSelection(), []);
+  const ownSegRef = useRef<{ doc: Document; a: Seg; b: Seg } | null>(null);
+  const ownSelCfiRef = useRef<string | null>(null);
+  // which screen the reader shows (a snap back to the same page keeps our selection)
+  const pageKey = (l: Loc) => {
+    const r = viewRef.current?.renderer as { page?: number; scrolled?: boolean; start?: number } | undefined;
+    return `${l.sectionIndex}:${r && !r.scrolled && typeof r.page === 'number' ? `p${r.page}` : `s${Math.round(r?.start ?? 0)}`}:${l.page}`;
+  };
+  const [ownSelView, setOwnSelView] = useState<{
+    rects: { left: number; top: number; width: number; height: number }[];
+    start: { x: number; y: number; h: number };
+    end: { x: number; y: number; h: number };
+  } | null>(null);
+  const [menuHidden, setMenuHidden] = useState(false);
 
   // ---------------------------------------------------------------------------
   // Saving (device only while reading; the server sees it after the book closes)
@@ -378,6 +410,130 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   }, []);
   const panelRef = useRef(panel);
   panelRef.current = panel;
+
+  // ---------------------------------------------------------------------------
+  // R50: pictures (Apple Books: double-tap → full screen; Moon+ Reader: long-press)
+  // ---------------------------------------------------------------------------
+  const frameMap = (doc: Document) => {
+    const frame = doc.defaultView?.frameElement as HTMLElement | null;
+    const fr = frame?.getBoundingClientRect();
+    const scale = fr && frame && frame.offsetWidth ? fr.width / frame.offsetWidth : 1;
+    return { left: fr?.left ?? 0, top: fr?.top ?? 0, scale };
+  };
+
+  const openPicture = async (doc: Document, el: Element) => {
+    if (zoomOpenRef.current) return;
+    const got = await pictureUrl(el);
+    if (!got) return;
+    const m = frameMap(doc);
+    const r = el.getBoundingClientRect();
+    const from = r.width && r.height ? { left: m.left + r.left * m.scale, top: m.top + r.top * m.scale, width: r.width * m.scale, height: r.height * m.scale } : null;
+    selRangeRef.current = null;
+    setSel(null);
+    setChrome(false);
+    setZoomPic({ url: got.url, revoke: got.revoke, from, alt: el.getAttribute('alt') || el.getAttribute('aria-label') || '' });
+  };
+  const closePicture = () =>
+    setZoomPic((z) => {
+      if (z?.revoke) window.setTimeout(() => URL.revokeObjectURL(z.url), 400);
+      return null;
+    });
+
+  // ---------------------------------------------------------------------------
+  // R50: own text selection (iOS) — blue selection + handles drawn above the page
+  // ---------------------------------------------------------------------------
+  const drawOwnSel = useCallback(() => {
+    const cur = ownSegRef.current;
+    if (!cur) {
+      setOwnSelView(null);
+      return null;
+    }
+    const range = segRange(cur.doc, cur.a, cur.b);
+    const m = frameMap(cur.doc);
+    const rects = Array.from(range.getClientRects())
+      .filter((r) => r.width > 0.5 && r.height > 0.5)
+      .map((r) => ({ left: m.left + r.left * m.scale, top: m.top + r.top * m.scale, width: r.width * m.scale, height: r.height * m.scale }))
+      .filter((r) => r.left + r.width > -40 && r.left < window.innerWidth + 40);
+    if (!rects.length) {
+      setOwnSelView(null);
+      return null;
+    }
+    const first = rects[0];
+    const last = rects[rects.length - 1];
+    const rtl = (cur.doc.defaultView?.getComputedStyle(cur.a.node.parentElement || cur.doc.body).direction || 'ltr') === 'rtl';
+    setOwnSelView({
+      rects,
+      start: { x: rtl ? first.left + first.width : first.left, y: first.top, h: first.height },
+      end: { x: rtl ? last.left : last.left + last.width, y: last.top, h: last.height },
+    });
+    return { range, rects };
+  }, []);
+
+  const clearOwnSel = useCallback(() => {
+    ownSegRef.current = null;
+    setOwnSelView(null);
+    setMenuHidden(false);
+  }, []);
+
+  const showOwnMenu = useCallback(() => {
+    const cur = ownSegRef.current;
+    const drawn = drawOwnSel();
+    if (!cur || !drawn) return;
+    const text = drawn.range.toString().trim();
+    if (!text) return;
+    selRangeRef.current = { doc: cur.doc, range: drawn.range.cloneRange() };
+    const top = Math.min(...drawn.rects.map((r) => r.top));
+    const bottom = Math.max(...drawn.rects.map((r) => r.top + r.height));
+    const lefts = drawn.rects.map((r) => r.left);
+    const rights = drawn.rects.map((r) => r.left + r.width);
+    const x = (Math.min(...lefts) + Math.max(...rights)) / 2;
+    setMenuHidden(false);
+    // a little higher than usual: the start handle's knob sits above the first line
+    setSel({ mode: 'new', x, y: top - 12, bottom: bottom + 14, text, cfi: '' });
+  }, [drawOwnSel]);
+
+  // the selection goes when the menu goes (tap elsewhere, highlight made, panel opened ...)
+  const prevSelRef = useRef<SelState | null>(null);
+  useEffect(() => {
+    if (prevSelRef.current && !sel && ownSegRef.current) clearOwnSel();
+    prevSelRef.current = sel;
+  }, [sel, clearOwnSel]);
+
+  // dragging a handle: the selection follows the finger word by word
+  const handleDrag = useRef<{ which: 'start' | 'end'; dy: number; id: number } | null>(null);
+  const onHandleDown = (which: 'start' | 'end') => (e: React.PointerEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const v = ownSelView;
+    if (!v) return;
+    (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+    const p = which === 'start' ? v.start : v.end;
+    handleDrag.current = { which, dy: p.y + p.h / 2 - e.clientY, id: e.pointerId };
+    setMenuHidden(true);
+  };
+  const onHandleMove = (e: React.PointerEvent) => {
+    const d = handleDrag.current;
+    const cur = ownSegRef.current;
+    if (!d || !cur || d.id !== e.pointerId) return;
+    e.preventDefault();
+    const m = frameMap(cur.doc);
+    const w = wordAt(cur.doc, (e.clientX - m.left) / m.scale, (e.clientY + d.dy - m.top) / m.scale);
+    if (!w) return;
+    const fixed = d.which === 'start' ? cur.b : cur.a;
+    if (compareSeg(w, fixed) <= 0) {
+      ownSegRef.current = { doc: cur.doc, a: w, b: fixed };
+      if (d.which === 'end') d.which = 'start';
+    } else {
+      ownSegRef.current = { doc: cur.doc, a: fixed, b: w };
+      if (d.which === 'start') d.which = 'end';
+    }
+    drawOwnSel();
+  };
+  const onHandleUp = (e: React.PointerEvent) => {
+    if (!handleDrag.current || handleDrag.current.id !== e.pointerId) return;
+    handleDrag.current = null;
+    showOwnMenu();
+  };
   const selRef = useRef(sel);
   selRef.current = sel;
 
@@ -427,6 +583,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
 
     const selTimers = new WeakMap<Document, number>();
     const checkSelection = (doc: Document) => {
+      if (ownSel) return; // R50: iOS uses our own selection (touchSelect.ts)
       const prev = selTimers.get(doc);
       if (prev) window.clearTimeout(prev);
       selTimers.set(
@@ -527,6 +684,19 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           locRef.current = next;
           setLoc(next);
           schedulePersist();
+          // R50: our own selection stays while the page stays (it only snapped back), goes when the page turns
+          if (ownSegRef.current && !handleDrag.current) {
+            if (ownSelCfiRef.current === pageKey(next)) {
+              window.setTimeout(() => {
+                if (ownSegRef.current && selRef.current) showOwnMenu();
+                else if (ownSegRef.current) drawOwnSel();
+              }, 320);
+            } else {
+              ownSegRef.current = null;
+              setOwnSelView(null);
+              setSel((cur) => (cur?.mode === 'new' ? null : cur));
+            }
+          }
         });
 
         view.addEventListener('load', (e: CustomEvent) => {
@@ -536,14 +706,73 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
             // per chapter, so a mixed book (e.g. Urdu with English chapters) gets the right font
             void applyFontPlan(doc, fontPlanFor(detectDocLanguage(doc, bookLangRef.current)));
           }
+          // R50: no system callout on pictures; on iOS no system selection menu at all (own selection)
+          injectSelectionCss(doc, ownSel);
+          if (ownSel) {
+            attachTouchSelect(doc, {
+              onSelect: (d, _range, a, b, final) => {
+                if (!ownSegRef.current) ownSelCfiRef.current = locRef.current ? pageKey(locRef.current) : null;
+                ownSegRef.current = { doc: d, a, b };
+                if (final) showOwnMenu();
+                else {
+                  setMenuHidden(true);
+                  drawOwnSel();
+                }
+              },
+              onPicture: (d, el) => void openPicture(d, el),
+              hasSelection: () => !!ownSegRef.current,
+              onClear: () => {
+                clearOwnSel();
+                selRangeRef.current = null;
+                setSel(null);
+              },
+            });
+          }
+          let lastPointer = '';
+          doc.addEventListener('pointerdown', (ev: PointerEvent) => (lastPointer = ev.pointerType), true);
+          doc.addEventListener('contextmenu', (ev: MouseEvent) => {
+            // Moon+ Reader style: long-press a picture (touch) opens it full screen
+            if (lastPointer !== 'touch') return;
+            const pic = pictureAt(ev.target);
+            if (!pic) return;
+            ev.preventDefault();
+            void openPicture(doc, pic);
+          });
           doc.addEventListener('click', (ev: MouseEvent) => {
             if (ev.defaultPrevented) return; // links
+            const pic = pictureAt(ev.target);
             const s = doc.getSelection();
-            if (s && !s.isCollapsed) return;
+            // (a mouse double-click selects the picture itself — that must not stop the picture viewer)
+            if (s && !s.isCollapsed && !pic) return;
             const frame = doc.defaultView?.frameElement as HTMLElement | null;
             const fr = frame?.getBoundingClientRect();
             const scale = fr && frame && frame.offsetWidth ? fr.width / frame.offsetWidth : 1;
             const x = (fr?.left ?? 0) + ev.clientX * scale;
+            // R50 (Apple Books): double-tap a picture opens it full screen. A single tap on a picture
+            // waits a moment for the second tap (edge taps on full-page pictures still turn at once).
+            const w = window.innerWidth;
+            if (pic && (!view.isFixedLayout || (x >= w * 0.28 && x <= w * 0.72))) {
+              const now = Date.now();
+              const lt = picTapRef.current;
+              if (lt.el === pic && now - lt.t < 380) {
+                window.clearTimeout(lt.timer);
+                picTapRef.current = { el: null, t: 0, timer: 0 };
+                try {
+                  doc.getSelection()?.removeAllRanges();
+                } catch {
+                  // ignore
+                }
+                void openPicture(doc, pic);
+                return;
+              }
+              window.clearTimeout(lt.timer);
+              const timer = window.setTimeout(() => {
+                picTapRef.current = { el: null, t: 0, timer: 0 };
+                handleTap(x);
+              }, 330);
+              picTapRef.current = { el: pic, t: now, timer };
+              return;
+            }
             window.setTimeout(() => handleTap(x), 0);
           });
           doc.addEventListener('keydown', onKey);
@@ -967,9 +1196,47 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
         </div>
       )}
 
+      {/* ---------- R50: our own text selection on iPhone / iPad (blue + two handles) ---------- */}
+      {ownSelView && (
+        <div data-own-selection="true" className="fixed inset-0 pointer-events-none" style={{ zIndex: 35 }}>
+          {ownSelView.rects.map((r, i) => (
+            <div
+              key={i}
+              className="absolute"
+              style={{ left: r.left, top: r.top, width: r.width, height: r.height, background: 'rgba(0, 122, 255, 0.26)', borderRadius: 2 }}
+            />
+          ))}
+          {(['start', 'end'] as const).map((which) => {
+            const p = ownSelView[which];
+            return (
+              <div
+                key={which}
+                data-own-sel-handle={which}
+                className="absolute pointer-events-auto"
+                style={{ left: p.x - 22, top: which === 'start' ? p.y - 22 : p.y + p.h - 22, width: 44, height: 44, touchAction: 'none' }}
+                onPointerDown={onHandleDown(which)}
+                onPointerMove={onHandleMove}
+                onPointerUp={onHandleUp}
+                onPointerCancel={onHandleUp}
+              >
+                {/* iOS look: thin bar the height of the line, round knob above the start / below the end */}
+                <div
+                  className="absolute"
+                  style={{ left: 21, width: 2, top: which === 'start' ? 22 : 22 - p.h, height: p.h, background: '#0A84FF', borderRadius: 1 }}
+                />
+                <div
+                  className="absolute rounded-full"
+                  style={{ left: 16, width: 12, height: 12, top: which === 'start' ? 12 : 22, background: '#0A84FF', boxShadow: '0 1px 3px rgba(0,0,0,.25)' }}
+                />
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* ---------- selection / highlight popover ---------- */}
       <AnimatePresence>
-        {sel && (
+        {sel && !menuHidden && (
           <SelectionMenu
             key={`${sel.mode}-${sel.id || 'new'}`}
             sel={sel}
@@ -1004,6 +1271,9 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           />
         )}
       </AnimatePresence>
+
+      {/* ---------- R50: full-screen illustration (Apple Books double-tap / Moon+ long-press) ---------- */}
+      {zoomPic && <ImageZoom pic={zoomPic} bg={theme.bg} fg={theme.fg} onClose={closePicture} />}
 
       {/* ---------- panels ---------- */}
       <AnimatePresence>
