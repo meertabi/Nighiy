@@ -20,6 +20,7 @@ import { adminApiRequest, getAdminToken } from '../lib/api.ts';
 import { formatFileSize } from '../lib/validation.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
+import type { CompressProgress, CompressResult } from '../lib/books/bookCompress.ts';
 
 /**
  * Admin → Book Store. Books uploaded here appear in every user's P2P Books → Store tab.
@@ -85,6 +86,10 @@ interface FormState {
   seriesNo: string;
   featured: boolean;
   hidden: boolean;
+  // R49: the file is made smaller in the browser before the upload (target 2–5 MB, no visible quality change)
+  optimized: CompressResult | null;
+  useOptimized: boolean;
+  optimizing: CompressProgress | null;
 }
 
 const BOOK_ACCEPT = '.epub,.pdf,.mobi,.azw3,.azw,.prc,.fb2,.fbz,.cbz,.txt';
@@ -111,6 +116,9 @@ function emptyForm(): FormState {
     seriesNo: '',
     featured: false,
     hidden: false,
+    optimized: null,
+    useOptimized: true,
+    optimizing: null,
   };
 }
 
@@ -342,6 +350,11 @@ export function AdminBookStoreTab() {
     );
   }, [data, filterCat, query]);
 
+  const compressJobRef = useRef(0);
+  const formOpen = !!form;
+  useEffect(() => {
+    if (!formOpen) compressJobRef.current++; // closing the form cancels a running optimization
+  }, [formOpen]);
   const patch = (p: Partial<FormState>) => setForm((f) => (f ? { ...f, ...p } : f));
 
   const pickFile = async (file: File | null) => {
@@ -350,8 +363,10 @@ export function AdminBookStoreTab() {
       showToast(`Book files can be up to ${formatFileSize(data.maxBytes)}.`, 'error');
       return;
     }
-    patch({ file });
+    const job = ++compressJobRef.current;
+    patch({ file, optimized: null, optimizing: null, useOptimized: true });
     setReading(true);
+    let detectedFormat: string | null = null;
     try {
       const { readBookDetails } = await import('../lib/books/bookFormats.ts');
       const info = await readBookDetails(file);
@@ -360,6 +375,7 @@ export function AdminBookStoreTab() {
         patch({ file: null });
         return;
       }
+      detectedFormat = info.format;
       let coverPatch: Partial<FormState> = {};
       if (info.cover) {
         const prepared = await prepareCover(info.cover).catch(() => null);
@@ -391,6 +407,28 @@ export function AdminBookStoreTab() {
     } finally {
       setReading(false);
     }
+    if (detectedFormat && ['epub', 'cbz', 'pdf', 'fb2'].includes(detectedFormat)) void optimizeFile(file, detectedFormat, job);
+  };
+
+  // R49: shrink the book (lossless repack first, then only oversized images) while the admin fills the form
+  const optimizeFile = async (file: File, format: string, job: number) => {
+    const alive = () => compressJobRef.current === job;
+    setForm((f) => (f && f.file === file ? { ...f, optimizing: { pct: 0, label: 'Optimizing' } } : f));
+    let last = 0;
+    const { compressBook } = await import('../lib/books/bookCompress.ts');
+    const result = await compressBook(
+      file,
+      format as Parameters<typeof compressBook>[1],
+      (p) => {
+        const now = Date.now();
+        if (now - last < 120 || !alive()) return;
+        last = now;
+        setForm((f) => (f && f.file === file ? { ...f, optimizing: p } : f));
+      },
+      () => !alive()
+    );
+    if (!alive()) return;
+    setForm((f) => (f && f.file === file ? { ...f, optimizing: null, optimized: result && result.after < result.before ? result : null } : f));
   };
 
   const pickCover = async (file: File | null) => {
@@ -482,8 +520,9 @@ export function AdminBookStoreTab() {
     let saved = false;
     try {
       if (form.file) {
+        const uploadFile = form.useOptimized && form.optimized ? form.optimized.file : form.file;
         setSaving({ step: 'Uploading book', pct: 0 });
-        fileToken = await uploadBookFile(form.file, (pct) => setSaving({ step: 'Uploading book', pct }));
+        fileToken = await uploadBookFile(uploadFile, (pct) => setSaving({ step: 'Uploading book', pct }));
       }
       setSaving({ step: 'Saving details', pct: 100 });
       const meta = {
@@ -782,6 +821,26 @@ export function AdminBookStoreTab() {
                     {form.file ? `${form.file.name} · ${formatFileSize(form.file.size)}` : 'Choose EPUB, PDF, MOBI, AZW3, FB2, CBZ or TXT (up to 300 MB)'}
                   </button>
                   <p className="text-[11px] text-slate-400 mt-1">Title, author, description and cover are filled in from the file when available.</p>
+                  {form.file && form.optimizing && (
+                    <div className="mt-2 rounded-xl bg-slate-50 dark:bg-[#202C33] px-3 py-2" data-bookstore-optimizing>
+                      <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300">
+                        <span className="inline-flex items-center gap-1.5"><Loader2 className="w-3 h-3 animate-spin" /> Making the file smaller · {form.optimizing.label}</span>
+                        <span className="tabular-nums">{form.optimizing.pct}%</span>
+                      </div>
+                      <div className="mt-1.5 h-1 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                        <div className="h-full bg-[#00A884] transition-[width] duration-200" style={{ width: `${form.optimizing.pct}%` }} />
+                      </div>
+                    </div>
+                  )}
+                  {form.file && !form.optimizing && form.optimized && (
+                    <label className="mt-2 flex items-start gap-2 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800 px-3 py-2 text-[11px] text-emerald-900 dark:text-emerald-200 cursor-pointer" data-bookstore-optimized>
+                      <input type="checkbox" className="mt-0.5 accent-[#00A884]" checked={form.useOptimized} onChange={(e) => patch({ useOptimized: e.target.checked })} />
+                      <span>
+                        <b>Upload the smaller file: {formatFileSize(form.optimized.before)} → {formatFileSize(form.optimized.after)}</b>
+                        <span className="block text-emerald-800/80 dark:text-emerald-300/80">{form.optimized.note}</span>
+                      </span>
+                    </label>
+                  )}
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <label className="sm:col-span-2"><span className={labelCls}>Title *</span><input className={inputCls} value={form.title} maxLength={300} onChange={(e) => patch({ title: e.target.value })} data-bookstore-title /></label>
@@ -861,9 +920,9 @@ export function AdminBookStoreTab() {
                 <div className="flex-1" />
               )}
               <button type="button" disabled={!!saving} onClick={() => setForm(null)} className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold">Cancel</button>
-              <button type="button" disabled={!!saving || reading} onClick={() => void submit()} data-bookstore-save className="px-4 py-2 rounded-xl bg-[#00A884] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50">
-                {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UploadCloud className="w-3.5 h-3.5" />}
-                {form.id ? 'Save changes' : 'Publish to Store'}
+              <button type="button" disabled={!!saving || reading || !!form.optimizing} onClick={() => void submit()} data-bookstore-save className="px-4 py-2 rounded-xl bg-[#00A884] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50">
+                {saving || form.optimizing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UploadCloud className="w-3.5 h-3.5" />}
+                {form.optimizing ? 'Optimizing…' : form.id ? 'Save changes' : 'Publish to Store'}
               </button>
             </div>
           </div>

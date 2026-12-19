@@ -70,6 +70,7 @@ import {
   Shield,
   ShieldAlert,
   Smile,
+  Keyboard,
   Sparkles,
   Sun,
   Timer,
@@ -294,6 +295,21 @@ const GROUPS_FILTER_ID = '__groups';
 /** R45: how many messages of a long on-device history are drawn when a chat opens offline. */
 const OFFLINE_OPEN_WINDOW = 80;
 
+// R49: last seen software-keyboard height, so the docked emoji panel opens at exactly the same height
+const KB_HEIGHT_KEY = 'p2p_kb_height_v1';
+function readKeyboardHeight(): number {
+  try {
+    const v = Number(localStorage.getItem(KB_HEIGHT_KEY));
+    return Number.isFinite(v) && v > 150 ? v : 0;
+  } catch {
+    return 0;
+  }
+}
+function isPhoneLayout(): boolean {
+  if (typeof window === 'undefined') return false;
+  return !!window.matchMedia?.('(pointer: coarse)').matches && window.innerWidth < 900;
+}
+
 export function ChatWorkspace({
   activeConversationId,
   onSelectConversation,
@@ -460,6 +476,11 @@ export function ChatWorkspace({
   const [forwardSource, setForwardSource] = useState<EncryptedMessage | null>(null);
   const [forwardProgress, setForwardProgress] = useState<ForwardProgressState | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
+  // R49: on phones the emoji panel takes the keyboard's place (Telegram style) instead of floating above it
+  const [emojiDocked, setEmojiDocked] = useState(false);
+  const [emojiDockH, setEmojiDockH] = useState(300);
+  const kbHeightRef = useRef<number>(readKeyboardHeight());
+  const dockCaretRef = useRef<number | null>(null);
   // Round 39: stickers (built-in animated packs + own stickers made from photos)
   const [stickerMakerOpen, setStickerMakerOpen] = useState(false);
   const [stickerRefreshKey, setStickerRefreshKey] = useState(0);
@@ -3410,6 +3431,67 @@ export function ChatWorkspace({
   };
 
   // ======================= Reply / jump-to-quote / forward (Round 11) =======================
+  // R49: remember the keyboard height (visualViewport shrink while the composer is focused)
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    let fullW = window.innerWidth;
+    let fullH = Math.max(window.innerHeight, Math.round(vv.height));
+    const measure = () => {
+      if (window.innerWidth !== fullW) {
+        // rotated: start again for the new orientation
+        fullW = window.innerWidth;
+        fullH = Math.max(window.innerHeight, Math.round(vv.height));
+      }
+      if (document.activeElement !== composerInputRef.current) {
+        fullH = Math.max(fullH, window.innerHeight, Math.round(vv.height));
+        return;
+      }
+      const kb = Math.round(fullH - vv.height);
+      if (kb > 150 && kb < fullH * 0.7 && Math.abs(kb - kbHeightRef.current) > 2) {
+        kbHeightRef.current = kb;
+        try {
+          localStorage.setItem(KB_HEIGHT_KEY, String(kb));
+        } catch {
+          /* private mode */
+        }
+      }
+    };
+    vv.addEventListener('resize', measure, { passive: true });
+    window.addEventListener('resize', measure, { passive: true });
+    return () => {
+      vv.removeEventListener('resize', measure);
+      window.removeEventListener('resize', measure);
+    };
+  }, []);
+
+  const toggleEmojiPanel = useCallback(() => {
+    const input = composerInputRef.current;
+    if (emojiOpen) {
+      setEmojiOpen(false);
+      if (emojiDocked && input) {
+        // back to the keyboard - focus inside the tap so the phone opens it
+        try {
+          input.focus({ preventScroll: true });
+        } catch {
+          input.focus();
+        }
+      }
+      return;
+    }
+    const docked = isPhoneLayout();
+    setEmojiDocked(docked);
+    if (docked) {
+      const vh = window.innerHeight;
+      const fallback = Math.round(vh * 0.4);
+      setEmojiDockH(Math.min(Math.max(kbHeightRef.current || fallback, 240), Math.round(vh * 0.55)));
+      dockCaretRef.current = input && typeof input.selectionStart === 'number' ? input.selectionStart : null;
+      // the panel replaces the keyboard
+      input?.blur();
+    }
+    setEmojiOpen(true);
+  }, [emojiOpen, emojiDocked]);
+
   // A reply started by swipe / double-click focuses the message box from code. Mobile browsers only
   // bring a focused box above the keyboard by themselves after a TAP on it, so once the keyboard is
   // up, scroll the composer into the visible area (same result as tapping the message box).
@@ -7379,9 +7461,12 @@ export function ChatWorkspace({
                 </div>
               </div>
             ) : (
+              <>
               <div
                 data-buddy-composer-bar="true"
-                className="p2p-float-pass relative bg-transparent p-2.5 sm:p-3 pb-[max(0.625rem,env(safe-area-inset-bottom))]"
+                className={`p2p-float-pass relative bg-transparent p-2.5 sm:p-3 ${
+                  emojiOpen && emojiDocked ? 'pb-2' : 'pb-[max(0.625rem,env(safe-area-inset-bottom))]'
+                }`}
               >
                 {activeIsMiko && cmdItems.length > 0 && !emojiOpen && (
                   <CommandSuggestions
@@ -7400,7 +7485,7 @@ export function ChatWorkspace({
                   />
                 )}
                 {/* Emoji Picker Popover */}
-                {emojiOpen && (
+                {emojiOpen && !emojiDocked && (
                   <div className="absolute bottom-full mb-2 left-3 z-30">
                     <EmojiPicker
                       onSelect={(em) => {
@@ -7630,6 +7715,8 @@ export function ChatWorkspace({
                           setCmdItems([]);
                         }}
                         onFocus={(e) => {
+                          // R49: tapping the box while the docked emoji panel is open swaps back to the keyboard
+                          if (emojiOpen && emojiDocked) setEmojiOpen(false);
                           updateCommandQuery(e.currentTarget);
                           keepComposerAboveKeyboard();
                         }}
@@ -7741,11 +7828,15 @@ export function ChatWorkspace({
                         type="button"
                         onPointerDown={(e) => e.preventDefault()}
                         onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => setEmojiOpen((v) => !v)}
+                        onClick={toggleEmojiPanel}
                         aria-label="Toggle emoji picker"
                         className="w-8 h-8 mb-[1px] rounded-full text-slate-500 dark:text-zinc-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.1] flex items-center justify-center shrink-0"
                       >
-                        <Smile className="w-[18px] h-[18px]" />
+                        {emojiOpen && emojiDocked ? (
+                          <Keyboard className="w-[18px] h-[18px]" />
+                        ) : (
+                          <Smile className="w-[18px] h-[18px]" />
+                        )}
                       </button>
                     </div>
 
@@ -7766,6 +7857,35 @@ export function ChatWorkspace({
                   </form>
                 )}
               </div>
+              {emojiOpen && emojiDocked && (
+                <div data-emoji-dock="true" className="relative z-30" style={{ height: emojiDockH }}>
+                  <EmojiPicker
+                    variant="dock"
+                    onSelect={(em) => {
+                      // the keyboard stays closed: insert where the caret was
+                      const len = composerText.length;
+                      const pos = Math.min(Math.max(dockCaretRef.current ?? len, 0), len);
+                      dockCaretRef.current = pos + em.length;
+                      handleTypingChange(composerText.slice(0, pos) + em + composerText.slice(pos));
+                    }}
+                    onClose={() => setEmojiOpen(false)}
+                    stickers={
+                      user?.id
+                        ? {
+                            userId: user.id,
+                            refreshKey: stickerRefreshKey,
+                            onSendNoto: (cp) => void handleSendNotoSticker(cp),
+                            onSendCustom: (blob) => void handleSendCustomSticker(blob),
+                            onCreate: () => setStickerMakerOpen(true),
+                            onSendPack: (packId, index, fmt, emoji) =>
+                              void handleSendPackSticker(packId, index, fmt, emoji),
+                          }
+                        : undefined
+                    }
+                  />
+                </div>
+              )}
+              </>
             )}
             </div>
             </div>

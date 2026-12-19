@@ -54,7 +54,8 @@ interface EmojiPickerProps {
     onSendPack?: (packId: string, index: number, fmt: PackStickerFormat, emoji: string) => void;
   };
   /** R42: "sheet" = full-width bottom panel (phones, reactions); "popover" = floating card. */
-  variant?: 'popover' | 'sheet';
+  /** 'dock' (R49): Telegram-style panel that takes the keyboard's place under the composer on phones */
+  variant?: 'popover' | 'sheet' | 'dock';
 }
 
 /* ------------------------------------------------------------------ helpers (device storage) */
@@ -599,9 +600,14 @@ export function EmojiPicker({ onSelect, onClose, stickers, variant = 'popover' }
   );
 
   const sheet = variant === 'sheet';
-  const sizeClass = sheet
-    ? 'w-full h-[min(62vh,460px)] rounded-t-[22px] rounded-b-none sm:rounded-[22px] sm:w-[25rem] sm:h-[26rem] pb-[env(safe-area-inset-bottom)] sm:pb-0'
-    : 'w-[min(23rem,calc(100vw-1.5rem))] h-[min(25rem,calc(100dvh-9rem))] rounded-[20px]';
+  const sizeClass =
+    variant === 'dock'
+      ? 'w-full h-full rounded-none border-t border-black/[0.07] dark:border-white/[0.08] pb-[env(safe-area-inset-bottom)]'
+      : `border border-black/[0.07] dark:border-white/[0.08] shadow-[0_18px_48px_rgba(0,0,0,0.22)] ${
+          sheet
+            ? 'w-full h-[min(62vh,460px)] rounded-t-[22px] rounded-b-none sm:rounded-[22px] sm:w-[25rem] sm:h-[26rem] pb-[env(safe-area-inset-bottom)] sm:pb-0'
+            : 'w-[min(23rem,calc(100vw-1.5rem))] h-[min(25rem,calc(100dvh-9rem))] rounded-[20px]'
+        }`;
 
   const catBar = (
     <div className="flex items-center gap-0.5 px-1.5 overflow-x-auto no-scrollbar" role="tablist" aria-label="Emoji categories">
@@ -636,7 +642,7 @@ export function EmojiPicker({ onSelect, onClose, stickers, variant = 'popover' }
     <div
       ref={rootRef}
       data-emoji-picker="true"
-      className={`relative flex flex-col overflow-hidden bg-white dark:bg-[#1c262c] border border-black/[0.07] dark:border-white/[0.08] shadow-[0_18px_48px_rgba(0,0,0,0.22)] ${sizeClass}`}
+      className={`relative flex flex-col overflow-hidden bg-white dark:bg-[#1c262c] ${sizeClass}`}
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           e.stopPropagation();
