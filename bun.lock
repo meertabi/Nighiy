@@ -5,6 +5,19 @@
     "": {
       "name": "react-example",
       "dependencies": {
+        "@google/genai": "^3.6.1",
+        "dotenv": "^17.2.3",
+        "drizzle-orm": "^0.45.4",
+        "express": "^4.21.2",
+        "firebase-admin": "^14.5.1",
+        "jszip": "^3.10.2",
+        "multer": "^2.5.0",
+        "pg": "^8.23.1",
+        "web-push": "^4.0.0",
+        "ws": "^8.23.0",
+      },
+      "devDependencies": {
+        "@firebase/eslint-plugin-security-rules": "^0.0.2",
         "@fontsource/crimson-pro": "5.3.1",
         "@fontsource/eb-garamond": "5.3.1",
         "@fontsource/frank-ruhl-libre": "5.3.1",
@@ -22,24 +35,7 @@
         "@fontsource/noto-serif-telugu": "5.3.1",
         "@fontsource/noto-serif-thai": "5.3.1",
         "@fontsource/pt-serif": "5.3.1",
-        "@google/genai": "^3.6.1",
         "@pixiv/three-vrm": "3.6.1",
-        "@pixiv/three-vrm-animation": "3.6.1",
-        "dotenv": "^17.2.3",
-        "drizzle-orm": "^0.45.4",
-        "express": "^4.21.2",
-        "firebase-admin": "^14.5.1",
-        "jszip": "^3.10.2",
-        "lottie-web": "^5.13.0",
-        "multer": "^2.5.0",
-        "pdf-lib": "1.17.1",
-        "pg": "^8.23.1",
-        "web-push": "^4.0.0",
-        "ws": "^8.23.0",
-        "yet-another-react-lightbox": "^3.33.2",
-      },
-      "devDependencies": {
-        "@firebase/eslint-plugin-security-rules": "^0.0.2",
         "@tailwindcss/vite": "^4.3.3",
         "@types/express": "^4.17.21",
         "@types/multer": "^2.3.0",
@@ -55,8 +51,10 @@
         "eslint": "^10.15.0",
         "firebase": "^13.4.0",
         "foliate-js": "1.0.1",
+        "lottie-web": "^5.13.0",
         "lucide-react": "^0.546.0",
         "motion": "^12.23.24",
+        "pdf-lib": "1.17.1",
         "pdfjs-dist": "6.5.438",
         "react": "^19.0.1",
         "react-dom": "^19.0.1",
@@ -66,6 +64,7 @@
         "typescript": "^7.0.2",
         "vite": "^8.3.0",
         "vite-plugin-pwa": "^2.0.0",
+        "yet-another-react-lightbox": "^3.33.2",
       },
     },
   },
@@ -580,8 +579,6 @@
 
     "@pixiv/three-vrm": ["@pixiv/three-vrm@3.6.1", "", { "dependencies": { "@pixiv/three-vrm-core": "3.6.1", "@pixiv/three-vrm-materials-hdr-emissive-multiplier": "3.6.1", "@pixiv/three-vrm-materials-mtoon": "3.6.1", "@pixiv/three-vrm-materials-v0compat": "3.6.1", "@pixiv/three-vrm-node-constraint": "3.6.1", "@pixiv/three-vrm-springbone": "3.6.1" }, "peerDependencies": { "three": ">=0.137" } }, "sha512-m0/KdQNOssvZG3qMdXh0j5RXKDAWrC8V5+jPcW2TtX/QlUSEPPKHtBDOHuS+CMV6UDu+lbQeEcvDvhenyLyv6g=="],
 
-    "@pixiv/three-vrm-animation": ["@pixiv/three-vrm-animation@3.6.1", "", { "dependencies": { "@pixiv/three-vrm-core": "3.6.1", "@pixiv/types-vrmc-vrm-1.0": "3.6.1", "@pixiv/types-vrmc-vrm-animation-1.0": "3.6.1" }, "peerDependencies": { "three": ">=0.137" } }, "sha512-mfWyksV3h6gXDjI1VYnrs6Z6U2eAG/H6W5n0Ax/Vx1BSxdumIggS+vfryV2FK2zyzp1YXDjgq1gslKurKOshmA=="],
-
     "@pixiv/three-vrm-core": ["@pixiv/three-vrm-core@3.6.1", "", { "dependencies": { "@pixiv/types-vrm-0.0": "3.6.1", "@pixiv/types-vrmc-vrm-1.0": "3.6.1" }, "peerDependencies": { "three": ">=0.137" } }, "sha512-Eo+bEpXDuon9yfTzqZ3gEIidrxmBOxPksvCT8zgZBDBamziOY91h9EGD+uziRCCRyr4TMzJSwkJnQnLRRIx1HA=="],
 
     "@pixiv/three-vrm-materials-hdr-emissive-multiplier": ["@pixiv/three-vrm-materials-hdr-emissive-multiplier@3.6.1", "", { "dependencies": { "@pixiv/types-vrmc-materials-hdr-emissive-multiplier-1.0": "3.6.1" }, "peerDependencies": { "three": ">=0.137" } }, "sha512-jB07U7iQa5+DkGXEHKs/qzdUMZVjcpJrvl/EXVgbELT7s/PZk5nfFsDWg10zhfTmjjTcSiyQt2+9qPilpx1xUw=="],
@@ -609,8 +606,6 @@
     "@pixiv/types-vrmc-springbone-limit-1.0": ["@pixiv/types-vrmc-springbone-limit-1.0@3.6.1", "", {}, "sha512-yQ2AwRLgNL/KxPsxq4noGdLDHgS8eVoyTtkgh7eC5p/Ao3YeuMG3b8I5M4RO1Bg9Ffl/LYnldsNyPxAcKoskBg=="],
 
     "@pixiv/types-vrmc-vrm-1.0": ["@pixiv/types-vrmc-vrm-1.0@3.6.1", "", {}, "sha512-uV1gxRI0IzGdz0eHWjgVHFl6q+NoAHi6OU1nllaY7k7b4tbr7WQ7FVwRwFzqOfxwnJK0aC1V3NiMZ6Bd6USEQA=="],
-
-    "@pixiv/types-vrmc-vrm-animation-1.0": ["@pixiv/types-vrmc-vrm-animation-1.0@3.6.1", "", { "dependencies": { "@pixiv/types-vrmc-vrm-1.0": "3.6.1" } }, "sha512-YrayjTfrB85TzbTyr01DNBSl3/7WG3q5+Jm7XlgVjSrHMUAu7gm88DY53PHy7M6WTabj97ZR00I7pg8tFUf3Wg=="],
 
     "@protobufjs/aspromise": ["@protobufjs/aspromise@1.1.2", "", {}, ""],
 
