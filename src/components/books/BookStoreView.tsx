@@ -329,15 +329,29 @@ export function StoreHome({ store, onOpen }: { store: BookStoreApi; onOpen: (b: 
             <Search className="w-4 h-4 absolute left-3 top-3" style={{ color: 'var(--pb-fg-2)' }} />
             <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search the Store" className="pb-input" />
           </div>
-          {/* Category names are shown in full: chips wrap onto more lines instead of cutting text. */}
+          {/* Single horizontal swipeable category row with left/right edge fade. */}
           {!term && (
-            <div className="flex flex-wrap gap-2 mb-5" data-store-cats>
+            <div
+              className="flex flex-nowrap gap-2 mb-5 -mx-5 px-5 py-0.5 overflow-x-auto scroll-smooth touch-pan-x [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [-webkit-overflow-scrolling:touch]"
+              style={{
+                WebkitMaskImage:
+                  'linear-gradient(to right, transparent 0px, #000 18px, #000 calc(100% - 18px), transparent 100%)',
+                maskImage:
+                  'linear-gradient(to right, transparent 0px, #000 18px, #000 calc(100% - 18px), transparent 100%)',
+              }}
+              data-store-cats
+            >
               {[
                 { id: 'all', name: 'All' },
                 ...(wantBooks.length ? [{ id: 'want', name: 'Want to Read' }] : []),
                 ...cats,
               ].map((c) => (
-                <button key={c.id} type="button" className={`pb-chip pb-chip-wrap pb-press ${cat === c.id ? 'is-on' : ''}`} onClick={() => setCat(c.id)}>
+                <button
+                  key={c.id}
+                  type="button"
+                  className={`pb-chip pb-press whitespace-nowrap shrink-0 min-w-fit ${cat === c.id ? 'is-on' : ''}`}
+                  onClick={() => setCat(c.id)}
+                >
                   {c.name}
                 </button>
               ))}

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { Suspense, lazy, startTransition, useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, startTransition, useCallback, useEffect, useRef, useState } from 'react';
 import { ThemeProvider } from './context/ThemeContext.tsx';
 import { ToastProvider, useToast } from './context/ToastContext.tsx';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
@@ -205,6 +205,60 @@ function AppRouter() {
   const isBlockedAdminRoute = pathname === '/admin' || pathname.startsWith('/admin/');
   const isAdminRoute = pathname === '/khuljasimsim' || pathname === '/khuljasimsim/';
   const isRootRoute = pathname === '/' || pathname === '';
+
+  const getRouteGroup = (p: string, hasUser: boolean): string => {
+    if (p === '/about') return 'about';
+    if (p === '/calculator') return 'calculator';
+    if (p === '/books' || p.startsWith('/books/')) return 'books';
+    if (p.startsWith('/invite/')) return 'invite';
+    if (p.startsWith('/join/')) return 'join';
+    if (p === '/khuljasimsim' || p === '/khuljasimsim/') return 'admin';
+    if (p === '/admin' || p.startsWith('/admin/')) return 'not-found';
+    if (p === '/search') return hasUser ? 'search' : 'login';
+    if (p === '/profile') return hasUser ? 'profile' : 'login';
+    if (p === '/profile/edit') return hasUser ? 'profile-edit' : 'login';
+    if (p.startsWith('/user/')) return hasUser ? `user:${p}` : 'login';
+    if (p === '/settings/privacy') return hasUser ? 'settings-privacy' : 'login';
+    if (p === '/settings/account') return hasUser ? 'settings-account' : 'login';
+    if (p.startsWith('/report/')) return hasUser ? 'report' : 'login';
+    if (p === '/login') return hasUser ? 'chats' : 'login';
+    if (p === '/register') return hasUser ? 'chats' : 'register';
+    if (p === '/' || p === '') return hasUser ? 'chats' : 'landing';
+    if (p === '/chats' || p.startsWith('/chats/')) return hasUser ? 'chats' : 'login';
+    return hasUser ? 'chats' : 'landing';
+  };
+
+  const routeGroup = getRouteGroup(pathname, Boolean(user));
+  const prevRouteRef = useRef<{ group: string; idx: number } | null>(null);
+  const routeAnimTimerRef = useRef<number | null>(null);
+  const [routeAnim, setRouteAnim] = useState<'push' | 'pop' | null>(null);
+
+  useEffect(() => {
+    const prev = prevRouteRef.current;
+    prevRouteRef.current = { group: routeGroup, idx: navSnap.idx };
+    if (!prev || prev.group === routeGroup) return;
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReduced) return;
+    const dir: 'push' | 'pop' = navSnap.idx < prev.idx ? 'pop' : 'push';
+    setRouteAnim(dir);
+    if (routeAnimTimerRef.current !== null) {
+      window.clearTimeout(routeAnimTimerRef.current);
+    }
+    routeAnimTimerRef.current = window.setTimeout(() => {
+      routeAnimTimerRef.current = null;
+      setRouteAnim(null);
+    }, 380);
+  }, [routeGroup, navSnap.idx]);
+
+  useEffect(() => {
+    return () => {
+      if (routeAnimTimerRef.current !== null) {
+        window.clearTimeout(routeAnimTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (
@@ -480,7 +534,27 @@ function AppRouter() {
           />
         }
       >
-        {renderPage()}
+        <div
+          key={routeGroup}
+          className={
+            routeAnim === 'push'
+              ? 'tg-route-push min-h-[100dvh]'
+              : routeAnim === 'pop'
+                ? 'tg-route-pop min-h-[100dvh]'
+                : 'min-h-[100dvh]'
+          }
+          onAnimationEnd={(e) => {
+            if (e.target === e.currentTarget && routeAnim) {
+              if (routeAnimTimerRef.current !== null) {
+                window.clearTimeout(routeAnimTimerRef.current);
+                routeAnimTimerRef.current = null;
+              }
+              setRouteAnim(null);
+            }
+          }}
+        >
+          {renderPage()}
+        </div>
       </Suspense>
     </>
   );

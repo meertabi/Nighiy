@@ -14,21 +14,23 @@ import type { MotionProps } from 'motion/react';
 
 type Preset = Pick<MotionProps, 'initial' | 'animate' | 'exit'>;
 
-const IOS_EASE: [number, number, number, number] = [0.32, 0.72, 0, 1];
-const IOS_EASE_IN: [number, number, number, number] = [0.4, 0, 1, 1];
+export const TG_EASE: [number, number, number, number] = [0.32, 0.72, 0, 1];
+export const TG_EASE_IN: [number, number, number, number] = [0.4, 0, 1, 1];
+export const TG_PUSH_DURATION_MS = 320;
+export const TG_POP_DURATION_MS = 260;
 
 /** Full-screen page pushed in from the right (e.g. Contact info). */
 export const pushFromRight: Preset = {
-  initial: { transform: 'translateX(100%)' },
-  animate: { transform: 'translateX(0%)', transition: { duration: 0.32, ease: IOS_EASE } },
-  exit: { transform: 'translateX(100%)', transition: { duration: 0.22, ease: IOS_EASE_IN } },
+  initial: { transform: 'translate3d(100%, 0, 0)' },
+  animate: { transform: 'translate3d(0%, 0, 0)', transition: { duration: 0.32, ease: TG_EASE } },
+  exit: { transform: 'translate3d(100%, 0, 0)', transition: { duration: 0.24, ease: TG_EASE_IN } },
 };
 
 /** Bottom sheet sliding up (e.g. Settings, New chat, More). */
 export const sheetFromBottom: Preset = {
-  initial: { transform: 'translateY(100%)' },
-  animate: { transform: 'translateY(0%)', transition: { duration: 0.32, ease: IOS_EASE } },
-  exit: { transform: 'translateY(100%)', transition: { duration: 0.2, ease: IOS_EASE_IN } },
+  initial: { transform: 'translate3d(0, 100%, 0)' },
+  animate: { transform: 'translate3d(0, 0%, 0)', transition: { duration: 0.32, ease: TG_EASE } },
+  exit: { transform: 'translate3d(0, 100%, 0)', transition: { duration: 0.2, ease: TG_EASE_IN } },
 };
 
 /**
@@ -48,12 +50,12 @@ export function scrimFade(alpha: number = 0.55): Preset {
   };
 }
 
-/** In-place view switch (tabs, sub-views): instant swap + tiny slide, never a cross-fade. */
+/** In-place view switch (tabs, sub-views): instant swap + subtle Telegram slide, never a cross-fade. */
 export function viewSwap(direction: number = 1): Preset {
   const dir = direction < 0 ? -1 : 1;
   return {
-    initial: { opacity: 1, x: 10 * dir },
-    animate: { opacity: 1, x: 0, transition: { duration: 0.18, ease: IOS_EASE } },
+    initial: { opacity: 1, x: 14 * dir },
+    animate: { opacity: 1, x: 0, transition: { duration: 0.2, ease: TG_EASE } },
     exit: { opacity: 0, transition: { duration: 0 } },
   };
 }

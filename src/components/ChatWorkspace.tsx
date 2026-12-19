@@ -401,6 +401,118 @@ export function ChatWorkspace({
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
+
+  // Telegram-style mobile dual-layer parallax between chat list (<aside>) and active chat (<main>).
+  // Classes are only applied during the 260–320ms transition and cleared immediately on end so
+  // `transform` is `none` at rest (never interferes with visualViewport fixed keyboard positioning).
+  const [mobileChatAnim, setMobileChatAnim] = useState<'push' | 'pop' | 'pop-return' | null>(null);
+  const prevMobileConvIdRef = useRef<string | null>(activeConversationId);
+  const pendingMobilePopNavRef = useRef<boolean>(false);
+  const popNavFiredRef = useRef<boolean>(false);
+  const mobileChatAnimTimerRef = useRef<number | null>(null);
+
+  const clearMobileChatAnim = useCallback(() => {
+    if (mobileChatAnimTimerRef.current !== null) {
+      window.clearTimeout(mobileChatAnimTimerRef.current);
+      mobileChatAnimTimerRef.current = null;
+    }
+    setMobileChatAnim(null);
+  }, []);
+
+  const finishMobilePopAnim = useCallback(() => {
+    if (popNavFiredRef.current || !pendingMobilePopNavRef.current) return;
+    popNavFiredRef.current = true;
+    if (mobileChatAnimTimerRef.current !== null) {
+      window.clearTimeout(mobileChatAnimTimerRef.current);
+      mobileChatAnimTimerRef.current = null;
+    }
+    // Keep `<main>` parked off-screen at 100% until `activeConversationId` flips to null
+    // in the effect below, avoiding a 1-frame snap-back or double `<aside>` animation.
+    onSelectConversation(null);
+    mobileChatAnimTimerRef.current = window.setTimeout(() => {
+      mobileChatAnimTimerRef.current = null;
+      pendingMobilePopNavRef.current = false;
+      popNavFiredRef.current = false;
+      setMobileChatAnim(null);
+    }, 320);
+  }, [onSelectConversation]);
+
+  const handleMobileBackFromChat = useCallback(() => {
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (isDesktopViewport || !activeConversationId || prefersReduced || pendingMobilePopNavRef.current) {
+      onSelectConversation(null);
+      return;
+    }
+    // Dismiss mobile keyboard smoothly together with the pop transition.
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    pendingMobilePopNavRef.current = true;
+    popNavFiredRef.current = false;
+    clearMobileChatAnim();
+    setMobileChatAnim('pop');
+    mobileChatAnimTimerRef.current = window.setTimeout(() => {
+      finishMobilePopAnim();
+    }, 290);
+  }, [activeConversationId, clearMobileChatAnim, finishMobilePopAnim, isDesktopViewport, onSelectConversation]);
+
+  useEffect(() => {
+    const prev = prevMobileConvIdRef.current;
+    prevMobileConvIdRef.current = activeConversationId;
+    if (isDesktopViewport) {
+      pendingMobilePopNavRef.current = false;
+      popNavFiredRef.current = false;
+      clearMobileChatAnim();
+      return;
+    }
+    if (prev === activeConversationId) return;
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReduced) {
+      pendingMobilePopNavRef.current = false;
+      popNavFiredRef.current = false;
+      clearMobileChatAnim();
+      return;
+    }
+    // If navigating back from our own animated pop exit, just clean up without double-animating <aside>.
+    if (!activeConversationId && pendingMobilePopNavRef.current) {
+      pendingMobilePopNavRef.current = false;
+      popNavFiredRef.current = false;
+      clearMobileChatAnim();
+      return;
+    }
+    pendingMobilePopNavRef.current = false;
+    popNavFiredRef.current = false;
+    if (!prev && activeConversationId) {
+      clearMobileChatAnim();
+      setMobileChatAnim('push');
+      mobileChatAnimTimerRef.current = window.setTimeout(() => {
+        mobileChatAnimTimerRef.current = null;
+        setMobileChatAnim(null);
+      }, 360);
+    } else if (prev && !activeConversationId) {
+      // Hardware/browser Back popped immediately before we could run a delayed exit on <main>.
+      clearMobileChatAnim();
+      setMobileChatAnim('pop-return');
+      mobileChatAnimTimerRef.current = window.setTimeout(() => {
+        mobileChatAnimTimerRef.current = null;
+        setMobileChatAnim(null);
+      }, 300);
+    }
+  }, [activeConversationId, clearMobileChatAnim, isDesktopViewport]);
+
+  useEffect(() => {
+    return () => {
+      if (mobileChatAnimTimerRef.current !== null) {
+        window.clearTimeout(mobileChatAnimTimerRef.current);
+      }
+      pendingMobilePopNavRef.current = false;
+      popNavFiredRef.current = false;
+    };
+  }, []);
   // Translate Studio (Round 33): continue uploading books kept on this device, a few seconds after start.
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -5613,15 +5725,30 @@ export function ChatWorkspace({
   return (
     <div
       ref={chatRootRef}
-      className="h-[100dvh] w-full flex bg-white dark:bg-black overflow-hidden overscroll-x-none"
+      className={`${
+        !isDesktopViewport && mobileChatAnim ? 'relative ' : ''
+      }h-[100dvh] w-full flex bg-white dark:bg-black overflow-hidden overscroll-x-none`}
     >
       {/* ==================================================================== */}
       {/* LEFT SIDEBAR (iOS 26 Liquid Glass Shell)                             */}
       {/* ==================================================================== */}
       <aside
+        onAnimationEnd={(e) => {
+          if (e.target === e.currentTarget && mobileChatAnim === 'pop-return') {
+            clearMobileChatAnim();
+          }
+        }}
         className={`${
-          activeConversationId ? 'hidden md:flex' : 'flex'
-        } relative w-full md:w-[376px] lg:w-[410px] shrink-0 flex-col border-r border-black/[0.08] dark:border-white/[0.09] ${
+          !isDesktopViewport && (mobileChatAnim === 'push' || mobileChatAnim === 'pop')
+            ? `flex absolute inset-0 z-10 pointer-events-none ${
+                mobileChatAnim === 'push' ? 'tg-nav-push-out' : 'tg-nav-pop-in'
+              }`
+            : !isDesktopViewport && mobileChatAnim === 'pop-return'
+              ? 'flex relative tg-nav-pop-in'
+              : activeConversationId
+                ? 'hidden md:flex relative'
+                : 'flex relative'
+        } w-full md:w-[376px] lg:w-[410px] shrink-0 flex-col border-r border-black/[0.08] dark:border-white/[0.09] ${
           sidebarTab === 'you' ? 'bg-[#F2F2F7] dark:bg-black' : 'bg-white dark:bg-black p2p-bar-fade-white'
         } overscroll-x-none`}
       >
@@ -6692,13 +6819,25 @@ export function ChatWorkspace({
           const dx = t.clientX - start.x;
           const dy = t.clientY - start.y;
           if (dx >= 68 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-            onSelectConversation(null);
+            handleMobileBackFromChat();
+          }
+        }}
+        onAnimationEnd={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (mobileChatAnim === 'push') {
+            clearMobileChatAnim();
+          } else if (mobileChatAnim === 'pop') {
+            finishMobilePopAnim();
           }
         }}
         className={`${
-          activeConversationId || (isDesktopViewport && sidebarTab === 'translate')
-            ? 'flex'
-            : 'hidden md:flex'
+          !isDesktopViewport && (mobileChatAnim === 'push' || mobileChatAnim === 'pop')
+            ? `flex absolute inset-0 z-20 ${
+                mobileChatAnim === 'push' ? 'tg-nav-push-in' : 'tg-nav-pop-out pointer-events-none'
+              }`
+            : activeConversationId || (isDesktopViewport && sidebarTab === 'translate')
+              ? 'flex'
+              : 'hidden md:flex'
         } flex-1 flex-col min-w-0 min-h-0 ${
           isDesktopViewport && sidebarTab === 'translate'
             ? 'bg-[#F2F2F7] dark:bg-black'
@@ -6781,7 +6920,7 @@ export function ChatWorkspace({
                 <button
                   type="button"
                   onClick={() =>
-                    onBack && !activeConversationId ? onBack('/chats') : onSelectConversation(null)
+                    onBack && !activeConversationId ? onBack('/chats') : handleMobileBackFromChat()
                   }
                   aria-label="Back to chats"
                   className="md:hidden w-9 h-9 rounded-full ios-glass-btn text-slate-800 dark:text-white flex items-center justify-center shrink-0 active:scale-95 transition-transform"

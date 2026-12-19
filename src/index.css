@@ -1223,3 +1223,105 @@ html.p2p-media-focus #root {
   }
 }
 
+/* Telegram-like screen transitions: 100% opaque GPU transform slides with zero parent opacity fade
+   (preserves Chromium Backdrop Root for frosted glass) and no `forwards` fill mode so `transform`
+   clears cleanly to `none` after settling (never traps `position: fixed` / visualViewport keyboard). */
+:root {
+  --tg-ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --tg-scrim-alpha: 0.18;
+}
+.dark {
+  --tg-scrim-alpha: 0.34;
+}
+
+@keyframes tg-push-in {
+  from { transform: translate3d(100%, 0, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+@keyframes tg-push-out {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(-28%, 0, 0); }
+}
+@keyframes tg-pop-in {
+  from { transform: translate3d(-28%, 0, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+@keyframes tg-pop-out {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(100%, 0, 0); }
+}
+@keyframes tg-route-pop {
+  from { transform: translate3d(-20%, 0, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+@keyframes tg-scrim-in {
+  from { background-color: rgba(0, 0, 0, 0); }
+  to { background-color: rgba(0, 0, 0, var(--tg-scrim-alpha)); }
+}
+@keyframes tg-scrim-out {
+  from { background-color: rgba(0, 0, 0, var(--tg-scrim-alpha)); }
+  to { background-color: rgba(0, 0, 0, 0); }
+}
+
+.tg-nav-push-in {
+  will-change: transform;
+  box-shadow: -8px 0 28px -8px rgba(0, 0, 0, 0.22);
+  animation: tg-push-in 320ms var(--tg-ease) backwards;
+}
+.tg-nav-push-out {
+  will-change: transform;
+  animation: tg-push-out 320ms var(--tg-ease) both;
+}
+.tg-nav-push-out::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+  animation: tg-scrim-in 320ms var(--tg-ease) both;
+}
+.tg-nav-pop-in {
+  will-change: transform;
+  animation: tg-pop-in 260ms var(--tg-ease) backwards;
+}
+.tg-nav-pop-in::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+  animation: tg-scrim-out 260ms var(--tg-ease) both;
+}
+.tg-nav-pop-out {
+  will-change: transform;
+  box-shadow: -8px 0 28px -8px rgba(0, 0, 0, 0.22);
+  animation: tg-pop-out 260ms var(--tg-ease) both;
+}
+.tg-route-push {
+  overflow-x: clip;
+  will-change: transform;
+  box-shadow: -8px 0 28px -8px rgba(0, 0, 0, 0.2);
+  animation: tg-push-in 300ms var(--tg-ease) backwards;
+}
+.tg-route-pop {
+  overflow-x: clip;
+  will-change: transform;
+  animation: tg-route-pop 260ms var(--tg-ease) backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tg-nav-push-in,
+  .tg-nav-push-out,
+  .tg-nav-push-out::after,
+  .tg-nav-pop-in,
+  .tg-nav-pop-in::after,
+  .tg-nav-pop-out,
+  .tg-route-push,
+  .tg-route-pop {
+    animation: none !important;
+    box-shadow: none !important;
+    will-change: auto !important;
+  }
+}
+
+
