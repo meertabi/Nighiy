@@ -7,11 +7,11 @@ import React, {
 import { isMediaFocusActive } from '../lib/mediaFocus.ts';
 import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { isPerfLite, shouldYieldToScroll } from '../lib/perf.ts';
 import { detectHumanoidRig, type DetectedRig, type RigBoneInput, type RigSlot } from '../lib/buddyRig.ts';
+import { prepareGltfLoader } from '../lib/mate/mateAvatar.ts';
 import {
   DEFAULT_BUDDY_POSE,
   type BadgeMode,
@@ -51,18 +51,15 @@ const CACHE_STORAGE_NAME = 'p2p-buddy-glb-v1';
 
 const glbCache = new Map<string, Promise<GLTF>>();
 
-function detectSoftwareWebGL(): boolean {
+function isSoftwareWebGLContext(gl: WebGLRenderingContext | WebGL2RenderingContext | null): boolean {
+  if (!gl) return true;
   try {
-    const canvas = document.createElement('canvas');
-    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
-    if (!gl) return true;
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
     const gpu = String(gl.getParameter(param) || '');
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
     return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -121,8 +118,7 @@ function loadGlbCached(url: string): Promise<GLTF> {
 
   const promise = (async () => {
     const loader = new GLTFLoader();
-    // neziko.glb is meshopt-compressed (EXT_meshopt_compression); decoder is bundled inside `three`.
-    loader.setMeshoptDecoder(MeshoptDecoder);
+    await prepareGltfLoader(loader);
     try {
       const buffer = await fetchGlbBufferWithCache(url);
       return await new Promise<GLTF>((resolve, reject) => {
@@ -475,6 +471,9 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       if (!container) return;
 
       let disposed = false;
+      let contextLost = false;
+      let loadedReady = false;
+      let contextLostTimer = 0;
       let frameId = 0;
       let renderer: THREE.WebGLRenderer | null = null;
       let envRT: THREE.WebGLRenderTarget | null = null;
@@ -482,7 +481,6 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       let shadowMat: THREE.MeshBasicMaterial | null = null;
       let shadowTex: THREE.CanvasTexture | null = null;
 
-      const isSoftwareGl = detectSoftwareWebGL();
       // Potato mode: cheaper canvas (1x pixel ratio, no MSAA) and 30 fps rendering.
       const liteGl = isPerfLite();
 
@@ -490,7 +488,7 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
         renderer = new THREE.WebGLRenderer({
           alpha: true,
           premultipliedAlpha: false,
-          antialias: !isSoftwareGl && !liteGl,
+          antialias: !liteGl,
           powerPreference: 'high-performance',
         });
       } catch {
@@ -500,12 +498,14 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
             antialias: false,
             powerPreference: 'default',
           });
-        } catch {
+        } catch (err) {
+          console.warn('[buddy-3d-legacy] WebGL init failed:', err instanceof Error ? err.message : err);
           onFallbackRef.current?.('webgl_init_failed');
           return;
         }
       }
 
+      const isSoftwareGl = isSoftwareWebGLContext(renderer.getContext());
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.06;
@@ -520,14 +520,45 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       container.innerHTML = '';
       container.appendChild(renderer.domElement);
 
+      const scheduleLostFallback = () => {
+        if (contextLostTimer) window.clearTimeout(contextLostTimer);
+        if (document.visibilityState !== 'visible' || pausedRef.current) return;
+        contextLostTimer = window.setTimeout(() => {
+          contextLostTimer = 0;
+          if (!disposed && contextLost && document.visibilityState === 'visible' && !pausedRef.current) {
+            disposed = true;
+            onFallbackRef.current?.('webgl_context_lost');
+          }
+        }, 2500);
+      };
       const handleContextLost = (ev: Event) => {
         ev.preventDefault();
-        disposed = true;
+        contextLost = true;
         window.cancelAnimationFrame(frameId);
         window.clearTimeout(frameId);
-        onFallbackRef.current?.('webgl_context_lost');
+        frameId = 0;
+        scheduleLostFallback();
+      };
+      const handleContextRestored = () => {
+        contextLost = false;
+        if (contextLostTimer) {
+          window.clearTimeout(contextLostTimer);
+          contextLostTimer = 0;
+        }
+        if (!disposed && loadedReady) {
+          updateSize();
+          dirtyRef.current = true;
+          tick();
+        }
+      };
+      const handleContextVis = () => {
+        if (contextLost && document.visibilityState === 'visible') {
+          scheduleLostFallback();
+        }
       };
       renderer.domElement.addEventListener('webglcontextlost', handleContextLost, false);
+      renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored, false);
+      document.addEventListener('visibilitychange', handleContextVis);
 
       const scene = new THREE.Scene();
 
@@ -970,7 +1001,7 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
       let lastLiteFrameTs = 0;
 
       const tick = (ts?: number) => {
-        if (disposed || !renderer) return;
+        if (disposed || contextLost || !renderer) return;
 
         if (pausedRef.current || document.hidden || isMediaFocusActive()) {
           lastTs = performance.now();
@@ -1502,10 +1533,13 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
             };
           }
 
+          loadedReady = true;
           dirtyRef.current = true;
-          renderer.render(scene, camera);
-          if (!pausedRef.current) {
-            tick();
+          if (!contextLost) {
+            renderer.render(scene, camera);
+            if (!pausedRef.current) {
+              tick();
+            }
           }
 
           onReadyRef.current?.({
@@ -1523,18 +1557,22 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
         .catch((err) => {
           if (disposed) return;
           const msg = err instanceof Error ? err.message : 'glb_load_failed';
+          console.warn('[buddy-3d-legacy] Legacy avatar load failed:', modelUrl, msg);
           onFallbackRef.current?.(msg);
         });
 
       return () => {
         disposed = true;
+        if (contextLostTimer) window.clearTimeout(contextLostTimer);
         window.cancelAnimationFrame(frameId);
         window.cancelAnimationFrame(resizeRafId);
         window.clearTimeout(frameId);
         ro?.disconnect();
+        document.removeEventListener('visibilitychange', handleContextVis);
         mixer?.stopAllAction();
         if (renderer) {
           renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+          renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
           renderer.dispose();
         }
         envRT?.dispose();

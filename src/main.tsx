@@ -41,6 +41,11 @@ if (typeof window !== 'undefined') {
   if ('serviceWorker' in navigator) {
     registerSW({ immediate: true });
   }
+  if (typeof caches !== 'undefined') {
+    window.setTimeout(() => {
+      void caches.delete('p2p-buddy-3d-assets').catch(() => false);
+    }, 3000);
+  }
 
   // Round 43: warm the Apple-style emoji chunks of the most used emoji once the app is idle, so the
   // first chat / emoji panel shows them at once instead of swapping from the system emoji.

@@ -4,6 +4,7 @@ import { playBuddyVoice, stopBuddyVoice, VOICE_TAP_KEY } from '../lib/buddyVoice
 import { shouldYieldToScroll } from '../lib/perf.ts';
 import {
   DEFAULT_BUDDY_MODEL_URL,
+  syncBuddyModelsNow,
   useSelectedBuddyEmoteSettings,
   useSelectedBuddyVoices,
   useSelectedBuddyModelScale,
@@ -279,10 +280,14 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     simRef.current.runMove = roles?.runMove || 0;
   }, []);
   const [failedModelUrl, setFailedModelUrl] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
+  const autoRetryCountRef = useRef(0);
+  const webglDisabledRef = useRef(false);
   const prevSelectedUrlRef = useRef(selectedModelUrl);
   useEffect(() => {
     if (prevSelectedUrlRef.current !== selectedModelUrl) {
       prevSelectedUrlRef.current = selectedModelUrl;
+      autoRetryCountRef.current = 0;
       setFailedModelUrl(null);
       setLegacyModelUrl(null);
       setGlbStatus('loading');
@@ -313,10 +318,18 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     simRef.current.runMove = 0;
     pendingPerchClipRef.current = '';
     setWheel(null);
-  }, [activeModelUrl, legacyModelUrl]);
-  const handleMateFailure = useCallback(() => {
-    setLegacyModelUrl(activeModelUrl);
-  }, [activeModelUrl]);
+  }, [activeModelUrl, legacyModelUrl, retryTick]);
+
+  const recoverModelNow = useCallback((resetAutoCount = false) => {
+    if (webglDisabledRef.current) return;
+    if (resetAutoCount) autoRetryCountRef.current = 0;
+    setFailedModelUrl(null);
+    setLegacyModelUrl(null);
+    setGlbStatus('loading');
+    setRetryTick((n) => n + 1);
+    void syncBuddyModelsNow(true);
+  }, []);
+
   const handleModelFailure = useCallback(() => {
     if (activeModelUrl !== DEFAULT_BUDDY_MODEL_URL) {
       setFailedModelUrl(activeModelUrl);
@@ -325,6 +338,55 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       setGlbStatus('error');
     }
   }, [activeModelUrl]);
+
+  const handleMateFailure = useCallback(
+    (reason?: string) => {
+      if (reason === 'webgl_init_failed') {
+        webglDisabledRef.current = true;
+        setGlbStatus('error');
+        return;
+      }
+      setLegacyModelUrl(activeModelUrl);
+    },
+    [activeModelUrl]
+  );
+
+  useEffect(() => {
+    if (!isMounted || webglDisabledRef.current) return;
+    const isDegraded = glbStatus === 'error' || (failedModelUrl !== null && failedModelUrl === selectedModelUrl);
+    if (!isDegraded) return;
+
+    const retryDelays = [4000, 12000, 30000];
+    const delay = retryDelays[autoRetryCountRef.current];
+    let timer = 0;
+    if (delay !== undefined) {
+      timer = window.setTimeout(() => {
+        autoRetryCountRef.current += 1;
+        recoverModelNow(false);
+      }, delay);
+    }
+    const handleWakeRecover = () => {
+      if (document.visibilityState === 'visible') {
+        recoverModelNow(true);
+      }
+    };
+    const handleNativeRecover = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ type?: string; action?: string; event?: string } | string>).detail;
+      const evType = typeof detail === 'string' ? detail : detail?.type ?? detail?.action ?? detail?.event;
+      if (evType === 'foreground' || evType === 'ready') recoverModelNow(true);
+    };
+    window.addEventListener('online', handleWakeRecover);
+    window.addEventListener('pageshow', handleWakeRecover);
+    document.addEventListener('visibilitychange', handleWakeRecover);
+    window.addEventListener('p2p:native', handleNativeRecover);
+    return () => {
+      if (timer) window.clearTimeout(timer);
+      window.removeEventListener('online', handleWakeRecover);
+      window.removeEventListener('pageshow', handleWakeRecover);
+      document.removeEventListener('visibilitychange', handleWakeRecover);
+      window.removeEventListener('p2p:native', handleNativeRecover);
+    };
+  }, [failedModelUrl, glbStatus, isMounted, recoverModelNow, selectedModelUrl]);
 
   const [speech, setSpeech] = useState<string | null>(null);
   const [particles, setParticles] = useState<FloatingParticle[]>([]);
@@ -2038,6 +2100,9 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     }
 
     const now = Date.now();
+    if (glbStatus === 'error' || (failedModelUrl !== null && failedModelUrl === selectedModelUrl)) {
+      recoverModelNow(true);
+    }
     // PC: triple click opens the animation wheel.
     if (e.pointerType === 'mouse' && e.type === 'pointerup') {
       s.mouseClickCount = now - s.lastMouseClickAt < TRIPLE_CLICK_GAP_MS ? s.mouseClickCount + 1 : 1;
@@ -2142,7 +2207,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         ))}
 
         {glbStatus !== 'error' ? (
-          <GlbErrorBoundary key={activeModelUrl} onError={handleModelFailure}>
+          <GlbErrorBoundary key={`${activeModelUrl}#${retryTick}`} onError={handleModelFailure}>
             <Suspense fallback={null}>
               <div
                 className={
@@ -2153,11 +2218,12 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
               >
                 {legacyModelUrl === activeModelUrl ? (
                   <LazyChitandaGlbMate
-                    key={`legacy:${activeModelUrl}`}
+                    key={`legacy:${activeModelUrl}#${retryTick}`}
                     ref={glb3DRef}
                     modelUrl={activeModelUrl}
                     paused={!isVisible}
                     onReady={(report) => {
+                      autoRetryCountRef.current = 0;
                       sitClipSeatRef.current = Boolean(report.sitClip);
                       sitSeatRatioRef.current = 0.94;
                       sitTopRatioRef.current = 0.1;
@@ -2168,11 +2234,12 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
                   />
                 ) : (
                   <LazyMateBuddy3D
-                    key={`mate:${activeModelUrl}`}
+                    key={`mate:${activeModelUrl}#${retryTick}`}
                     ref={glb3DRef}
                     modelUrl={activeModelUrl}
                     paused={!isVisible}
                     onReady={(report) => {
+                      autoRetryCountRef.current = 0;
                       sitClipSeatRef.current = Boolean(report.sitClip);
                       sitSeatRatioRef.current = report.seatRatio ?? 0.94;
                       sitTopRatioRef.current = report.sitTopRatio ?? 0.1;

@@ -413,14 +413,20 @@ export default defineConfig(() => {
               },
             },
             {
+              urlPattern: ({ url }) =>
+                url.pathname.startsWith('/buddy/models/') || url.pathname.startsWith('/buddy/voices/'),
+              handler: 'NetworkOnly',
+            },
+            {
               urlPattern: ({ url }) => url.pathname.startsWith('/buddy/'),
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'p2p-buddy-3d-assets-v2',
-                networkTimeoutSeconds: 6,
+                networkTimeoutSeconds: 15,
                 expiration: {
                   maxEntries: 20,
                   maxAgeSeconds: 60 * 60 * 24 * 30,
+                  purgeOnQuotaError: true,
                 },
                 cacheableResponse: {
                   statuses: [200],

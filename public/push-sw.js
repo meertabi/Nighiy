@@ -13,6 +13,12 @@ async function readPushSoundPreference() {
   }
 }
 
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.delete('p2p-buddy-3d-assets').catch(() => false)
+  );
+});
+
 self.addEventListener('push', (event) => {
   if (!event.data) return;
 

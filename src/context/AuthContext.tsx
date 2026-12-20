@@ -7,6 +7,7 @@ import type {
   UserProfile,
 } from '../types/index.ts';
 import { apiRequest, getAuthToken, setAuthToken } from '../lib/api.ts';
+import { resetBuddyModelsState, syncBuddyModelsNow } from '../lib/buddyModels.ts';
 import { isReadingPaused, onReadingModeChange } from '../lib/books/readingMode.ts';
 import { isNativeBooksWindow } from '../lib/books/booksStandalone.ts';
 import {
@@ -473,6 +474,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setLoggedInHint(true);
     writeShellCache({ user: data.user, settings: data.settings });
     syncThemeWithServer(data.settings?.theme || data.user.theme);
+    if (!isNativeBooksWindow()) void syncBuddyModelsNow(true);
     await reconcileUserKeys(data.user.id);
   }, [reconcileUserKeys, syncThemeWithServer]);
 
@@ -766,6 +768,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       wsDisplacedRef.current = false;
       connectWs(restored.token);
+      if (!isNativeBooksWindow()) void syncBuddyModelsNow(true);
       void reconcileUserKeys(restored.user.id).catch(() => {});
       return true;
     }
@@ -773,6 +776,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // Cookie invalid/expired — purge optimistic shell cache immediately
     clearShellCache();
     clearCryptoSessionCaches();
+    resetBuddyModelsState();
     cachedUserIdRef.current = null;
     disconnectMeteredRealtime(null);
     disconnectWs();
@@ -897,6 +901,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (detail?.path === '/auth/me' || detail?.path === '/auth/session') {
         clearShellCache();
         clearCryptoSessionCaches();
+        resetBuddyModelsState();
         cachedUserIdRef.current = null;
         disconnectMeteredRealtime(null);
         disconnectWs();
@@ -1039,6 +1044,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setSettings(finalSettings);
         writeShellCache({ user: res.user, settings: finalSettings });
         connectWs(res.token);
+        if (!isNativeBooksWindow()) void syncBuddyModelsNow(true);
       } finally {
         setLoading(false);
       }
@@ -1127,6 +1133,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     clearShellCache();
     clearCryptoSessionCaches();
+    resetBuddyModelsState();
     await clearAllOfflineDataForUser(prevUserId).catch(() => {});
     if (prevUserId) {
       await clearDeviceKeyHistory(prevUserId).catch(() => {});

@@ -29,10 +29,58 @@ import {
   type VRMHumanBones,
 } from '@pixiv/three-vrm';
 import { detectHumanoidRig, type RigSlot } from '../buddyRig.ts';
+import { isNativeAndroid } from '../nativeAndroid.ts';
 import type { MateClipData } from './mateClips.ts';
 
 export const MATE_TARGET_HEIGHT = 1.55;
 const CACHE_STORAGE_NAME = 'p2p-buddy-glb-v1';
+
+function isAndroidWebViewEnv(): boolean {
+  if (isNativeAndroid()) return true;
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /\bAndroid\b/i.test(ua) && (/\bwv\b|; wv\)/i.test(ua) || /Version\/\d+\.\d+/i.test(ua));
+}
+
+/**
+ * Configures a GLTFLoader with Meshopt decompression readiness and Android WebView compatibility.
+ * Three.js defaults to ImageBitmapLoader (which uses fetch('blob:...')), which can fail in Android
+ * WebView; swapping parser.textureLoader to TextureLoader (<img> decoding) avoids broken textures.
+ */
+export async function prepareGltfLoader(loader: GLTFLoader): Promise<void> {
+  if (MeshoptDecoder.supported !== false) {
+    loader.setMeshoptDecoder(MeshoptDecoder);
+    if (MeshoptDecoder.ready) {
+      await MeshoptDecoder.ready.catch((err) => {
+        console.warn('[mate-avatar] MeshoptDecoder init warning:', err instanceof Error ? err.message : err);
+      });
+    }
+  }
+  if (isAndroidWebViewEnv()) {
+    loader.register((parser) => ({
+      name: 'P2P_WEBVIEW_TEXTURE_COMPAT',
+      beforeRoot() {
+        const p = parser as unknown as {
+          textureLoader?: THREE.Loader & { isImageBitmapLoader?: boolean };
+          options: {
+            manager?: THREE.LoadingManager;
+            crossOrigin?: string;
+            withCredentials?: boolean;
+            requestHeader?: Record<string, string>;
+          };
+        };
+        if (p.textureLoader?.isImageBitmapLoader) {
+          const tl = new THREE.TextureLoader(p.options.manager);
+          if (p.options.crossOrigin) tl.setCrossOrigin(p.options.crossOrigin);
+          if (p.options.withCredentials) tl.setWithCredentials(true);
+          if (p.options.requestHeader) tl.setRequestHeader(p.options.requestHeader);
+          p.textureLoader = tl;
+        }
+        return null;
+      },
+    }));
+  }
+}
 
 export interface MateAvatar {
   /** Wrapper group: normalized height, feet on y = 0, facing +Z. Add this to the scene. */
@@ -307,9 +355,9 @@ async function fetchBufferCached(url: string): Promise<ArrayBuffer> {
   return result.buf;
 }
 
-function parseGltf(buffer: ArrayBuffer): Promise<GLTF> {
+async function parseGltf(buffer: ArrayBuffer): Promise<GLTF> {
   const loader = new GLTFLoader();
-  loader.setMeshoptDecoder(MeshoptDecoder);
+  await prepareGltfLoader(loader);
   loader.register((parser) => new VRMLoaderPlugin(parser, { autoUpdateHumanBones: true }));
   return new Promise<GLTF>((resolve, reject) => loader.parse(buffer, '', resolve, reject));
 }

@@ -92,6 +92,7 @@ const DEFAULT_SELECTED: SelectedModel = { id: DEFAULT_BUDDY_MODEL_ID, url: DEFAU
 const listeners = new Set<(m: SelectedModel) => void>();
 let current: SelectedModel = loadSelected();
 let syncedOnce = false;
+let syncInFlight: Promise<BuddyModelsState> | null = null;
 
 function loadSelected(): SelectedModel {
   if (typeof window === 'undefined') return DEFAULT_SELECTED;
@@ -165,9 +166,47 @@ export function applyBuddyModelsState(state: BuddyModelsState): void {
 }
 
 export async function fetchBuddyModels(): Promise<BuddyModelsState> {
-  const state = await apiRequest<BuddyModelsState>('/buddy/models/me');
-  applyBuddyModelsState(state);
-  return state;
+  if (syncInFlight) return syncInFlight;
+  syncInFlight = (async () => {
+    const state = await apiRequest<BuddyModelsState>('/buddy/models/me');
+    syncedOnce = true;
+    lastSyncAt = Date.now();
+    applyBuddyModelsState(state);
+    return state;
+  })();
+  try {
+    return await syncInFlight;
+  } finally {
+    syncInFlight = null;
+  }
+}
+
+export async function syncBuddyModelsNow(force = false): Promise<BuddyModelsState | null> {
+  if (!force && syncedOnce) return null;
+  try {
+    return await fetchBuddyModels();
+  } catch {
+    return null;
+  }
+}
+
+export function resetBuddyModelsState(): void {
+  syncedOnce = false;
+  lastSyncAt = 0;
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  const changed =
+    current.id !== DEFAULT_SELECTED.id ||
+    current.url !== DEFAULT_SELECTED.url ||
+    current.scale !== DEFAULT_SELECTED.scale ||
+    current.name !== DEFAULT_SELECTED.name ||
+    Boolean(current.sharedClipsUrl) ||
+    Boolean(current.voices?.length);
+  current = DEFAULT_SELECTED;
+  if (changed) listeners.forEach((fn) => fn(DEFAULT_SELECTED));
 }
 
 export async function redeemBuddyModelCode(code: string): Promise<RedeemResult> {
@@ -175,6 +214,8 @@ export async function redeemBuddyModelCode(code: string): Promise<RedeemResult> 
     method: 'POST',
     body: JSON.stringify({ code }),
   });
+  syncedOnce = true;
+  lastSyncAt = Date.now();
   applyBuddyModelsState(res);
   return res;
 }
@@ -184,6 +225,8 @@ export async function selectBuddyModel(modelId: string): Promise<BuddyModelsStat
     method: 'POST',
     body: JSON.stringify({ modelId }),
   });
+  syncedOnce = true;
+  lastSyncAt = Date.now();
   applyBuddyModelsState(res);
   return res;
 }
@@ -199,15 +242,24 @@ function installBuddyResync(): void {
   if (resyncInstalled || typeof window === 'undefined') return;
   resyncInstalled = true;
   const maybeSync = (minGapMs: number) => {
-    if (document.visibilityState !== 'visible' || Date.now() - lastSyncAt < minGapMs) return;
+    if (document.visibilityState !== 'visible') return;
+    if (syncedOnce && Date.now() - lastSyncAt < minGapMs) return;
     lastSyncAt = Date.now();
     void fetchBuddyModels().catch(() => undefined);
   };
   document.addEventListener('visibilitychange', () => maybeSync(60_000));
   window.addEventListener('focus', () => maybeSync(60_000));
+  window.addEventListener('pageshow', () => maybeSync(15_000));
   window.addEventListener('online', () => maybeSync(5_000));
+  window.addEventListener('p2p:native', (evt) => {
+    const detail = (evt as CustomEvent<{ type?: string; action?: string; event?: string } | string>).detail;
+    const evType = typeof detail === 'string' ? detail : detail?.type ?? detail?.action ?? detail?.event;
+    if (evType === 'foreground' || evType === 'ready') maybeSync(5_000);
+  });
   window.setInterval(() => maybeSync(9 * 60_000), 10 * 60_000);
 }
+
+const SYNC_RETRY_DELAYS_MS = [3000, 8000, 20000];
 
 /** Selected model URL for the 3D buddy. Syncs with the server after login and when the app is reopened. */
 export function useSelectedBuddyModelUrl(enabled = true): string {
@@ -216,34 +268,33 @@ export function useSelectedBuddyModelUrl(enabled = true): string {
     const fn = (m: SelectedModel) => setUrl(m.url);
     listeners.add(fn);
     setUrl(current.url);
+    let cancelled = false;
     let retryTimer = 0;
+    let attempt = 0;
     if (enabled) {
       installBuddyResync();
     }
+    const run = () => {
+      if (cancelled || syncedOnce) return;
+      lastSyncAt = Date.now();
+      void fetchBuddyModels().catch(() => {
+        if (cancelled || syncedOnce) return;
+        const delay = SYNC_RETRY_DELAYS_MS[attempt];
+        if (delay !== undefined) {
+          attempt += 1;
+          retryTimer = window.setTimeout(run, delay);
+        }
+      });
+    };
     if (enabled && !syncedOnce) {
-      syncedOnce = true;
-      // Idle-time sync so it never competes with first paint.
-      const run = () => {
-        lastSyncAt = Date.now();
-        void fetchBuddyModels().catch(() => {
-          syncedOnce = false;
-          retryTimer = window.setTimeout(() => {
-            if (!syncedOnce) {
-              syncedOnce = true;
-              lastSyncAt = Date.now();
-              void fetchBuddyModels().catch(() => {
-                syncedOnce = false;
-              });
-            }
-          }, 5000);
-        });
-      };
+      // Idle-time sync so it never competes with first paint, backed by auth-ready hooks in AuthContext.
       const ric = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number })
         .requestIdleCallback;
-      if (typeof ric === 'function') ric(run, { timeout: 4000 });
-      else window.setTimeout(run, 1500);
+      if (typeof ric === 'function') ric(run, { timeout: 2500 });
+      else retryTimer = window.setTimeout(run, 800);
     }
     return () => {
+      cancelled = true;
       if (retryTimer) window.clearTimeout(retryTimer);
       listeners.delete(fn);
     };

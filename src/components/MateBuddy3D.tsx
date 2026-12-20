@@ -78,18 +78,15 @@ const CAM_DIST = 4.15;
 const CAM_Y = 0.82;
 const VIS_H = 2 * CAM_DIST * Math.tan(THREE.MathUtils.degToRad(CAM_FOV / 2));
 
-function detectSoftwareWebGL(): boolean {
+function isSoftwareWebGLContext(gl: WebGLRenderingContext | WebGL2RenderingContext | null): boolean {
+  if (!gl) return true;
   try {
-    const canvas = document.createElement('canvas');
-    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
-    if (!gl) return true;
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
     const gpu = String(gl.getParameter(param) || '');
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
     return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -300,9 +297,11 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
     if (!container) return;
 
     let disposed = false;
+    let contextLost = false;
+    let loadedReady = false;
+    let contextLostTimer = 0;
     let frameId = 0;
     let renderer: THREE.WebGLRenderer | null = null;
-    const isSoftwareGl = detectSoftwareWebGL();
     const liteGl = isPerfLite();
     // Weak phones (3–4 GB RAM, 4 cores): no antialiasing, 1x pixels, 30 fps. On a small buddy this
     // looks the same but uses about half the GPU time, so chats and scrolling stay smooth.
@@ -312,7 +311,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       renderer = new THREE.WebGLRenderer({
         alpha: true,
         premultipliedAlpha: false,
-        antialias: !isSoftwareGl && !weakGl,
+        antialias: !weakGl,
         powerPreference: 'high-performance',
       });
     } catch {
@@ -328,6 +327,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         return;
       }
     }
+    const isSoftwareGl = isSoftwareWebGLContext(renderer.getContext());
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.setClearColor(0x000000, 0);
     const maxDpr = window.innerWidth < 640 ? 1.25 : 1.5;
@@ -336,14 +336,44 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
+    const scheduleLostFallback = () => {
+      if (contextLostTimer) window.clearTimeout(contextLostTimer);
+      if (document.visibilityState !== 'visible' || pausedRef.current) return;
+      contextLostTimer = window.setTimeout(() => {
+        contextLostTimer = 0;
+        if (!disposed && contextLost && document.visibilityState === 'visible' && !pausedRef.current) {
+          disposed = true;
+          onFallbackRef.current?.('webgl_context_lost');
+        }
+      }, 2500);
+    };
     const handleContextLost = (ev: Event) => {
       ev.preventDefault();
-      disposed = true;
+      contextLost = true;
       window.cancelAnimationFrame(frameId);
       window.clearTimeout(frameId);
-      onFallbackRef.current?.('webgl_context_lost');
+      frameId = 0;
+      scheduleLostFallback();
+    };
+    const handleContextRestored = () => {
+      contextLost = false;
+      if (contextLostTimer) {
+        window.clearTimeout(contextLostTimer);
+        contextLostTimer = 0;
+      }
+      if (!disposed && loadedReady) {
+        updateSize();
+        tick();
+      }
+    };
+    const handleContextVis = () => {
+      if (contextLost && document.visibilityState === 'visible') {
+        scheduleLostFallback();
+      }
     };
     renderer.domElement.addEventListener('webglcontextlost', handleContextLost, false);
+    renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored, false);
+    document.addEventListener('visibilitychange', handleContextVis);
 
     const scene = new THREE.Scene();
     scene.add(new THREE.HemisphereLight(0xffffff, 0xc7d2e8, 1.1));
@@ -732,7 +762,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
     };
 
     const tick = (ts?: number) => {
-      if (disposed || !renderer) return;
+      if (disposed || contextLost || !renderer) return;
       if (pausedRef.current || document.hidden || isMediaFocusActive()) {
         lastTs = performance.now();
         frameId = window.setTimeout(() => tick(), 300);
@@ -766,6 +796,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
           av.dispose();
           return;
         }
+        loadedReady = true;
         avatar = av;
         // Per-instance copy: the model's own + shared animations are added next to the library.
         clipData = new Map(clips);
@@ -780,8 +811,10 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         play({ id: 'idle', loop: true, speed: 1, fade: 0.01 });
         frame(0.016);
         av.resetPhysics();
-        renderer.render(scene, camera);
-        tick();
+        if (!contextLost) {
+          renderer.render(scene, camera);
+          tick();
+        }
         // Headroom while sitting: how far below the sprite top the head is when seated
         // (lets the buddy skip perches too close to the screen top for this model's proportions).
         let sitTopRatio = 0.1;
@@ -890,16 +923,20 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       })
       .catch((err) => {
         if (disposed) return;
-        onFallbackRef.current?.(err instanceof Error ? err.message : 'mate_load_failed');
+        const msg = err instanceof Error ? err.message : 'mate_load_failed';
+        console.warn('[buddy-3d] Mate avatar load failed:', modelUrl, msg);
+        onFallbackRef.current?.(msg);
       });
 
     return () => {
       disposed = true;
       refreshEmotesRef.current = null;
+      if (contextLostTimer) window.clearTimeout(contextLostTimer);
       window.cancelAnimationFrame(frameId);
       window.clearTimeout(frameId);
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       ro?.disconnect();
+      document.removeEventListener('visibilitychange', handleContextVis);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerdown', onPointerMove);
       mixer?.stopAllAction();
@@ -909,6 +946,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       shadowTex.dispose();
       if (renderer) {
         renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+        renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
         renderer.dispose();
         renderer.forceContextLoss();
         renderer.domElement.remove();
