@@ -200,8 +200,45 @@ export async function openBookObject(file: Blob, format: BookFormat, fileName = 
   }
   const { makeBook } = await import('foliate-js/view.js');
   const book = await makeBook(namedFile(file, format, fileName));
+  indexBookResources(book);
   await repairNavigation(book);
   return sanitizeSections(book);
+}
+
+// Fallback O(1) manifest/spine indexes in case foliate-js runs outside the Vite transform plugin.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function indexBookResources(book: any): void {
+  const res = book?.resources;
+  if (!res || !Array.isArray(res.manifest) || !Array.isArray(res.spine)) return;
+  if (!res._byId) {
+    const byId = new Map<string, unknown>();
+    const byHref = new Map<string, unknown>();
+    const byProp = new Map<string, unknown>();
+    for (const item of res.manifest) {
+      if (item?.id && !byId.has(item.id)) byId.set(item.id, item);
+      if (item?.href && !byHref.has(item.href)) byHref.set(item.href, item);
+      if (Array.isArray(item?.properties)) {
+        for (const prop of item.properties) {
+          if (prop && !byProp.has(prop)) byProp.set(prop, item);
+        }
+      }
+    }
+    res._byId = byId;
+    res._byHref = byHref;
+    res._byProp = byProp;
+    res.getItemByID = (id: string) => byId.get(id);
+    res.getItemByHref = (href: string) => byHref.get(href);
+    res.getItemByProperty = (prop: string) => byProp.get(prop);
+  }
+  if (!res._spineIdx) {
+    const spineIdx = new Map<string, number>();
+    for (let i = 0; i < res.spine.length; i += 1) {
+      const idref = res.spine[i]?.idref;
+      if (idref && !spineIdx.has(idref)) spineIdx.set(idref, i);
+    }
+    res._spineIdx = spineIdx;
+    res.getSpineIndex = (idref: string) => spineIdx.get(idref) ?? -1;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -391,6 +428,8 @@ export async function repairNavigation(book: any): Promise<any> {
 // ---------------------------------------------------------------------------
 const HTML_TYPES = /^(application\/xhtml\+xml|text\/html|image\/svg\+xml)/i;
 
+const UNSAFE_ATTR_RE = /\bon[a-z]+\s*=|(?:javascript|vbscript)\s*:/i;
+
 function cleanMarkup(text: string, type: string): string {
   const mime = (type.split(';')[0] || 'text/html') as DOMParserSupportedType;
   let doc = new DOMParser().parseFromString(text, mime);
@@ -406,15 +445,17 @@ function cleanMarkup(text: string, type: string): string {
     const span = doc.createElementNS(el.namespaceURI || 'http://www.w3.org/1999/xhtml', 'span');
     el.replaceWith(span);
   });
-  doc.querySelectorAll('*').forEach((el) => {
-    for (const attr of Array.from(el.attributes)) {
-      const name = attr.name.toLowerCase();
-      if (name.startsWith('on')) el.removeAttribute(attr.name);
-      else if (/(^|:)(href|src|action|formaction|xlink:href)$/.test(name) && /^\s*(javascript|vbscript):/i.test(attr.value)) {
-        el.removeAttribute(attr.name);
+  if (UNSAFE_ATTR_RE.test(text)) {
+    doc.querySelectorAll('*').forEach((el) => {
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase();
+        if (name.startsWith('on')) el.removeAttribute(attr.name);
+        else if (/(^|:)(href|src|action|formaction|xlink:href)$/.test(name) && /^\s*(javascript|vbscript):/i.test(attr.value)) {
+          el.removeAttribute(attr.name);
+        }
       }
-    }
-  });
+    });
+  }
   doc.querySelectorAll('form, input, button, textarea, select').forEach((el) => el.setAttribute('disabled', ''));
   if (doc.documentElement && mime === 'text/html' && doc.doctype) {
     return `<!DOCTYPE html>${doc.documentElement.outerHTML}`;

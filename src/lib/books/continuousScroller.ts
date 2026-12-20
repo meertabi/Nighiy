@@ -121,6 +121,8 @@ function visibleRange(doc: Document, start: number, end: number): Range {
 
 interface Slot {
   index: number;
+  pos: number;
+  top: number;
   el: HTMLDivElement;
   frame: HTMLIFrameElement | null;
   doc: Document | null;
@@ -143,10 +145,14 @@ export class ContinuousScroller extends HTMLElement {
   #content: HTMLDivElement;
   #slots: Slot[] = [];
   #byIndex = new Map<number, Slot>();
+  #activeSlots = new Set<Slot>();
   #styles: any = null;
   #styleMap = new WeakMap<Document, [HTMLStyleElement, HTMLStyleElement]>();
   #pxPerByte = 0.42;
+  #lastAppliedPxPerByte = 0.42;
   #learned = 0;
+  #learnTimer = 0;
+  #paddingTop = 48;
   #raf = 0;
   #relocateTimer = 0;
   #navigating = 0;
@@ -175,9 +181,9 @@ export class ContinuousScroller extends HTMLElement {
         background: transparent;
       }
       #content { position: relative; width: 100%; box-sizing: border-box; }
-      .slot { position: relative; width: 100%; overflow: hidden; contain: layout paint; }
+      .slot { position: relative; width: 100%; overflow: hidden; contain: strict; content-visibility: auto; }
       .slot > iframe { display: block; width: 100%; border: 0; }
-      .slot.is-empty::after {
+      .slot.is-loading::after {
         content: ''; position: absolute; left: 50%; top: 48px; width: 22px; height: 22px; margin-left: -11px;
         border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; opacity: .25;
         animation: p2p-spin .9s linear infinite;
@@ -262,13 +268,19 @@ export class ContinuousScroller extends HTMLElement {
       .filter(({ s }: any) => s && s.linear !== 'no');
     const list = linear.length ? linear : this.sections.map((s: any, index: number) => ({ s, index }));
     const { margin } = this.#layout();
+    this.#paddingTop = margin;
     this.#content.style.paddingTop = `${margin}px`;
     this.#content.style.paddingBottom = `${margin * 2}px`;
-    for (const { index } of list) {
+    const frag = document.createDocumentFragment();
+    let y = margin;
+    for (let pos = 0; pos < list.length; pos += 1) {
+      const { index } = list[pos];
       const el = document.createElement('div');
       el.className = 'slot is-empty';
       const slot: Slot = {
         index,
+        pos,
+        top: y,
         el,
         frame: null,
         doc: null,
@@ -282,10 +294,12 @@ export class ContinuousScroller extends HTMLElement {
       };
       slot.height = this.#estimate(slot);
       el.style.height = `${slot.height}px`;
-      this.#content.append(el);
+      y += slot.height;
+      frag.append(el);
       this.#slots.push(slot);
       this.#byIndex.set(index, slot);
     }
+    this.#content.append(frag);
     this.#lastWidth = Math.round(this.#container.clientWidth);
   }
 
@@ -294,18 +308,29 @@ export class ContinuousScroller extends HTMLElement {
     return Math.max(160, Math.round(size * this.#pxPerByte));
   }
 
+  #recomputeTops(fromPos = 0): void {
+    const slots = this.#slots;
+    if (!slots.length) return;
+    const start = Math.max(0, fromPos);
+    let y = start === 0 ? this.#paddingTop : slots[start - 1].top + slots[start - 1].height;
+    for (let i = start; i < slots.length; i += 1) {
+      slots[i].top = y;
+      y += slots[i].height;
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Position keeping
   // ---------------------------------------------------------------------------
   #slotAt(y: number): Slot | null {
-    // binary search over the slot tops
+    // binary search over cached slot tops (no forced layout reads)
     const slots = this.#slots;
     if (!slots.length) return null;
     let lo = 0;
     let hi = slots.length - 1;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
-      if (slots[mid].el.offsetTop <= y) lo = mid;
+      if (slots[mid].top <= y) lo = mid;
       else hi = mid - 1;
     }
     return slots[lo];
@@ -324,21 +349,22 @@ export class ContinuousScroller extends HTMLElement {
       fn();
       return;
     }
-    const before = anchor.el.offsetTop;
+    const before = anchor.top;
     const beforeH = anchor.height;
     const offset = c.scrollTop - before;
     fn();
-    const after = anchor.el.offsetTop;
+    const after = anchor.top;
     let nextTop = after + offset;
     if (anchor.height !== beforeH && beforeH > 0 && offset > 0) nextTop = after + offset * (anchor.height / beforeH);
     if (Math.abs(nextTop - c.scrollTop) >= 1) c.scrollTop = nextTop;
   }
 
-  #setSlotHeight(slot: Slot, h: number): void {
+  #setSlotHeight(slot: Slot, h: number): boolean {
     const height = Math.max(40, Math.round(h));
-    if (height === slot.height) return;
+    if (height === slot.height) return false;
     slot.height = height;
     slot.el.style.height = `${height}px`;
+    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -364,25 +390,22 @@ export class ContinuousScroller extends HTMLElement {
     const wantFrom = top - vh * 1.2;
     const wantTo = top + vh * 2.4;
     const first = this.#slotAt(Math.max(0, wantFrom));
-    const startIdx = first ? this.#slots.indexOf(first) : 0;
+    const startIdx = first ? first.pos : 0;
     for (let i = startIdx; i < this.#slots.length; i += 1) {
       const s = this.#slots[i];
-      const sTop = s.el.offsetTop;
-      if (sTop > wantTo) break;
+      if (s.top > wantTo) break;
       if (s.state === 'empty') void this.#load(s);
     }
     // unload far away chapters (keep their measured height so nothing moves)
-    const loaded = this.#slots.filter((s) => s.state !== 'empty');
-    if (loaded.length > MAX_LOADED) {
-      const far = loaded
-        .map((s) => {
-          const sTop = s.el.offsetTop;
-          const dist = sTop > top ? sTop - (top + vh) : top - (sTop + s.height);
-          return { s, dist };
-        })
-        .filter((x) => x.dist > vh * 3 && x.s.state === 'ready')
-        .sort((a, b) => b.dist - a.dist);
-      for (const { s } of far.slice(0, loaded.length - MAX_LOADED)) this.#unload(s);
+    if (this.#activeSlots.size > MAX_LOADED) {
+      const far: { s: Slot; dist: number }[] = [];
+      for (const s of this.#activeSlots) {
+        if (s.state !== 'ready') continue;
+        const dist = s.top > top ? s.top - (top + vh) : top - (s.top + s.height);
+        if (dist > vh * 3) far.push({ s, dist });
+      }
+      far.sort((a, b) => b.dist - a.dist);
+      for (const { s } of far.slice(0, this.#activeSlots.size - MAX_LOADED)) this.#unload(s);
     }
   }
 
@@ -397,6 +420,8 @@ export class ContinuousScroller extends HTMLElement {
     slot.doc = null;
     slot.state = 'empty';
     slot.loading = null;
+    this.#activeSlots.delete(slot);
+    slot.el.classList.remove('is-loading');
     slot.el.classList.add('is-empty');
     try {
       this.sections[slot.index]?.unload?.();
@@ -445,27 +470,55 @@ export class ContinuousScroller extends HTMLElement {
     this.#preserve(() => {
       slot.frame!.style.height = `${h}px`;
       if (slot.overlayer) slot.overlayer.element.style.height = `${h}px`;
-      this.#setSlotHeight(slot, h + CHAPTER_GAP);
+      if (this.#setSlotHeight(slot, h + CHAPTER_GAP)) this.#recomputeTops(slot.pos + 1);
       if (first) this.#learn(slot, h);
     });
     slot.overlayer?.redraw?.();
   }
 
-  /** Learn px-per-byte from real chapters and refresh the estimates of chapters not seen yet. */
+  /** Learn px-per-byte from real chapters and refresh estimates outside the current frame. */
   #learn(slot: Slot, h: number): void {
+    if (this.#learned >= 6) return;
     const size = Number(this.sections[slot.index]?.size) || 0;
     if (size < 1500) return;
     const ratio = h / size;
     this.#learned += 1;
     const w = 1 / Math.min(this.#learned, 6);
     this.#pxPerByte = this.#learned === 1 ? ratio : this.#pxPerByte * (1 - w) + ratio * w;
-    for (const s of this.#slots) if (!s.measured) this.#setSlotHeight(s, this.#estimate(s));
+    const drift = Math.abs(this.#pxPerByte - this.#lastAppliedPxPerByte) / Math.max(0.05, this.#lastAppliedPxPerByte);
+    if (this.#learned > 1 && drift < 0.08) return;
+    window.clearTimeout(this.#learnTimer);
+    this.#learnTimer = window.setTimeout(() => {
+      if (this.#destroyed) return;
+      this.#lastAppliedPxPerByte = this.#pxPerByte;
+      this.#preserve(() => {
+        let changed = false;
+        let firstPos = this.#slots.length;
+        for (const s of this.#slots) {
+          if (!s.measured && this.#setSlotHeight(s, this.#estimate(s))) {
+            changed = true;
+            if (s.pos < firstPos) firstPos = s.pos;
+          }
+        }
+        if (changed) this.#recomputeTops(firstPos + 1);
+      });
+    }, 120);
+  }
+
+  #isNearViewport(slot: Slot, marginScreens = 4): boolean {
+    const c = this.#container;
+    const vh = c.clientHeight || window.innerHeight;
+    const top = c.scrollTop;
+    const dist = slot.top > top ? slot.top - (top + vh) : top - (slot.top + slot.height);
+    return dist <= vh * marginScreens;
   }
 
   #load(slot: Slot): Promise<void> {
     if (slot.state === 'ready') return Promise.resolve();
     if (slot.loading) return slot.loading;
     slot.state = 'loading';
+    this.#activeSlots.add(slot);
+    slot.el.classList.add('is-loading');
     const token = ++slot.token;
     slot.loading = (async () => {
       let src: string;
@@ -475,9 +528,15 @@ export class ContinuousScroller extends HTMLElement {
         console.warn(e);
         slot.state = 'empty';
         slot.loading = null;
+        this.#activeSlots.delete(slot);
+        slot.el.classList.remove('is-loading');
         return;
       }
       if (token !== slot.token || this.#destroyed) return;
+      if (!this.#navigating && !this.#isNearViewport(slot)) {
+        this.#unload(slot);
+        return;
+      }
       const frame = document.createElement('iframe');
       frame.setAttribute('sandbox', 'allow-same-origin allow-scripts');
       frame.setAttribute('scrolling', 'no');
@@ -493,8 +552,7 @@ export class ContinuousScroller extends HTMLElement {
       if (token !== slot.token || this.#destroyed) return;
       const doc = frame.contentDocument;
       if (!doc) {
-        slot.state = 'empty';
-        slot.loading = null;
+        this.#unload(slot);
         return;
       }
       slot.doc = doc;
@@ -527,7 +585,7 @@ export class ContinuousScroller extends HTMLElement {
         })
       );
       slot.state = 'ready';
-      slot.el.classList.remove('is-empty');
+      slot.el.classList.remove('is-empty', 'is-loading');
       frame.style.visibility = '';
       this.#measure(slot);
       const ro = new ResizeObserver(() => {
@@ -546,19 +604,22 @@ export class ContinuousScroller extends HTMLElement {
   }
 
   #relayoutAll(): void {
+    const { margin } = this.#layout();
+    this.#paddingTop = margin;
+    this.#content.style.paddingTop = `${margin}px`;
+    this.#content.style.paddingBottom = `${margin * 2}px`;
     this.#preserve(() => {
+      let changed = false;
       for (const s of this.#slots) {
         if (s.state !== 'ready') {
-          if (!s.measured) this.#setSlotHeight(s, this.#estimate(s));
+          if (!s.measured && this.#setSlotHeight(s, this.#estimate(s))) changed = true;
           continue;
         }
         this.#applyLayout(s);
       }
+      if (changed) this.#recomputeTops(0);
     });
-    for (const s of this.#slots) if (s.state === 'ready') this.#measure(s);
-    const { margin } = this.#layout();
-    this.#content.style.paddingTop = `${margin}px`;
-    this.#content.style.paddingBottom = `${margin * 2}px`;
+    for (const s of this.#activeSlots) if (s.state === 'ready') this.#measure(s);
   }
 
   // ---------------------------------------------------------------------------
@@ -576,9 +637,9 @@ export class ContinuousScroller extends HTMLElement {
 
   setStyles(styles: any): void {
     this.#styles = styles;
-    for (const s of this.#slots) if (s.doc) this.#writeStyles(s.doc);
+    for (const s of this.#activeSlots) if (s.doc) this.#writeStyles(s.doc);
     requestAnimationFrame(() => {
-      for (const s of this.#slots) if (s.state === 'ready') this.#measure(s);
+      for (const s of this.#activeSlots) if (s.state === 'ready') this.#measure(s);
     });
   }
 
@@ -594,7 +655,7 @@ export class ContinuousScroller extends HTMLElement {
       return;
     }
     const c = this.#container;
-    const slotTop = slot.el.offsetTop;
+    const slotTop = slot.top;
     const start = Math.max(0, this.#readingLine() - slotTop);
     const end = Math.max(start + 1, c.scrollTop + c.clientHeight - slotTop);
     let range: Range | null = null;
@@ -641,7 +702,7 @@ export class ContinuousScroller extends HTMLElement {
   #scrollToTarget(slot: Slot, target: any): void {
     const c = this.#container;
     const { margin } = this.#layout();
-    const slotTop = slot.el.offsetTop;
+    const slotTop = slot.top;
     let y = slotTop;
     if (target && typeof target === 'object' && (target.getClientRects || target.startContainer)) {
       try {
@@ -667,7 +728,13 @@ export class ContinuousScroller extends HTMLElement {
 
   async scrollToAnchor(anchor: any, select?: boolean): Promise<void> {
     const doc = anchor?.startContainer?.ownerDocument || anchor?.ownerDocument;
-    const slot = this.#slots.find((s) => s.doc && s.doc === doc);
+    let slot: Slot | undefined;
+    for (const s of this.#activeSlots) {
+      if (s.doc && s.doc === doc) {
+        slot = s;
+        break;
+      }
+    }
     if (!slot) return;
     this.#scrollToTarget(slot, anchor);
     this.#emitRelocate(select ? 'selection' : 'anchor');
@@ -690,7 +757,7 @@ export class ContinuousScroller extends HTMLElement {
 
   #currentIndexPos(): number {
     const slot = this.#slotAt(this.#readingLine());
-    return slot ? this.#slots.indexOf(slot) : 0;
+    return slot ? slot.pos : 0;
   }
 
   prevSection(): Promise<void> {
@@ -715,9 +782,11 @@ export class ContinuousScroller extends HTMLElement {
   }
 
   getContents(): { index: number; overlayer: any; doc: Document }[] {
-    return this.#slots
-      .filter((s) => s.state === 'ready' && s.doc)
-      .map((s) => ({ index: s.index, overlayer: s.overlayer, doc: s.doc as Document }));
+    const out: { index: number; overlayer: any; doc: Document }[] = [];
+    for (const s of this.#activeSlots) {
+      if (s.state === 'ready' && s.doc) out.push({ index: s.index, overlayer: s.overlayer, doc: s.doc });
+    }
+    return out;
   }
 
   focusView(): void {
@@ -728,10 +797,11 @@ export class ContinuousScroller extends HTMLElement {
   destroy(): void {
     this.#destroyed = true;
     window.clearTimeout(this.#relocateTimer);
+    window.clearTimeout(this.#learnTimer);
     if (this.#raf) cancelAnimationFrame(this.#raf);
     this.#resizeObs.disconnect();
     this.#container.removeEventListener('scroll', this.#onScroll);
-    for (const s of this.#slots) if (s.state !== 'empty') this.#unload(s);
+    for (const s of Array.from(this.#activeSlots)) this.#unload(s);
   }
 }
 

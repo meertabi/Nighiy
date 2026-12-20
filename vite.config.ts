@@ -52,6 +52,161 @@ export default defineConfig(() => {
           };
         },
       },
+      // P2P Books large-EPUB performance (e.g. 2,000+ chapters):
+      // - epub.js: replace O(N) manifest/spine linear scans with O(1) Map indexes (eliminates ~5M comparisons in init on 2,237 chapters).
+      // - progress.js: O(1) prefix-sum getProgress, O(log N) binary-search getSection, sync fast path in TOCProgress.init.
+      // - view.js: yield periodically during full-book search and only attach overlayer annotations for mounted chapters.
+      {
+        name: 'p2p-books-large-epub',
+        enforce: 'pre',
+        transform(code, id) {
+          if (!id.includes('foliate-js')) return null;
+          let next = code;
+          if (id.endsWith('/epub.js') || id.endsWith('\\epub.js')) {
+            next = next
+              .replace(
+                '        this.manifest = $$($manifest, \'item\')\n            .map(getAttributes(\'href\', \'id\', \'media-type\', \'properties\', \'media-overlay\'))\n            .map(item => {\n                item.href = resolveHref(item.href)\n                item.properties = item.properties?.split(/\\s/)\n                return item\n            })\n        this.spine = $$itemref\n            .map(getAttributes(\'idref\', \'id\', \'linear\', \'properties\'))\n            .map(item => (item.properties = item.properties?.split(/\\s/), item))',
+                `        this.manifest = $$($manifest, 'item')
+            .map(getAttributes('href', 'id', 'media-type', 'properties', 'media-overlay'))
+            .map(item => {
+                item.href = resolveHref(item.href)
+                item.properties = item.properties?.split(/\\s/)
+                return item
+            })
+        this._byId = new Map()
+        this._byHref = new Map()
+        this._byProp = new Map()
+        for (const item of this.manifest) {
+            if (item.id && !this._byId.has(item.id)) this._byId.set(item.id, item)
+            if (item.href && !this._byHref.has(item.href)) this._byHref.set(item.href, item)
+            if (item.properties) {
+                for (const prop of item.properties) {
+                    if (prop && !this._byProp.has(prop)) this._byProp.set(prop, item)
+                }
+            }
+        }
+        this.spine = $$itemref
+            .map(getAttributes('idref', 'id', 'linear', 'properties'))
+            .map(item => (item.properties = item.properties?.split(/\\s/), item))
+        this._spineIdx = new Map()
+        for (let i = 0; i < this.spine.length; i++) {
+            const idref = this.spine[i].idref
+            if (idref && !this._spineIdx.has(idref)) this._spineIdx.set(idref, i)
+        }`
+              )
+              .replace(
+                `    getItemByID(id) {
+        return this.manifest.find(item => item.id === id)
+    }
+    getItemByHref(href) {
+        return this.manifest.find(item => item.href === href)
+    }
+    getItemByProperty(prop) {
+        return this.manifest.find(item => item.properties?.includes(prop))
+    }`,
+                `    getItemByID(id) {
+        return this._byId ? this._byId.get(id) : this.manifest.find(item => item.id === id)
+    }
+    getItemByHref(href) {
+        return this._byHref ? this._byHref.get(href) : this.manifest.find(item => item.href === href)
+    }
+    getItemByProperty(prop) {
+        return this._byProp ? this._byProp.get(prop) : this.manifest.find(item => item.properties?.includes(prop))
+    }
+    getSpineIndex(idref) {
+        return this._spineIdx ? (this._spineIdx.get(idref) ?? -1) : this.spine.findIndex(item => item.idref === idref)
+    }`
+              )
+              .replace(
+                'const index = this.spine.findIndex(item => item.idref === idref)',
+                'const index = this.getSpineIndex(idref)'
+              )
+              .replace(
+                'const index = this.resources.spine.findIndex(({ idref }) => idref === item.id)',
+                'const index = this.resources.getSpineIndex ? this.resources.getSpineIndex(item.id) : this.resources.spine.findIndex(({ idref }) => idref === item.id)'
+              )
+              .replace(
+                '        this.manifest = resources.manifest\n        this.assets = resources.manifest',
+                '        this.manifest = resources.manifest\n        this._byHref = resources._byHref ?? new Map(this.manifest.map(m => [m.href, m]))\n        this.assets = resources.manifest'
+              )
+              .replace(
+                'const item = this.manifest.find(item => item.href === path)',
+                'const item = this._byHref ? this._byHref.get(path) : this.manifest.find(item => item.href === path)'
+              );
+          } else if (id.endsWith('/progress.js') || id.endsWith('\\progress.js')) {
+            next = next
+              .replace(
+                'const [id, fragment] = await splitHref(item?.href) ?? []',
+                'const split = splitHref(item?.href)\n            const [id, fragment] = (split && typeof split.then === \'function\' ? await split : split) ?? []'
+              )
+              .replace(
+                '        this.sizeTotal = this.sizes.reduce((a, b) => a + b, 0)\n        this.sectionFractions = this.#getSectionFractions()',
+                `        this.prefixSizes = new Array(this.sizes.length + 1)
+        this.prefixSizes[0] = 0
+        let _acc = 0
+        for (let i = 0; i < this.sizes.length; i++) {
+            _acc += this.sizes[i]
+            this.prefixSizes[i + 1] = _acc
+        }
+        this.sizeTotal = _acc
+        this.sectionFractions = this.#getSectionFractions()`
+              )
+              .replace(
+                'const sizeBefore = sizes.slice(0, index).reduce((a, b) => a + b, 0)',
+                'const sizeBefore = this.prefixSizes ? (this.prefixSizes[index] ?? 0) : sizes.slice(0, index).reduce((a, b) => a + b, 0)'
+              )
+              .replace(
+                'let index = this.sectionFractions.findIndex(x => x > fraction) - 1',
+                `let lo = 0, hi = this.sectionFractions.length - 1
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1
+            if (this.sectionFractions[mid] <= fraction) lo = mid + 1
+            else hi = mid
+        }
+        let index = (this.sectionFractions[lo] > fraction ? lo : this.sectionFractions.length) - 1`
+              );
+          } else if (id.endsWith('/view.js') || id.endsWith('\\view.js')) {
+            next = next
+              .replace(
+                `    async * #searchBook(matcher, query) {
+        const { sections } = this.book
+        for (const [index, { createDocument }] of sections.entries()) {
+            if (!createDocument) continue
+            const doc = await createDocument()
+            const subitems = Array.from(matcher(doc, query), ({ range, excerpt }) =>
+                ({ cfi: this.getCFI(index, range), excerpt }))
+            const progress = (index + 1) / sections.length
+            yield { progress }
+            if (subitems.length) yield { index, subitems }
+        }
+    }`,
+                `    async * #searchBook(matcher, query) {
+        const { sections } = this.book
+        let sliceStart = performance.now()
+        for (const [index, { createDocument }] of sections.entries()) {
+            if (!createDocument) continue
+            const doc = await createDocument()
+            const subitems = Array.from(matcher(doc, query), ({ range, excerpt }) =>
+                ({ cfi: this.getCFI(index, range), excerpt }))
+            const progress = (index + 1) / sections.length
+            yield { progress }
+            if (subitems.length) yield { index, subitems }
+            if (performance.now() - sliceStart > 12) {
+                await new Promise(r => setTimeout(r, 0))
+                sliceStart = performance.now()
+            }
+        }
+    }`
+              )
+              .replace(
+                '                for (const item of list) this.addAnnotation(item)',
+                '                if (this.#getOverlayer(result.index)) for (const item of list) this.addAnnotation(item)'
+              );
+          }
+          if (next === code) return null;
+          return { code: next, map: null };
+        },
+      },
       // P2P Books home-screen icons (stored as text in src/lib/books/booksIconsData.ts).
       // Emitted before the PWA plugin builds its precache list, so they work offline too.
       {

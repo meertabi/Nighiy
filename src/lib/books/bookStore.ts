@@ -243,6 +243,42 @@ export async function getFile(uid: string, hash: string): Promise<File | null> {
   return new File([rec.blob], rec.name || 'book', { type: rec.blob.type || '' });
 }
 
+export async function hasStoredFile(uid: string, hash: string): Promise<boolean> {
+  try {
+    const count = await tx<number>('files', 'readonly', (s) => s.count(bookKey(uid, hash)));
+    return count > 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function listStoredFileKeys(uid: string): Promise<Set<string>> {
+  const prefix = `${uid}:`;
+  const out = new Set<string>();
+  try {
+    const keys = await tx<IDBValidKey[]>('files', 'readonly', (s) => {
+      if (typeof IDBKeyRange !== 'undefined') {
+        return s.getAllKeys(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+      }
+      return s.getAllKeys();
+    });
+    for (const k of keys || []) {
+      if (typeof k === 'string' && k.startsWith(prefix)) out.add(k);
+    }
+  } catch {
+    // Fallback if getAllKeys/bound is unavailable on an older WebKit build
+    try {
+      const keys = await tx<IDBValidKey[]>('files', 'readonly', (s) => s.getAllKeys());
+      for (const k of keys || []) {
+        if (typeof k === 'string' && k.startsWith(prefix)) out.add(k);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return out;
+}
+
 export async function deleteFile(uid: string, hash: string): Promise<void> {
   await tx('files', 'readwrite', (s) => s.delete(bookKey(uid, hash)));
 }

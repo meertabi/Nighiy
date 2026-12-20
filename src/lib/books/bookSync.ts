@@ -15,6 +15,7 @@ import {
   clearPrefsDirty,
   getBook,
   listAllBookRecords,
+  listStoredFileKeys,
   loadPrefs,
   prefsDirty,
   putBook,
@@ -84,7 +85,12 @@ function toServer(b: LocalBook): ServerBook {
 }
 
 /** Merge a server row into the device record (newest position wins; notes are unioned). */
-function mergeIntoLocal(uid: string, local: LocalBook | undefined, s: ServerBook): LocalBook {
+function mergeIntoLocal(
+  uid: string,
+  local: LocalBook | undefined,
+  s: ServerBook,
+  storedFileExists: boolean
+): LocalBook {
   const base: LocalBook = local ?? {
     key: bookKey(uid, s.hash),
     uid,
@@ -95,7 +101,7 @@ function mergeIntoLocal(uid: string, local: LocalBook | undefined, s: ServerBook
     fileName: '',
     sizeBytes: s.sizeBytes,
     cover: null,
-    hasFile: false,
+    hasFile: storedFileExists,
     progress: 0,
     location: null,
     chapter: '',
@@ -108,6 +114,7 @@ function mergeIntoLocal(uid: string, local: LocalBook | undefined, s: ServerBook
     deletedAt: null,
     dirty: false,
   };
+  const hasFile = Boolean(base.hasFile || storedFileExists);
   const serverNewer = s.updatedAt > base.updatedAt;
   const highlights = mergeById(base.highlights, s.highlights || []);
   const bookmarks = mergeById(base.bookmarks, s.bookmarks || []);
@@ -116,9 +123,10 @@ function mergeIntoLocal(uid: string, local: LocalBook | undefined, s: ServerBook
     highlights.length > (s.highlights || []).length || bookmarks.length > (s.bookmarks || []).length;
   return {
     ...base,
+    hasFile,
     ...(serverNewer
       ? {
-          title: base.hasFile && base.title ? base.title : s.title || base.title,
+          title: hasFile && base.title ? base.title : s.title || base.title,
           author: base.author || s.author,
           progress: s.progress,
           location: s.location,
@@ -152,12 +160,27 @@ export function syncLibrary(uid: string): Promise<boolean> {
   syncing = (async () => {
     try {
       const res = await apiRequest<SyncResponse>('/books/sync');
-      const localAll = await listAllBookRecords(uid);
+      const [localAll, storedKeys] = await Promise.all([
+        listAllBookRecords(uid),
+        listStoredFileKeys(uid),
+      ]);
       const byHash = new Map(localAll.map((b) => [b.hash, b]));
       for (const s of res.books || []) {
-        const merged = mergeIntoLocal(uid, byHash.get(s.hash), s);
+        // Re-read the latest local record right before merging so a concurrent importBookFile()
+        // finishing while /books/sync was in flight is never overwritten back to hasFile: false.
+        const latest = (await getBook(uid, s.hash)) ?? byHash.get(s.hash);
+        const storedExists = storedKeys.has(bookKey(uid, s.hash));
+        const merged = mergeIntoLocal(uid, latest, s, storedExists);
         byHash.set(s.hash, merged);
         await putBook(merged);
+      }
+      // Reconcile any local-only records falsely flagged hasFile: false while bytes exist in IDB.
+      for (const b of byHash.values()) {
+        if (!b.deletedAt && !b.hasFile && storedKeys.has(b.key)) {
+          const healed = { ...b, hasFile: true };
+          byHash.set(b.hash, healed);
+          await putBook(healed);
+        }
       }
       // Reader settings
       const localPrefs = loadPrefs();

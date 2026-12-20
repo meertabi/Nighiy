@@ -164,6 +164,8 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   const [backTo, setBackTo] = useState<number | null>(null);
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
+  const [searchProgress, setSearchProgress] = useState(0);
+  const [searchCapped, setSearchCapped] = useState(false);
   const [results, setResults] = useState<{ label: string; items: { cfi: string; pre: string; match: string; post: string }[] }[]>([]);
   const [coverAnim, setCoverAnim] = useState(Boolean(originRect && coverUrl));
   // R50: full-screen illustration (double-tap / long-press a picture)
@@ -635,23 +637,29 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
         const isFxl = obj?.rendition?.layout === 'pre-paginated';
         if (!isFxl) {
           // Automatic reading font for the book's language (Urdu → Nastaliq, Hindi → Devanagari, ...).
-          // The font files come from the device cache when offline.
+          // On reopen, reuse the saved language right away so large EPUBs do not decompress 3 chapters before first paint.
           const within = <T,>(p: Promise<T>, ms: number, fallback: T) =>
             Promise.race([p.catch(() => fallback), new Promise<T>((r) => window.setTimeout(() => r(fallback), ms))]);
-          let detected = false;
-          bookLangRef.current = await within(
-            detectBookLanguage(obj).then((l) => ((detected = true), l)),
-            2500,
-            book.lang || ''
-          );
-          // bilingual book (e.g. English + Urdu): the second language's font is made ready too
-          const others = detected ? bookOtherLanguages(obj) : book.langs || [];
-          const sameOthers = (book.langs || []).join(',') === others.join(',');
-          if ((bookLangRef.current && bookLangRef.current !== book.lang) || (detected && !sameOthers)) {
-            void updateBook(uid, book.hash, { lang: bookLangRef.current || book.lang, langs: others }, { sync: false }).catch(() => undefined);
+          let others = book.langs || [];
+          if (book.lang) {
+            bookLangRef.current = book.lang;
+          } else {
+            let detected = false;
+            bookLangRef.current = await within(
+              detectBookLanguage(obj).then((l) => ((detected = true), l)),
+              2500,
+              ''
+            );
+            others = detected ? bookOtherLanguages(obj) : book.langs || [];
+            const sameOthers = (book.langs || []).join(',') === others.join(',');
+            if ((bookLangRef.current && bookLangRef.current !== book.lang) || (detected && !sameOthers)) {
+              void updateBook(uid, book.hash, { lang: bookLangRef.current || book.lang, langs: others }, { sync: false }).catch(() => undefined);
+            }
           }
-          const plans = [bookLangRef.current, ...others].map((l) => fontPlanFor(l));
-          await within(Promise.all(plans.map((p) => preloadFontPlan(p))).then((r) => r.every(Boolean)), 3000, false);
+          const plans = [bookLangRef.current, ...others].map((l) => fontPlanFor(l)).filter((p) => Boolean(p.font));
+          if (plans.length) {
+            await within(Promise.all(plans.map((p) => preloadFontPlan(p))).then((r) => r.every(Boolean)), 3000, false);
+          }
           if (cancelled) {
             obj?.destroy?.();
             return;
@@ -949,35 +957,73 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   // ---------------------------------------------------------------------------
   // Search
   // ---------------------------------------------------------------------------
+  const MAX_SEARCH_HITS = 250;
   const runSearch = async (q: string) => {
     const view = viewRef.current;
     if (!view || !q.trim()) return;
     const token = ++searchTokenRef.current;
     setSearching(true);
+    setSearchProgress(0);
+    setSearchCapped(false);
     setResults([]);
+    let lastFlush = 0;
+    let totalHits = 0;
+    let capped = false;
     try {
       const groups: typeof results = [];
       for await (const r of view.search({ query: q.trim() })) {
         if (token !== searchTokenRef.current) return;
         if (r === 'done') break;
-        if (r?.subitems) {
-          groups.push({
-            label: r.label || '',
-            items: r.subitems.slice(0, 60).map((s: Any) => ({
-              cfi: s.cfi,
-              pre: s.excerpt?.pre || '',
-              match: s.excerpt?.match || '',
-              post: s.excerpt?.post || '',
-            })),
-          });
-          setResults([...groups]);
+        if (typeof r?.progress === 'number') {
+          const now = performance.now();
+          if (now - lastFlush > 120 || r.progress >= 1) {
+            setSearchProgress(r.progress);
+            lastFlush = now;
+          }
         }
+        if (r?.subitems) {
+          const remaining = MAX_SEARCH_HITS - totalHits;
+          if (remaining > 0) {
+            const slice = r.subitems.slice(0, Math.min(60, remaining));
+            totalHits += slice.length;
+            groups.push({
+              label: r.label || '',
+              items: slice.map((s: Any) => ({
+                cfi: s.cfi,
+                pre: s.excerpt?.pre || '',
+                match: s.excerpt?.match || '',
+                post: s.excerpt?.post || '',
+              })),
+            });
+            const now = performance.now();
+            if (now - lastFlush > 120 || totalHits >= MAX_SEARCH_HITS) {
+              setResults([...groups]);
+              lastFlush = now;
+            }
+          }
+          if (totalHits >= MAX_SEARCH_HITS) {
+            capped = true;
+            setSearchCapped(true);
+            setResults([...groups]);
+            break;
+          }
+        }
+      }
+      if (token === searchTokenRef.current) {
+        setResults([...groups]);
+        setSearchProgress(1);
+        if (capped) setSearchCapped(true);
       }
     } catch {
       // ignore
     } finally {
       if (token === searchTokenRef.current) setSearching(false);
     }
+  };
+
+  const stopSearch = () => {
+    searchTokenRef.current += 1;
+    setSearching(false);
   };
 
   const closePanel = () => {
@@ -1015,30 +1061,51 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   const scrubValue = scrub ?? (Number.isFinite(loc?.fraction) ? (loc!.fraction as number) : 0) * 1000;
   const glass = 'pb-glass';
   const flat = useMemo(() => flatToc(toc), [toc]);
-  const tocActiveIdx = loc?.chapter ? flat.findIndex(({ item }) => item.label?.trim() === loc.chapter) : -1;
-  // "Contents" opens at once even for books with hundreds of chapters: the first frame shows only
-  // the rows around the current chapter, the full list follows right after the sheet slid in.
-  const [tocFull, setTocFull] = useState(false);
+  const tocIndexByLabel = useMemo(() => {
+    const m = new Map<string, number>();
+    for (let i = 0; i < flat.length; i += 1) {
+      const lbl = flat[i].item.label?.trim();
+      if (lbl && !m.has(lbl)) m.set(lbl, i);
+    }
+    return m;
+  }, [flat]);
+  const tocActiveIdx = loc?.chapter ? (tocIndexByLabel.get(loc.chapter) ?? -1) : -1;
+  // Virtualized Contents list: only ~30 rows are ever mounted regardless of book length (2,237+ chapters).
+  const TOC_ROW_H = 44;
+  const TOC_OVERSCAN = 12;
+  const [tocFilter, setTocFilter] = useState('');
+  const [tocScrollTop, setTocScrollTop] = useState(0);
+  const [tocViewportH, setTocViewportH] = useState(420);
   const tocListRef = useRef<HTMLDivElement | null>(null);
   const tocOpen = panel === 'toc' && tocTab === 'contents';
-  useEffect(() => {
-    if (!tocOpen) {
-      setTocFull(false);
-      return;
+  const tocFiltered = useMemo(() => {
+    const q = tocFilter.trim().toLowerCase();
+    if (!q) return flat.map((entry, origIdx) => ({ entry, origIdx }));
+    const out: { entry: { item: TocItem; depth: number }; origIdx: number }[] = [];
+    for (let i = 0; i < flat.length; i += 1) {
+      if ((flat[i].item.label || '').toLowerCase().includes(q)) out.push({ entry: flat[i], origIdx: i });
     }
-    const t = window.setTimeout(() => setTocFull(true), 240);
-    return () => window.clearTimeout(t);
+    return out;
+  }, [flat, tocFilter]);
+  const tocStart = Math.max(0, Math.floor(tocScrollTop / TOC_ROW_H) - TOC_OVERSCAN);
+  const tocEnd = Math.min(tocFiltered.length, Math.ceil((tocScrollTop + tocViewportH) / TOC_ROW_H) + TOC_OVERSCAN);
+  useEffect(() => {
+    if (!tocOpen) setTocFilter('');
   }, [tocOpen]);
-  const TOC_WINDOW = 40;
-  const tocStart = tocFull || flat.length <= TOC_WINDOW ? 0 : Math.max(0, Math.min(tocActiveIdx - 12, flat.length - TOC_WINDOW));
-  const tocEnd = tocFull ? flat.length : Math.min(flat.length, tocStart + TOC_WINDOW);
-  // Current chapter in view (before paint, so the list never jumps).
+  const tocActiveIdxRef = useRef(tocActiveIdx);
+  tocActiveIdxRef.current = tocActiveIdx;
+  // Scroll current chapter into view on open (before paint, so the list never jumps).
   useLayoutEffect(() => {
     if (!tocOpen) return;
     const list = tocListRef.current;
-    const row = list?.querySelector<HTMLElement>('[data-toc-on="1"]');
-    if (list && row) list.scrollTop = Math.max(0, row.offsetTop - list.clientHeight / 2 + row.offsetHeight / 2);
-  }, [tocOpen, tocFull]);
+    if (!list) return;
+    const vh = list.clientHeight || 420;
+    setTocViewportH(vh);
+    const active = tocActiveIdxRef.current;
+    const targetTop = active >= 0 ? Math.max(0, active * TOC_ROW_H - vh / 2 + TOC_ROW_H / 2) : 0;
+    list.scrollTop = targetTop;
+    setTocScrollTop(targetTop);
+  }, [tocOpen]);
 
   return (
     <div
@@ -1367,32 +1434,72 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
                       ))}
                     </div>
                   </div>
-                  <div className="pb-scroll flex-1 pb-3 relative" key={notesVersion} ref={tocListRef}>
+                  {tocTab === 'contents' && flat.length > 60 && (
+                    <div className="px-4 pb-2 relative">
+                      <Search className="w-3.5 h-3.5 absolute left-7 top-2.5" style={{ color: 'var(--pb-fg-2)' }} />
+                      <input
+                        value={tocFilter}
+                        onChange={(e) => {
+                          setTocFilter(e.target.value);
+                          setTocScrollTop(0);
+                          if (tocListRef.current) tocListRef.current.scrollTop = 0;
+                        }}
+                        placeholder={`Filter ${flat.length.toLocaleString()} chapters…`}
+                        className="pb-input"
+                        style={{ height: 34, paddingLeft: 32, fontSize: 13 }}
+                      />
+                    </div>
+                  )}
+                  <div
+                    className="pb-scroll flex-1 pb-3 relative"
+                    key={notesVersion}
+                    ref={tocListRef}
+                    onScroll={
+                      tocTab === 'contents'
+                        ? (e) => {
+                            const el = e.currentTarget;
+                            setTocScrollTop(el.scrollTop);
+                            if (el.clientHeight && el.clientHeight !== tocViewportH) setTocViewportH(el.clientHeight);
+                          }
+                        : undefined
+                    }
+                  >
                     {tocTab === 'contents' &&
-                      (flat.length ? (
-                        flat.slice(tocStart, tocEnd).map(({ item, depth }, j) => {
-                          const i = tocStart + j;
-                          const on = i === tocActiveIdx;
-                          return (
-                            <button
-                              key={`${item.href}-${i}`}
-                              type="button"
-                              data-toc-on={on ? '1' : undefined}
-                              className="pb-row pb-press"
-                              style={{ paddingLeft: 16 + depth * 16, color: on ? 'var(--pb-accent)' : undefined, fontWeight: on ? 700 : depth ? 400 : 600 }}
-                              onClick={() => {
-                                void jumpTo(item.href);
-                                setPanel(null);
-                              }}
-                            >
-                              <span className="flex-1 min-w-0 truncate">{item.label?.trim() || 'Untitled'}</span>
-                              {on && <Check className="w-4 h-4" />}
-                            </button>
-                          );
-                        })
+                      (tocFiltered.length ? (
+                        <div style={{ height: tocFiltered.length * TOC_ROW_H, position: 'relative' }}>
+                          {tocFiltered.slice(tocStart, tocEnd).map(({ entry: { item, depth }, origIdx }, j) => {
+                            const vIdx = tocStart + j;
+                            const on = origIdx === tocActiveIdx;
+                            return (
+                              <button
+                                key={`${item.href}-${origIdx}`}
+                                type="button"
+                                data-toc-on={on ? '1' : undefined}
+                                className="pb-row pb-press"
+                                style={{
+                                  position: 'absolute',
+                                  top: vIdx * TOC_ROW_H,
+                                  left: 0,
+                                  right: 0,
+                                  height: TOC_ROW_H,
+                                  paddingLeft: 16 + depth * 16,
+                                  color: on ? 'var(--pb-accent)' : undefined,
+                                  fontWeight: on ? 700 : depth ? 400 : 600,
+                                }}
+                                onClick={() => {
+                                  void jumpTo(item.href);
+                                  setPanel(null);
+                                }}
+                              >
+                                <span className="flex-1 min-w-0 truncate">{item.label?.trim() || 'Untitled'}</span>
+                                {on && <Check className="w-4 h-4 shrink-0" />}
+                              </button>
+                            );
+                          })}
+                        </div>
                       ) : (
                         <p className="px-4 py-6 text-center text-[14px]" style={{ color: 'var(--pb-fg-2)' }}>
-                          This book has no table of contents.
+                          {tocFilter.trim() ? `No chapters match “${tocFilter.trim()}”.` : 'This book has no table of contents.'}
                         </p>
                       ))}
                     {tocTab === 'bookmarks' &&
@@ -1496,9 +1603,25 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
                   </form>
                   <div className="pb-scroll flex-1 pb-3 min-h-[120px]">
                     {searching && (
-                      <div className="flex items-center gap-2 px-4 py-2 text-[13px]" style={{ color: 'var(--pb-fg-2)' }}>
-                        <Loader2 className="w-4 h-4 pb-spin" /> Searching…
+                      <div className="flex items-center justify-between gap-2 px-4 py-2 text-[13px]" style={{ color: 'var(--pb-fg-2)' }}>
+                        <span className="flex items-center gap-2">
+                          <Loader2 className="w-4 h-4 pb-spin" />
+                          Searching… {searchProgress > 0 ? `${Math.round(searchProgress * 100)}%` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          className="pb-press text-[12px] font-semibold px-2.5 py-1 rounded-full"
+                          style={{ background: 'rgba(127,127,127,.16)', color: 'var(--pb-fg)' }}
+                          onClick={stopSearch}
+                        >
+                          Stop
+                        </button>
                       </div>
+                    )}
+                    {searchCapped && (
+                      <p className="px-4 py-1.5 text-[12px]" style={{ color: 'var(--pb-fg-2)' }}>
+                        Showing the first {MAX_SEARCH_HITS} matches — refine your search for more specific results.
+                      </p>
                     )}
                     {!searching && query && results.length === 0 && (
                       <p className="px-4 py-6 text-center text-[14px]" style={{ color: 'var(--pb-fg-2)' }}>

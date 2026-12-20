@@ -34,7 +34,9 @@ import {
   type LocalBook,
   deleteFile,
   getBook,
+  hasStoredFile,
   listBooks,
+  listStoredFileKeys,
   readingSecondsToday,
   readingStreakDays,
   updateBook,
@@ -175,7 +177,15 @@ export default function P2PBooks({
 
   const reload = useCallback(async () => {
     try {
-      setBooks(await listBooks(userId));
+      const [list, storedKeys] = await Promise.all([listBooks(userId), listStoredFileKeys(userId)]);
+      const reconciled = list.map((b) => {
+        if (!b.hasFile && storedKeys.has(b.key)) {
+          void updateBook(userId, b.hash, { hasFile: true }, { sync: false }).catch(() => undefined);
+          return { ...b, hasFile: true };
+        }
+        return b;
+      });
+      setBooks(reconciled);
     } catch {
       showToast('Your library could not be loaded on this browser.', 'error');
     } finally {
@@ -203,16 +213,25 @@ export default function P2PBooks({
 
   const openReader = useCallback(
     (b: LocalBook, el?: HTMLElement | null) => {
+      const rect = el?.querySelector('.pb-cover')?.getBoundingClientRect() || el?.getBoundingClientRect() || null;
       if (!b.hasFile) {
-        attachForRef.current = b;
-        showToast('Add this book’s file from this device to continue where you left off.', 'info');
-        fileRef.current?.click();
+        void hasStoredFile(userId, b.hash).then((exists) => {
+          if (exists) {
+            const healed = { ...b, hasFile: true };
+            void updateBook(userId, b.hash, { hasFile: true }, { sync: false }).catch(() => undefined);
+            void reload();
+            setReading({ book: healed, rect });
+            return;
+          }
+          attachForRef.current = b;
+          showToast('Add this book’s file from this device to continue where you left off.', 'info');
+          fileRef.current?.click();
+        });
         return;
       }
-      const rect = el?.querySelector('.pb-cover')?.getBoundingClientRect() || el?.getBoundingClientRect() || null;
       setReading({ book: b, rect });
     },
-    [showToast]
+    [reload, showToast, userId]
   );
 
   const importFiles = useCallback(
