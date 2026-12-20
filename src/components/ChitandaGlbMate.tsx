@@ -66,29 +66,52 @@ function detectSoftwareWebGL(): boolean {
   }
 }
 
+function isGlbBuffer(buf: ArrayBuffer): boolean {
+  if (buf.byteLength < 20) return false;
+  return new DataView(buf).getUint32(0, true) === 0x46546c67; // "glTF"
+}
+
+function withCacheBust(url: string): string {
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}_cb=${Date.now()}`;
+}
+
 async function fetchGlbBufferWithCache(url: string): Promise<ArrayBuffer> {
+  let cache: Cache | null = null;
   if (typeof caches !== 'undefined') {
     try {
-      const cache = await caches.open(CACHE_STORAGE_NAME);
+      cache = await caches.open(CACHE_STORAGE_NAME);
       const cached = await cache.match(url);
       if (cached && cached.ok) {
-        return await cached.arrayBuffer();
+        const buf = await cached.arrayBuffer();
+        if (isGlbBuffer(buf)) return buf;
+        await cache.delete(url).catch(() => undefined);
       }
-      const res = await fetch(url, { credentials: 'same-origin' });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} fetching ${url}`);
-      }
-      await cache.put(url, res.clone());
-      return await res.arrayBuffer();
     } catch {
-      // Fallback to standard fetch if Cache API is blocked in private mode / WebView
+      cache = null;
     }
   }
-  const res = await fetch(url, { credentials: 'same-origin' });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} fetching ${url}`);
+  const tryFetch = async (target: string, reload: boolean) => {
+    const res = await fetch(target, {
+      credentials: 'same-origin',
+      ...(reload ? { cache: 'reload' as RequestCache } : {}),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${target}`);
+    const cloned = cache ? res.clone() : null;
+    const buf = await res.arrayBuffer();
+    if (!isGlbBuffer(buf)) throw new Error(`Invalid GLB response fetching ${target}`);
+    return { buf, cloned };
+  };
+  let result: { buf: ArrayBuffer; cloned: Response | null };
+  try {
+    result = await tryFetch(url, false);
+  } catch {
+    result = await tryFetch(withCacheBust(url), true);
   }
-  return await res.arrayBuffer();
+  if (cache && result.cloned) {
+    await cache.put(url, result.cloned).catch(() => undefined);
+  }
+  return result.buf;
 }
 
 function loadGlbCached(url: string): Promise<GLTF> {
@@ -471,8 +494,16 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
           powerPreference: 'high-performance',
         });
       } catch {
-        onFallbackRef.current?.('webgl_init_failed');
-        return;
+        try {
+          renderer = new THREE.WebGLRenderer({
+            alpha: true,
+            antialias: false,
+            powerPreference: 'default',
+          });
+        } catch {
+          onFallbackRef.current?.('webgl_init_failed');
+          return;
+        }
       }
 
       renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -500,12 +531,16 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
 
       const scene = new THREE.Scene();
 
-      const pmremGenerator = new THREE.PMREMGenerator(renderer);
       try {
-        envRT = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
-        scene.environment = envRT.texture;
-      } finally {
-        pmremGenerator.dispose();
+        const pmremGenerator = new THREE.PMREMGenerator(renderer);
+        try {
+          envRT = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
+          scene.environment = envRT.texture;
+        } finally {
+          pmremGenerator.dispose();
+        }
+      } catch {
+        // Older Android WebView GPUs can fail PMREM float env maps; lights below keep the model lit.
       }
 
       const hemi = new THREE.HemisphereLight(0xfff9f5, 0xc7d2e8, 0.92);

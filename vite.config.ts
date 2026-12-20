@@ -414,16 +414,27 @@ export default defineConfig(() => {
             },
             {
               urlPattern: ({ url }) => url.pathname.startsWith('/buddy/'),
-              handler: 'CacheFirst',
+              handler: 'NetworkFirst',
               options: {
-                cacheName: 'p2p-buddy-3d-assets',
+                cacheName: 'p2p-buddy-3d-assets-v2',
+                networkTimeoutSeconds: 6,
                 expiration: {
-                  maxEntries: 12,
+                  maxEntries: 20,
                   maxAgeSeconds: 60 * 60 * 24 * 30,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
+                plugins: [
+                  {
+                    cacheWillUpdate: async ({ response }: { response?: Response }) => {
+                      if (!response || response.status !== 200) return null;
+                      const ct = (response.headers.get('content-type') || '').toLowerCase();
+                      if (ct.includes('text/html')) return null;
+                      return response;
+                    },
+                  },
+                ],
               },
             },
             {

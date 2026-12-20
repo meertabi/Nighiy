@@ -606,7 +606,11 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           const frame = doc.defaultView?.frameElement as HTMLElement | null;
           const fr = frame?.getBoundingClientRect();
           const scale = fr && frame && frame.offsetWidth ? fr.width / frame.offsetWidth : 1;
-          const rr = range.getBoundingClientRect();
+          let rr = range.getBoundingClientRect();
+          if (!rr.width && !rr.height) {
+            const first = Array.from(range.getClientRects()).find((r) => r.width > 0 || r.height > 0);
+            if (first) rr = first;
+          }
           const left = (fr?.left ?? 0) + rr.left * scale;
           const top = (fr?.top ?? 0) + rr.top * scale;
           selRangeRef.current = { doc, range: range.cloneRange() };
@@ -1853,13 +1857,15 @@ function SelectionMenu({
   onCopy: () => void;
   onDelete?: () => void;
 }) {
-  const W = onDelete ? 372 : 332;
+  const maxW = Math.max(240, window.innerWidth - 16);
+  const W = Math.min(onDelete ? 372 : 332, maxW);
+  const tight = W < (onDelete ? 364 : 324);
   const left = Math.max(8, Math.min(window.innerWidth - W - 8, sel.x - W / 2));
   const above = sel.y > 120;
   const top = above ? sel.y - 64 : Math.min(window.innerHeight - 80, sel.bottom + 14);
   return (
     <motion.div
-      className="pb-glass absolute rounded-full flex items-center gap-1.5 pl-3 pr-1.5 h-[54px]"
+      className={`pb-glass absolute rounded-full flex items-center ${tight ? 'gap-1 pl-2 pr-1' : 'gap-1.5 pl-3 pr-1.5'} h-[54px] justify-between`}
       style={{ left, top, width: W, zIndex: 20 }}
       initial={{ opacity: 0, scale: 0.85, y: above ? 6 : -6 }}
       animate={{ opacity: 1, scale: 1, y: 0 }}

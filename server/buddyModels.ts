@@ -591,10 +591,53 @@ function refreshBuddyLive(): Promise<void> {
   if (Date.now() - liveSyncAt < 20_000) return Promise.resolve();
   liveSyncAt = Date.now();
   liveSyncing = (async () => {
-    const [cfgs, clipMeta] = await Promise.all([
+    const [modelMeta, cfgs, clipMeta] = await Promise.all([
+      pgSelect('SELECT id, version, updated_at, status, is_free, scale FROM buddy_models'),
       pgSelect('SELECT model_id, config, updated_at FROM buddy_anim_configs'),
       pgSelect('SELECT id, updated_at FROM buddy_shared_clips'),
     ]);
+    // Keep buddy_models in sync across server instances (uploads, status/free/scale edits, deletes).
+    const localModels = new Map(
+      (db.prepare('SELECT id, version, updated_at, status, is_free, scale FROM buddy_models').all() as Array<{
+        id: string; version: string; updated_at: string; status: string; is_free: number; scale?: number;
+      }>).map((r) => [r.id, r])
+    );
+    const modelsChanged = modelMeta.some((r) => {
+      const mine = localModels.get(String(r.id));
+      return (
+        !mine ||
+        String(r.version) !== mine.version ||
+        String(r.updated_at) > mine.updated_at ||
+        String(r.status || 'live') !== mine.status ||
+        Number(r.is_free || 0) !== Number(mine.is_free || 0) ||
+        clampScale(r.scale) !== clampScale(mine.scale)
+      );
+    });
+    if (modelsChanged) {
+      const rows = await pgSelect('SELECT * FROM buddy_models');
+      const insModel = db.prepare(
+        `INSERT OR REPLACE INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, scale, hidden_clips, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of rows) {
+        const mine = localModels.get(String(r.id));
+        if (mine && String(r.updated_at) < mine.updated_at) continue;
+        insModel.run(
+          String(r.id), String(r.name), String(r.description || ''), String(r.source || 'upload'),
+          r.source_url ? String(r.source_url) : null, Number(r.size_bytes || 0), String(r.version),
+          String(r.status || 'live'), Number(r.is_free || 0), Number(r.sort_order || 0),
+          clampScale(r.scale), JSON.stringify(parseNameList(r.hidden_clips)), String(r.created_at), String(r.updated_at)
+        );
+      }
+    }
+    const remoteModelIds = new Set(modelMeta.map((r) => String(r.id)));
+    const oldModelCutoff = new Date(Date.now() - 2 * 60_000).toISOString();
+    localModels.forEach((m, id) => {
+      if (!remoteModelIds.has(id) && m.updated_at < oldModelCutoff) {
+        db.prepare('DELETE FROM buddy_models WHERE id = ?').run(id);
+      }
+    });
+
     const localCfg = new Map(
       (db.prepare('SELECT model_id, updated_at FROM buddy_anim_configs').all() as Array<{ model_id: string; updated_at: string }>).map(
         (r) => [r.model_id, r.updated_at]
@@ -1590,7 +1633,28 @@ export async function serveAdminBuddyModel(req: Request, res: Response): Promise
   const file = path.basename(String(req.params.file || ''));
   const id = file.replace(/\.glb$/i, '');
   await ensureBuddyHydrated();
-  const r = db.prepare('SELECT * FROM buddy_models WHERE id = ?').get(id) as BuddyModelRow | undefined;
+  let r = db.prepare('SELECT * FROM buddy_models WHERE id = ?').get(id) as BuddyModelRow | undefined;
+  if (!r && file.toLowerCase().endsWith('.glb') && pgDb) {
+    try {
+      const res = await pgDb.execute(sql`SELECT * FROM buddy_models WHERE id = ${id} LIMIT 1`);
+      const rows = ((res as unknown as { rows?: PgRows }).rows || []) as PgRows;
+      const pr = rows[0];
+      if (pr) {
+        db.prepare(
+          `INSERT OR REPLACE INTO buddy_models (id, name, description, source, source_url, size_bytes, version, status, is_free, sort_order, scale, hidden_clips, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          String(pr.id), String(pr.name), String(pr.description || ''), String(pr.source || 'upload'),
+          pr.source_url ? String(pr.source_url) : null, Number(pr.size_bytes || 0), String(pr.version),
+          String(pr.status || 'live'), Number(pr.is_free || 0), Number(pr.sort_order || 0),
+          clampScale(pr.scale), JSON.stringify(parseNameList(pr.hidden_clips)), String(pr.created_at), String(pr.updated_at)
+        );
+        r = db.prepare('SELECT * FROM buddy_models WHERE id = ?').get(id) as BuddyModelRow | undefined;
+      }
+    } catch (err) {
+      console.warn(`[buddy-models] direct Cloud SQL lookup failed for ${id}:`, err instanceof Error ? err.message : err);
+    }
+  }
   if (!file.toLowerCase().endsWith('.glb') || !r) {
     res.status(404).type('text/plain').send('Not Found');
     return;

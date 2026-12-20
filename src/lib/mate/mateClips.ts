@@ -231,23 +231,53 @@ function i16(b64: string): Int16Array {
   return new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
 }
 
+function withCacheBust(url: string): string {
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}_cb=${Date.now()}`;
+}
+
 async function fetchJsonCached(url: string): Promise<ClipPack> {
+  let cache: Cache | null = null;
   if (typeof caches !== 'undefined') {
     try {
-      const cache = await caches.open(CACHE_STORAGE_NAME);
+      cache = await caches.open(CACHE_STORAGE_NAME);
       const hit = await cache.match(url);
-      if (hit && hit.ok) return (await hit.json()) as ClipPack;
-      const res = await fetch(url, { credentials: 'same-origin' });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      await cache.put(url, res.clone());
-      return (await res.json()) as ClipPack;
+      if (hit && hit.ok) {
+        try {
+          const data = (await hit.json()) as ClipPack;
+          if (data && typeof data === 'object' && data.clips) return data;
+        } catch {
+          // evict corrupted / HTML cache entry below
+        }
+        await cache.delete(url).catch(() => undefined);
+      }
     } catch {
-      // Cache API blocked (private mode / WebView) -> plain fetch below
+      cache = null;
     }
   }
-  const res = await fetch(url, { credentials: 'same-origin' });
-  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
-  return (await res.json()) as ClipPack;
+  const tryFetch = async (target: string, reload: boolean) => {
+    const res = await fetch(target, {
+      credentials: 'same-origin',
+      ...(reload ? { cache: 'reload' as RequestCache } : {}),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${target}`);
+    const cloned = cache ? res.clone() : null;
+    const data = (await res.json()) as ClipPack;
+    if (!data || typeof data !== 'object' || !data.clips) {
+      throw new Error(`Invalid clip pack response fetching ${target}`);
+    }
+    return { data, cloned };
+  };
+  let result: { data: ClipPack; cloned: Response | null };
+  try {
+    result = await tryFetch(url, false);
+  } catch {
+    result = await tryFetch(withCacheBust(url), true);
+  }
+  if (cache && result.cloned) {
+    await cache.put(url, result.cloned).catch(() => undefined);
+  }
+  return result.data;
 }
 
 function unpackClip(id: string, c: PackedClip): MateClipData {
@@ -346,24 +376,29 @@ export function loadSharedEmoteClips(url: string): Promise<Array<{ data: MateCli
 }
 
 let packPromise: Promise<Map<string, MateClipData>> | null = null;
+let warnedClipsFallback = false;
 
-/** Loads + decodes the shared clip pack once per page. */
+/** Loads + decodes the shared clip pack once per page, falling back to procedural clips if unavailable. */
 export function loadMateClips(): Promise<Map<string, MateClipData>> {
   if (packPromise) return packPromise;
   packPromise = (async () => {
-    const pack = await fetchJsonCached(MATE_CLIPS_URL);
     const out = new Map<string, MateClipData>();
-    const fps = pack.fps || 20;
-    for (const [id, c] of Object.entries(pack.clips)) {
-      void fps;
-      out.set(id, unpackClip(id, c));
+    try {
+      const pack = await fetchJsonCached(MATE_CLIPS_URL);
+      const fps = pack.fps || 20;
+      for (const [id, c] of Object.entries(pack.clips)) {
+        void fps;
+        out.set(id, unpackClip(id, c));
+      }
+    } catch (err) {
+      if (!warnedClipsFallback) {
+        warnedClipsFallback = true;
+        console.warn('[mate-clips] remote clip pack unavailable, using built-in procedural clips:', err instanceof Error ? err.message : err);
+      }
     }
     for (const proc of buildProceduralClips()) out.set(proc.id, proc);
     return out;
-  })().catch((err) => {
-    packPromise = null;
-    throw err;
-  });
+  })();
   return packPromise;
 }
 
@@ -464,7 +499,86 @@ function buildProceduralClips(): MateClipData[] {
     { t: 2.3, pose: stand },
   ], 2.3);
 
-  return [drag, jump, stretch];
+  const idleA: KeyPose = {
+    ...stand,
+    spine: [0.02, 0, 0],
+    head: [0, 0.03, 0],
+  };
+  const idleB: KeyPose = {
+    ...stand,
+    spine: [-0.025, 0, 0],
+    chest: [-0.02, 0, 0],
+    head: [-0.02, -0.03, 0],
+    leftUpperArm: [0, 0, -1.16],
+    rightUpperArm: [0, 0, 1.16],
+  };
+  const idle = authorClip('idle', [
+    { t: 0, pose: idleA, hipsY: 0 },
+    { t: 1.4, pose: idleB, hipsY: 0.015 },
+    { t: 2.8, pose: idleA, hipsY: 0 },
+  ], 2.8);
+
+  const walkA: KeyPose = {
+    leftUpperArm: [0.35, 0, -1.18], rightUpperArm: [-0.35, 0, 1.18],
+    leftLowerArm: [-0.25, 0, 0], rightLowerArm: [-0.1, 0, 0],
+    leftUpperLeg: [-0.42, 0, 0], rightUpperLeg: [0.36, 0, 0],
+    leftLowerLeg: [0.22, 0, 0], rightLowerLeg: [0.42, 0, 0],
+    spine: [0.06, 0.08, 0],
+  };
+  const walkMid: KeyPose = {
+    ...stand,
+    spine: [0.04, 0, 0],
+  };
+  const walkB: KeyPose = {
+    leftUpperArm: [-0.35, 0, -1.18], rightUpperArm: [0.35, 0, 1.18],
+    leftLowerArm: [-0.1, 0, 0], rightLowerArm: [-0.25, 0, 0],
+    leftUpperLeg: [0.36, 0, 0], rightUpperLeg: [-0.42, 0, 0],
+    leftLowerLeg: [0.42, 0, 0], rightLowerLeg: [0.22, 0, 0],
+    spine: [0.06, -0.08, 0],
+  };
+  const walk = authorClip('walk', [
+    { t: 0, pose: walkA, hipsY: -0.02 },
+    { t: 0.25, pose: walkMid, hipsY: 0.025 },
+    { t: 0.5, pose: walkB, hipsY: -0.02 },
+    { t: 0.75, pose: walkMid, hipsY: 0.025 },
+    { t: 1.0, pose: walkA, hipsY: -0.02 },
+  ], 1.0);
+
+  const sitPose: KeyPose = {
+    leftUpperArm: [0.15, 0, -1.1], rightUpperArm: [0.15, 0, 1.1],
+    leftLowerArm: [-0.55, -0.2, 0], rightLowerArm: [-0.55, 0.2, 0],
+    leftUpperLeg: [-1.42, 0, 0.06], rightUpperLeg: [-1.42, 0, -0.06],
+    leftLowerLeg: [1.35, 0, 0], rightLowerLeg: [1.35, 0, 0],
+    spine: [0.04, 0, 0],
+  };
+  const sitIdle = authorClip('sitIdle', [
+    { t: 0, pose: sitPose, hipsY: -0.45 },
+    { t: 1.5, pose: { ...sitPose, spine: [0.01, 0, 0], head: [-0.02, 0.03, 0] }, hipsY: -0.445 },
+    { t: 3.0, pose: sitPose, hipsY: -0.45 },
+  ], 3.0);
+
+  const waveA: KeyPose = {
+    ...stand,
+    rightUpperArm: [0, 0.25, -1.05],
+    rightLowerArm: [0, 0.35, -0.95],
+    head: [0, -0.06, -0.06],
+  };
+  const waveB: KeyPose = {
+    ...stand,
+    rightUpperArm: [0, 0.25, -1.05],
+    rightLowerArm: [0, 0.35, -0.25],
+    head: [0, -0.06, -0.02],
+  };
+  const wave = authorClip('wave', [
+    { t: 0, pose: stand },
+    { t: 0.25, pose: waveA },
+    { t: 0.5, pose: waveB },
+    { t: 0.75, pose: waveA },
+    { t: 1.0, pose: waveB },
+    { t: 1.35, pose: stand },
+  ], 1.35);
+
+  return [idle, walk, sitIdle, wave, drag, jump, stretch];
 }
 
 /* ------------------------------------------------------------------ */

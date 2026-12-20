@@ -181,7 +181,7 @@ export class ContinuousScroller extends HTMLElement {
         background: transparent;
       }
       #content { position: relative; width: 100%; box-sizing: border-box; }
-      .slot { position: relative; width: 100%; overflow: hidden; contain: strict; content-visibility: auto; }
+      .slot { position: relative; width: 100%; overflow: hidden; contain: layout paint; }
       .slot > iframe { display: block; width: 100%; border: 0; }
       .slot.is-loading::after {
         content: ''; position: absolute; left: 50%; top: 48px; width: 22px; height: 22px; margin-left: -11px;
@@ -488,8 +488,12 @@ export class ContinuousScroller extends HTMLElement {
     const drift = Math.abs(this.#pxPerByte - this.#lastAppliedPxPerByte) / Math.max(0.05, this.#lastAppliedPxPerByte);
     if (this.#learned > 1 && drift < 0.08) return;
     window.clearTimeout(this.#learnTimer);
-    this.#learnTimer = window.setTimeout(() => {
+    const applyLearned = () => {
       if (this.#destroyed) return;
+      if (this.#navigating > 0 || this.#hasActiveSelection()) {
+        this.#learnTimer = window.setTimeout(applyLearned, 250);
+        return;
+      }
       this.#lastAppliedPxPerByte = this.#pxPerByte;
       this.#preserve(() => {
         let changed = false;
@@ -502,7 +506,20 @@ export class ContinuousScroller extends HTMLElement {
         }
         if (changed) this.#recomputeTops(firstPos + 1);
       });
-    }, 120);
+    };
+    this.#learnTimer = window.setTimeout(applyLearned, 120);
+  }
+
+  #hasActiveSelection(): boolean {
+    for (const s of this.#activeSlots) {
+      try {
+        const sel = s.doc?.getSelection();
+        if (sel && !sel.isCollapsed && sel.rangeCount > 0) return true;
+      } catch {
+        // ignore detached iframe document
+      }
+    }
+    return false;
   }
 
   #isNearViewport(slot: Slot, marginScreens = 4): boolean {
@@ -605,6 +622,7 @@ export class ContinuousScroller extends HTMLElement {
 
   #relayoutAll(): void {
     const { margin } = this.#layout();
+    const paddingChanged = margin !== this.#paddingTop;
     this.#paddingTop = margin;
     this.#content.style.paddingTop = `${margin}px`;
     this.#content.style.paddingBottom = `${margin * 2}px`;
@@ -617,7 +635,7 @@ export class ContinuousScroller extends HTMLElement {
         }
         this.#applyLayout(s);
       }
-      if (changed) this.#recomputeTops(0);
+      if (changed || paddingChanged) this.#recomputeTops(0);
     });
     for (const s of this.#activeSlots) if (s.state === 'ready') this.#measure(s);
   }

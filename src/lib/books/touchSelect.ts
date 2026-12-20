@@ -20,7 +20,21 @@ export function isIOSDevice(): boolean {
   return /Macintosh/.test(ua) && (navigator.maxTouchPoints || 0) > 1;
 }
 
-/** iOS, or forced on for testing with localStorage p2p_books_touchsel = "1" ("0" forces it off) */
+/** Detects the P2P Android APK WebView shell where native ActionMode/touchcancel breaks iframe selection. */
+export function isAndroidWebView(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  try {
+    const w = window as { P2PNative?: { isNativeApp?: () => string }; P2PBooksShell?: unknown };
+    if (w.P2PNative?.isNativeApp?.() === 'true') return true;
+    if (w.P2PNative || w.P2PBooksShell) return true;
+  } catch {
+    // bridge unavailable
+  }
+  const ua = navigator.userAgent || '';
+  return /Android/i.test(ua) && /;\s*wv\)/i.test(ua);
+}
+
+/** iOS or Android APK WebView, or forced on/off with localStorage p2p_books_touchsel = "1" / "0" */
 export function wantsOwnTextSelection(): boolean {
   try {
     const f = localStorage.getItem('p2p_books_touchsel');
@@ -29,7 +43,7 @@ export function wantsOwnTextSelection(): boolean {
   } catch {
     // private mode
   }
-  return isIOSDevice();
+  return isIOSDevice() || isAndroidWebView();
 }
 
 const STYLE_ID = 'p2p-own-selection';
@@ -227,7 +241,10 @@ const HOLD_MS = 450;
 const SLOP = 10;
 
 export function attachTouchSelect(doc: Document, hooks: TouchSelectHooks): () => void {
+  const androidWv = isAndroidWebView();
+  const holdMs = androidWv ? 380 : HOLD_MS;
   let timer = 0;
+  let startTime = 0;
   let startX = 0;
   let startY = 0;
   let target: EventTarget | null = null;
@@ -244,6 +261,40 @@ export function attachTouchSelect(doc: Document, hooks: TouchSelectHooks): () =>
     timer = 0;
   };
 
+  const reset = () => {
+    cancel();
+    active = false;
+    anchor = null;
+    focus = null;
+  };
+
+  const triggerHold = (finalizeNow: boolean) => {
+    timer = 0;
+    const pic = pictureAt(target);
+    if (pic) {
+      swallowUntil = Date.now() + 700;
+      hooks.onPicture(doc, pic);
+      return;
+    }
+    const w = wordAt(doc, startX, startY, androidWv ? 10 : 6);
+    if (!w) return;
+    anchor = w;
+    focus = w;
+    swallowUntil = Date.now() + 700;
+    try {
+      navigator.vibrate?.(10);
+    } catch {
+      // no vibration
+    }
+    if (finalizeNow) {
+      active = false;
+      hooks.onSelect(doc, segRange(doc, w, w), w, w, true);
+    } else {
+      active = true;
+      hooks.onSelect(doc, segRange(doc, w, w), w, w, false);
+    }
+  };
+
   const onStart = (e: TouchEvent) => {
     cancel();
     active = false;
@@ -251,30 +302,11 @@ export function attachTouchSelect(doc: Document, hooks: TouchSelectHooks): () =>
     if (hooks.hasSelection()) clearOnClickUntil = Date.now() + 900;
     if (e.touches.length !== 1) return;
     const t = e.touches[0];
+    startTime = Date.now();
     startX = t.clientX;
     startY = t.clientY;
     target = e.target;
-    timer = window.setTimeout(() => {
-      timer = 0;
-      const pic = pictureAt(target);
-      if (pic) {
-        swallowUntil = Date.now() + 700;
-        hooks.onPicture(doc, pic);
-        return;
-      }
-      const w = wordAt(doc, startX, startY, 6);
-      if (!w) return;
-      active = true;
-      anchor = w;
-      focus = w;
-      swallowUntil = Date.now() + 700;
-      try {
-        navigator.vibrate?.(10);
-      } catch {
-        // no vibration
-      }
-      hooks.onSelect(doc, segRange(doc, w, w), w, w, false);
-    }, HOLD_MS);
+    timer = window.setTimeout(() => triggerHold(false), holdMs);
   };
 
   const onMove = (e: TouchEvent) => {
@@ -325,10 +357,23 @@ export function attachTouchSelect(doc: Document, hooks: TouchSelectHooks): () =>
   };
 
   const onCancel = () => {
-    cancel();
-    active = false;
-    anchor = null;
-    focus = null;
+    // Android WebView often intercepts a long-press with touchcancel right around 300–450ms.
+    if (androidWv) {
+      if (active && anchor && focus) {
+        active = false;
+        cancel();
+        swallowUntil = Date.now() + 600;
+        const first = compareSeg(anchor, focus) <= 0 ? anchor : focus;
+        const last = first === anchor ? focus : anchor;
+        hooks.onSelect(doc, segRange(doc, first, last), first, last, true);
+        return;
+      }
+      if (timer && !active && Date.now() - startTime >= 300) {
+        triggerHold(true);
+        return;
+      }
+    }
+    reset();
   };
 
   const onMenu = (e: Event) => e.preventDefault();
@@ -340,7 +385,7 @@ export function attachTouchSelect(doc: Document, hooks: TouchSelectHooks): () =>
   doc.addEventListener('click', onClick, { capture: true });
   doc.addEventListener('contextmenu', onMenu, { capture: true });
   return () => {
-    onCancel();
+    reset();
     doc.removeEventListener('touchstart', onStart, { capture: true });
     doc.removeEventListener('touchmove', onMove, { capture: true });
     doc.removeEventListener('touchend', onEnd, { capture: true });

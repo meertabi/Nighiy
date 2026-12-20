@@ -258,23 +258,53 @@ async function sampleOwnClips(src: OwnClipSource): Promise<OwnMateClip[]> {
   return out;
 }
 
+function isGlbBuffer(buf: ArrayBuffer): boolean {
+  if (buf.byteLength < 20) return false;
+  return new DataView(buf).getUint32(0, true) === 0x46546c67; // "glTF"
+}
+
+function withCacheBust(url: string): string {
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}_cb=${Date.now()}`;
+}
+
 async function fetchBufferCached(url: string): Promise<ArrayBuffer> {
+  let cache: Cache | null = null;
   if (typeof caches !== 'undefined') {
     try {
-      const cache = await caches.open(CACHE_STORAGE_NAME);
+      cache = await caches.open(CACHE_STORAGE_NAME);
       const hit = await cache.match(url);
-      if (hit && hit.ok) return await hit.arrayBuffer();
-      const res = await fetch(url, { credentials: 'same-origin' });
-      if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
-      await cache.put(url, res.clone());
-      return await res.arrayBuffer();
+      if (hit && hit.ok) {
+        const buf = await hit.arrayBuffer();
+        if (isGlbBuffer(buf)) return buf;
+        await cache.delete(url).catch(() => undefined);
+      }
     } catch {
-      // Cache API unavailable -> plain fetch
+      cache = null;
     }
   }
-  const res = await fetch(url, { credentials: 'same-origin' });
-  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
-  return await res.arrayBuffer();
+  const tryFetch = async (target: string, reload: boolean) => {
+    const res = await fetch(target, {
+      credentials: 'same-origin',
+      ...(reload ? { cache: 'reload' as RequestCache } : {}),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${target}`);
+    const cloned = cache ? res.clone() : null;
+    const buf = await res.arrayBuffer();
+    if (!isGlbBuffer(buf)) throw new Error(`Invalid GLB response fetching ${target}`);
+    return { buf, cloned };
+  };
+  let result: { buf: ArrayBuffer; cloned: Response | null };
+  try {
+    result = await tryFetch(url, false);
+  } catch {
+    // Bypass any stale/poisoned Service Worker CacheFirst entry (common in existing APKs).
+    result = await tryFetch(withCacheBust(url), true);
+  }
+  if (cache && result.cloned) {
+    await cache.put(url, result.cloned).catch(() => undefined);
+  }
+  return result.buf;
 }
 
 function parseGltf(buffer: ArrayBuffer): Promise<GLTF> {

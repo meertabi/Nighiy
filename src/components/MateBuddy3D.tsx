@@ -316,8 +316,17 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         powerPreference: 'high-performance',
       });
     } catch {
-      onFallbackRef.current?.('webgl_init_failed');
-      return;
+      try {
+        renderer = new THREE.WebGLRenderer({
+          alpha: true,
+          antialias: false,
+          powerPreference: 'default',
+        });
+      } catch (err) {
+        console.warn('[buddy-3d] WebGL init failed:', err instanceof Error ? err.message : err);
+        onFallbackRef.current?.('webgl_init_failed');
+        return;
+      }
     }
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.setClearColor(0x000000, 0);

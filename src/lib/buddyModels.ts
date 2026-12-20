@@ -205,6 +205,7 @@ function installBuddyResync(): void {
   };
   document.addEventListener('visibilitychange', () => maybeSync(60_000));
   window.addEventListener('focus', () => maybeSync(60_000));
+  window.addEventListener('online', () => maybeSync(5_000));
   window.setInterval(() => maybeSync(9 * 60_000), 10 * 60_000);
 }
 
@@ -215,16 +216,27 @@ export function useSelectedBuddyModelUrl(enabled = true): string {
     const fn = (m: SelectedModel) => setUrl(m.url);
     listeners.add(fn);
     setUrl(current.url);
+    let retryTimer = 0;
+    if (enabled) {
+      installBuddyResync();
+    }
     if (enabled && !syncedOnce) {
       syncedOnce = true;
       // Idle-time sync so it never competes with first paint.
       const run = () => {
         lastSyncAt = Date.now();
-        void fetchBuddyModels()
-          .then(() => installBuddyResync())
-          .catch(() => {
-            syncedOnce = false;
-          });
+        void fetchBuddyModels().catch(() => {
+          syncedOnce = false;
+          retryTimer = window.setTimeout(() => {
+            if (!syncedOnce) {
+              syncedOnce = true;
+              lastSyncAt = Date.now();
+              void fetchBuddyModels().catch(() => {
+                syncedOnce = false;
+              });
+            }
+          }, 5000);
+        });
       };
       const ric = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number })
         .requestIdleCallback;
@@ -232,6 +244,7 @@ export function useSelectedBuddyModelUrl(enabled = true): string {
       else window.setTimeout(run, 1500);
     }
     return () => {
+      if (retryTimer) window.clearTimeout(retryTimer);
       listeners.delete(fn);
     };
   }, [enabled]);

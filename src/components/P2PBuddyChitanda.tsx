@@ -279,6 +279,15 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     simRef.current.runMove = roles?.runMove || 0;
   }, []);
   const [failedModelUrl, setFailedModelUrl] = useState<string | null>(null);
+  const prevSelectedUrlRef = useRef(selectedModelUrl);
+  useEffect(() => {
+    if (prevSelectedUrlRef.current !== selectedModelUrl) {
+      prevSelectedUrlRef.current = selectedModelUrl;
+      setFailedModelUrl(null);
+      setLegacyModelUrl(null);
+      setGlbStatus('loading');
+    }
+  }, [selectedModelUrl]);
   const activeModelUrl =
     failedModelUrl && failedModelUrl === selectedModelUrl ? DEFAULT_BUDDY_MODEL_URL : selectedModelUrl;
   const prevModelUrlRef = useRef(activeModelUrl);
@@ -2132,7 +2141,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
           </span>
         ))}
 
-        {glbStatus !== 'error' && (
+        {glbStatus !== 'error' ? (
           <GlbErrorBoundary key={activeModelUrl} onError={handleModelFailure}>
             <Suspense fallback={null}>
               <div
@@ -2179,6 +2188,29 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
               </div>
             </Suspense>
           </GlbErrorBoundary>
+        ) : (
+          <div className="w-full h-full pointer-events-none flex items-end justify-center pb-1.5">
+            <div
+              className={`relative rounded-full shadow-lg ring-2 ring-white/95 dark:ring-slate-800/95 bg-white dark:bg-slate-900 overflow-visible transition-transform duration-300 ${
+                speech ? 'scale-105' : isLedgeSitting ? 'translate-y-0.5' : 'scale-100'
+              }`}
+              style={{
+                width: `${Math.max(52, Math.min(82, Math.round(Math.min(s.spriteW, s.spriteH) * 0.72)))}px`,
+                height: `${Math.max(52, Math.min(82, Math.round(Math.min(s.spriteW, s.spriteH) * 0.72)))}px`,
+              }}
+            >
+              <img
+                src="/buddy/avatar.jpg"
+                alt="P2P Buddy"
+                draggable={false}
+                className="w-full h-full rounded-full object-cover select-none"
+              />
+              <span
+                className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#00A884] ring-2 ring-white dark:ring-slate-900"
+                aria-hidden="true"
+              />
+            </div>
+          </div>
         )}
 
         {/* Direct interaction hitbox — triggers natural affectionate reactions & dragging only (zero popup menu) */}
