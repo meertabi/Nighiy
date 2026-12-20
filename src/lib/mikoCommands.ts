@@ -14,6 +14,7 @@ export interface MikoCommand {
 }
 
 export const MIKO_COMMANDS: MikoCommand[] = [
+  { command: '/book', arg: '<book name or ISBN>', description: 'Find a book by name or ISBN in P2P Books or the secondary bot' },
   { command: '/add stickers', arg: '<link>', description: 'Add a sticker pack (Telegram or getstickerpack.com, animated too)' },
   { command: '/remove stickers', arg: '<link>', description: 'Remove a sticker pack' },
   { command: '/stickers', description: 'How sticker packs work' },

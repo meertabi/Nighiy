@@ -78,6 +78,8 @@ interface Props {
   standalone?: boolean;
   /** open the "Add to Home Screen" sheet right away */
   startWithAddToHome?: boolean;
+  /** open a specific Store book directly (e.g. from Miko's /book link) */
+  initialStoreBookId?: string | null;
 }
 
 type Tab = 'home' | 'library' | 'store';
@@ -116,10 +118,16 @@ function Cover({ book, url, className = '' }: { book: LocalBook; url: string | n
   );
 }
 
-export default function P2PBooks({ userId, onClose, standalone = false, startWithAddToHome = false }: Props) {
+export default function P2PBooks({
+  userId,
+  onClose,
+  standalone = false,
+  startWithAddToHome = false,
+  initialStoreBookId = null,
+}: Props) {
   const [books, setBooks] = useState<LocalBook[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const [tab, setTab] = useState<Tab>('home');
+  const [tab, setTab] = useState<Tab>(() => (initialStoreBookId ? 'store' : 'home'));
   const [filter, setFilter] = useState<Filter>('all');
   const [sort, setSort] = useState<Sort>('recent');
   const [grid, setGrid] = useState<boolean>(() => {
@@ -340,6 +348,28 @@ export default function P2PBooks({ userId, onClose, standalone = false, startWit
     [reload, userId]
   );
   const store = useBookStore({ userId, active: tab === 'store' && !reading, books, importFile: importStoreFile, showToast });
+  const openedStoreIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialStoreBookId) {
+      openedStoreIdRef.current = null;
+      return;
+    }
+    if (openedStoreIdRef.current === initialStoreBookId) return;
+    if (tab !== 'store') setTab('store');
+    const list = store.catalog?.books;
+    if (list && list.length > 0) {
+      const match = list.find((b) => b.id === initialStoreBookId);
+      if (match) {
+        openedStoreIdRef.current = initialStoreBookId;
+        setStoreBook(match);
+        return;
+      }
+    }
+    if (store.status === 'ready') {
+      openedStoreIdRef.current = initialStoreBookId;
+      showToast('That book is not currently available in the Store.', 'info');
+    }
+  }, [initialStoreBookId, showToast, store.catalog, store.status, tab]);
   const readStoreBook = useCallback((b: LocalBook) => {
     // Reading starts → BookReader turns reading mode on → the app is offline at once
     // (storeClient aborts every Store request still running).

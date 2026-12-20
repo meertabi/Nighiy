@@ -306,7 +306,13 @@ function AppRouter() {
     // P2P Books on its own (home-screen icon). Before the sign-in checks on purpose: it must open
     // instantly and offline, even when the server cannot be reached.
     if (pathname === '/books' || pathname.startsWith('/books/')) {
-      return <BooksPage onNavigate={navigate} addToHome={searchParams.get('add') === '1'} />;
+      return (
+        <BooksPage
+          onNavigate={navigate}
+          addToHome={searchParams.get('add') === '1'}
+          openStoreBookId={searchParams.get('store')}
+        />
+      );
     }
     if (pathname.startsWith('/invite/')) {
       const token = pathname.slice('/invite/'.length).split('/')[0];

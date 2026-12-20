@@ -25,6 +25,7 @@ import {
 import { onlineUserIds, sendToUser } from './ws.ts';
 import { recallUserMemory, rememberFromTurn } from './gbrain.ts';
 import { handleStickerCommand, isStickerCommand } from './stickerPacks.ts';
+import { handleBookCommand, isBookCommand } from './bookBot.ts';
 
 export const COMPANION_USER_ID = 'companion-miko-001';
 export const COMPANION_USERNAME = 'miko';
@@ -988,6 +989,13 @@ export async function handleCompanionChatReply(params: {
     // directly, without the AI model, so they are instant and cost no tokens.
     if (isStickerCommand(userText)) {
       const r = await handleStickerCommand(userText);
+      await emitCompanionTextMessage({ conversationId, userId, replyText: r.reply, emotion: r.emotion });
+      return;
+    }
+
+    // Independent book delivery bot (/book <book name>) searches the connected Store catalog directly.
+    if (isBookCommand(userText)) {
+      const r = await handleBookCommand(userText);
       await emitCompanionTextMessage({ conversationId, userId, replyText: r.reply, emotion: r.emotion });
       return;
     }

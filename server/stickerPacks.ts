@@ -623,6 +623,7 @@ export function isStickerCommand(text: string): boolean {
 
 const COMMANDS_HELP =
   'Here is what you can type to me ✨\n\n' +
+  '• /book <book name or ISBN> - find a book by name or ISBN and get its file or reading link\n' +
   '• /add stickers <link> - add a sticker pack (Telegram or getstickerpack.com, animated packs too)\n' +
   '• /remove stickers <link> - remove a sticker pack\n' +
   '• /stickers - how sticker packs work\n' +

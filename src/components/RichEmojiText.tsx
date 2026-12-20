@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import { EXCLUSIVE_SHORTCODE_REGEX, useExclusiveEmojis } from '../lib/exclusiveEmojis.ts';
+import { navigateTo } from '../lib/navigation.ts';
+import { getAuthToken } from '../lib/api.ts';
 
 type InlineEmojiSize = 'sm' | 'msg' | 'picker';
 
@@ -47,12 +49,56 @@ type ParsedSegment =
   | { type: 'link'; href: string; label: string; isLabeled: boolean };
 
 const COMBINED_LINK_REGEX =
-  /\[([^\]\r\n]+)\]\(((?:https?:\/\/|\/api\/translate\/jobs\/)[^\s<>"')]+)\)|(https?:\/\/[^\s<>"']+\/api\/translate\/jobs\/[^\s<>"']+)\s+\(([^)\r\n]{1,240})\)|(https?:\/\/[^\s<>"']+)/gi;
+  /\[([^\]\r\n]+)\]\(((?:https?:\/\/|\/api\/translate\/jobs\/|\/api\/bookbot\/file\/[A-Za-z0-9_-]{1,64}|\/books(?:\?store=[A-Za-z0-9_-]{1,64})?)[^\s<>"')]*)\)|(https?:\/\/[^\s<>"']+\/api\/translate\/jobs\/[^\s<>"']+)\s+\(([^)\r\n]{1,240})\)|(https?:\/\/[^\s<>"']+)/gi;
+
+const SAFE_BOOKS_LINK_RE = /^\/books(?:\?store=[A-Za-z0-9_-]{1,64})?$/;
+const SAFE_BOOKBOT_FILE_RE = /^\/api\/bookbot\/file\/[A-Za-z0-9_-]{1,64}$/;
+
+async function downloadBookBotFile(href: string, fallbackName: string): Promise<void> {
+  const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+  const token = getAuthToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(href, { headers, credentials: 'include' });
+  if (!res.ok) {
+    let msg = 'Could not download that book file right now.';
+    try {
+      const j = (await res.json()) as { error?: string };
+      if (j?.error) msg = j.error;
+    } catch {
+      // ignore non-JSON error
+    }
+    throw new Error(msg);
+  }
+  const cd = res.headers.get('content-disposition') || '';
+  const utfMatch = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+  const plainMatch = /filename="([^"]+)"/i.exec(cd);
+  const fileName = utfMatch
+    ? decodeURIComponent(utfMatch[1])
+    : plainMatch
+      ? plainMatch[1]
+      : `${fallbackName.replace(/^Download\s+/i, '').trim() || 'book'}`;
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = fileName;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+}
 
 export function validateSafeLinkUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (trimmed.startsWith('/api/translate/jobs/')) {
+    return trimmed;
+  }
+  if (SAFE_BOOKS_LINK_RE.test(trimmed)) {
+    return trimmed;
+  }
+  if (SAFE_BOOKBOT_FILE_RE.test(trimmed)) {
     return trimmed;
   }
   try {
@@ -67,7 +113,13 @@ export function validateSafeLinkUrl(raw: string): string | null {
 }
 
 export function parseLinkSegments(segment: string): ParsedSegment[] {
-  if (!segment || (!/https?:\/\//i.test(segment) && !segment.includes('/api/translate/jobs/'))) {
+  if (
+    !segment ||
+    (!/https?:\/\//i.test(segment) &&
+      !segment.includes('/api/translate/jobs/') &&
+      !segment.includes('/api/bookbot/file/') &&
+      !segment.includes('](/books'))
+  ) {
     return [{ type: 'text', value: segment }];
   }
 
@@ -269,13 +321,26 @@ function renderPlainHighlightedSegment(
           </span>
         );
       }
+      const isInternalBooks = SAFE_BOOKS_LINK_RE.test(part.href);
+      const isBookBotFile = SAFE_BOOKBOT_FILE_RE.test(part.href);
       return (
         <a
           key={`${keyPrefix}-url-${idx}`}
           href={part.href}
-          target="_blank"
-          rel="noopener noreferrer"
-          onClick={(e) => e.stopPropagation()}
+          target={isInternalBooks || isBookBotFile ? undefined : '_blank'}
+          rel={isInternalBooks || isBookBotFile ? undefined : 'noopener noreferrer'}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (isInternalBooks) {
+              e.preventDefault();
+              navigateTo(part.href);
+            } else if (isBookBotFile) {
+              e.preventDefault();
+              void downloadBookBotFile(part.href, part.label).catch((err) => {
+                console.warn('[bookBot] download failed:', err instanceof Error ? err.message : err);
+              });
+            }
+          }}
           className={`underline decoration-[#1DA855]/60 dark:decoration-[#25D366]/70 text-[#0B7A43] dark:text-[#4ADE80] font-medium hover:opacity-80 ${
             part.isLabeled ? 'break-words' : 'break-all'
           }`}

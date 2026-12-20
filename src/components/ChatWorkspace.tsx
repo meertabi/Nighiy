@@ -237,6 +237,7 @@ import { SaleCalculator } from './SaleCalculator.tsx';
 import { OPEN_BOOKS_EVENT, takePendingImport } from '../lib/books/bookSync.ts';
 
 const P2PBooks = React.lazy(() => import('./books/P2PBooks.tsx'));
+const MediaEditorModal = React.lazy(() => import('./MediaEditorModal.tsx'));
 import { SwipeableChatRow, type ChatRowSwipeSide } from './SwipeableChatRow.tsx';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
 import {
@@ -605,6 +606,11 @@ export function ChatWorkspace({
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   // Round 37: more files picked together (sent one after another; photos/videos become one album).
   const [pendingExtraFiles, setPendingExtraFiles] = useState<File[]>([]);
+  // Telegram-style media preview & editing queue for gallery images before sending.
+  const [mediaPreviewQueue, setMediaPreviewQueue] = useState<{
+    images: File[];
+    nonImages: File[];
+  } | null>(null);
 
   const [peerTyping, setPeerTyping] = useState<Record<string, boolean>>({});
   const peerTypingTimersRef = useRef<Map<string, number>>(new Map());
@@ -4182,6 +4188,162 @@ export function ChatWorkspace({
     else showToast('Sticker saved to My stickers.', 'success');
   };
 
+  const dispatchFilesToOutbox = (
+    primary: File,
+    extras: File[],
+    caption: string,
+    primaryCheck: { ext: string; category: 'image' | 'document' },
+    activeSendKeys: ReturnType<typeof sendKeysFor>,
+    peerPubKey: JsonWebKey
+  ) => {
+    if (!activeConversation || !activeSendKeys) return;
+    // Round 37: several photos/videos picked together share an album id (kept inside the encrypted meta).
+    const isVisualFile = (f: File) => {
+      const ext = (f.name.split('.').pop() || '').toLowerCase();
+      const c = classifyMediaCategory(f.type, ext);
+      return c === 'image' || c === 'video';
+    };
+    const visualCount = [primary, ...extras].filter(isVisualFile).length;
+    const albumId = visualCount >= 2 ? crypto.randomUUID().replace(/-/g, '').slice(0, 16) : undefined;
+    const albumFor = (f: File) => (albumId && isVisualFile(f) ? albumId : undefined);
+    const sendConvId = activeConversation.id;
+    const replyId = replyTo?.id || null;
+
+    // Round 41 (Telegram style): every file shows up in the chat at once with a clock; the encrypted
+    // uploads run one after another in the background. The composer is free immediately.
+    enqueueMediaSend({
+      convId: sendConvId,
+      file: primary,
+      ext: primaryCheck.ext,
+      category: primaryCheck.category,
+      caption,
+      replyToId: replyId,
+      keys: activeSendKeys,
+      peerPubKey,
+      albumId: albumFor(primary),
+    });
+    for (const f of extras) {
+      const c = validateUploadFile(f, effectiveMaxFileSizeMb, effectiveTierLabel);
+      if (!c.valid) {
+        showToast(`${f.name}: ${c.error || 'Invalid file.'}`, 'error');
+        continue;
+      }
+      enqueueMediaSend({
+        convId: sendConvId,
+        file: f,
+        ext: c.ext,
+        category: c.category,
+        caption: `Shared file: ${f.name}`,
+        replyToId: null,
+        keys: activeSendKeys,
+        peerPubKey,
+        albumId: albumFor(f),
+      });
+    }
+    composerConsumedRef.current = true;
+    setPendingFile(null);
+    setPendingExtraFiles([]);
+    setComposerText('');
+    setReplyTo(null);
+  };
+
+  const handleSendFromMediaEditor = async (editedImages: File[], rawCaption: string) => {
+    if (!activeConversation || !identityKeys) {
+      throw new Error('No active conversation.');
+    }
+    if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      throw new Error("You're offline. Messages can't be sent right now.");
+    }
+    if (platformStatus?.maintenanceMode) {
+      throw new Error(
+        platformStatus.maintenanceBanner || 'Platform is temporarily in maintenance mode.'
+      );
+    }
+    if (platformStatus?.messagingEnabled === false) {
+      throw new Error('Private messaging is currently paused by the administrator.');
+    }
+    if (platformStatus?.attachmentsEnabled === false) {
+      throw new Error('File attachments are currently disabled by the administrator.');
+    }
+    if (platformStatus?.imageUploadsEnabled === false) {
+      throw new Error('Image uploads are currently disabled by the administrator.');
+    }
+    if (activeConversation.isBlocked) {
+      throw new Error('Messaging is blocked for this conversation.');
+    }
+
+    const peerPubKey = await ensurePeerPublicKey();
+    if (!peerPubKey) {
+      throw new Error(
+        'Recipient has not initialized an E2EE device key yet. Ask them to sign in first.'
+      );
+    }
+    const activeSendKeys = sendKeysFor(activeConversation.id);
+    if (!activeSendKeys) {
+      throw new Error('Group keys are still loading on this device. Try again in a moment.');
+    }
+
+    const queuedNonImages = mediaPreviewQueue?.nonImages || [];
+    const combined = [...editedImages, ...queuedNonImages];
+    if (combined.length === 0) {
+      setMediaPreviewQueue(null);
+      return;
+    }
+
+    const primary = combined[0];
+    const check = validateUploadFile(primary, effectiveMaxFileSizeMb, effectiveTierLabel);
+    if (!check.valid) {
+      throw new Error(check.error || 'Invalid image file.');
+    }
+    const caption = rawCaption.trim() || `Shared file: ${primary.name}`;
+    dispatchFilesToOutbox(primary, combined.slice(1), caption, check, activeSendKeys, peerPubKey);
+    setMediaPreviewQueue(null);
+  };
+
+  const handleValidateAddedEditorImages = useCallback(
+    (picked: File[], existingCount: number): File[] => {
+      if (platformStatus?.attachmentsEnabled === false) {
+        showToast('File attachments are currently disabled by the administrator.', 'error');
+        return [];
+      }
+      if (platformStatus?.imageUploadsEnabled === false) {
+        showToast('Image uploads are currently disabled by the administrator.', 'error');
+        return [];
+      }
+      const nonImgCount = mediaPreviewQueue?.nonImages.length || 0;
+      const room = Math.max(0, 10 - existingCount - nonImgCount);
+      if (room <= 0) {
+        showToast('You can send up to 10 files at once.', 'info');
+        return [];
+      }
+      const accepted: File[] = [];
+      let firstError: string | null = null;
+      for (const f of picked) {
+        const check = validateUploadFile(f, effectiveMaxFileSizeMb, effectiveTierLabel);
+        const dotIdx = f.name.lastIndexOf('.');
+        const ext = dotIdx >= 0 ? f.name.slice(dotIdx).toLowerCase() : '';
+        const cat = classifyMediaCategory(f.type, ext);
+        if (!check.valid) {
+          firstError = firstError || (picked.length > 1 ? `${f.name}: ${check.error}` : check.error || 'Unsupported file.');
+          continue;
+        }
+        if (cat !== 'image') {
+          firstError = firstError || `${f.name}: Only images can be added in the photo editor.`;
+          continue;
+        }
+        accepted.push(f);
+      }
+      if (accepted.length > room) {
+        showToast(`You can send up to 10 files at once. The first ${room} were added.`, 'info');
+        accepted.length = room;
+      } else if (firstError) {
+        showToast(firstError, 'error');
+      }
+      return accepted;
+    },
+    [effectiveMaxFileSizeMb, effectiveTierLabel, mediaPreviewQueue, platformStatus, showToast]
+  );
+
   const sendMessageNow = async () => {
     if (!activeConversation || !identityKeys) return;
 
@@ -4246,56 +4408,8 @@ export function ChatWorkspace({
       }
 
       const caption = composerText.trim() || `Shared file: ${pendingFile.name}`;
-
-      // Round 37: several photos/videos picked together share an album id (kept inside the encrypted meta).
       const extras = pendingExtraFiles.slice();
-      const isVisualFile = (f: File) => {
-        const ext = (f.name.split('.').pop() || '').toLowerCase();
-        const c = classifyMediaCategory(f.type, ext);
-        return c === 'image' || c === 'video';
-      };
-      const visualCount = [pendingFile, ...extras].filter(isVisualFile).length;
-      const albumId = visualCount >= 2 ? crypto.randomUUID().replace(/-/g, '').slice(0, 16) : undefined;
-      const albumFor = (f: File) => (albumId && isVisualFile(f) ? albumId : undefined);
-      const sendConvId = activeConversation.id;
-      const replyId = replyTo?.id || null;
-
-      // Round 41 (Telegram style): every file shows up in the chat at once with a clock; the encrypted
-      // uploads run one after another in the background. The composer is free immediately.
-      enqueueMediaSend({
-        convId: sendConvId,
-        file: pendingFile,
-        ext: check.ext,
-        category: check.category,
-        caption,
-        replyToId: replyId,
-        keys: activeSendKeys,
-        peerPubKey,
-        albumId: albumFor(pendingFile),
-      });
-      for (const f of extras) {
-        const c = validateUploadFile(f, effectiveMaxFileSizeMb, effectiveTierLabel);
-        if (!c.valid) {
-          showToast(`${f.name}: ${c.error || 'Invalid file.'}`, 'error');
-          continue;
-        }
-        enqueueMediaSend({
-          convId: sendConvId,
-          file: f,
-          ext: c.ext,
-          category: c.category,
-          caption: `Shared file: ${f.name}`,
-          replyToId: null,
-          keys: activeSendKeys,
-          peerPubKey,
-          albumId: albumFor(f),
-        });
-      }
-      composerConsumedRef.current = true;
-      setPendingFile(null);
-      setPendingExtraFiles([]);
-      setComposerText('');
-      setReplyTo(null);
+      dispatchFilesToOutbox(pendingFile, extras, caption, check, activeSendKeys, peerPubKey);
       return;
     }
 
@@ -4801,6 +4915,24 @@ export function ChatWorkspace({
       showToast(firstError, 'error');
     }
     if (accepted.length === 0) return;
+
+    // Open Telegram-style Media Preview & Editing screen when selecting images from gallery.
+    const images: File[] = [];
+    const nonImages: File[] = [];
+    for (const f of accepted) {
+      const dotIdx = f.name.lastIndexOf('.');
+      const ext = dotIdx >= 0 ? f.name.slice(dotIdx).toLowerCase() : '';
+      if (classifyMediaCategory(f.type, ext) === 'image') {
+        images.push(f);
+      } else {
+        nonImages.push(f);
+      }
+    }
+    if (images.length > 0) {
+      setMediaPreviewQueue({ images, nonImages });
+      return;
+    }
+
     setPendingFile(accepted[0]);
     setPendingExtraFiles(accepted.slice(1));
   };
@@ -8826,6 +8958,20 @@ export function ChatWorkspace({
         onToast={showToast}
       />
 
+      {mediaPreviewQueue && (
+        <React.Suspense fallback={null}>
+          <MediaEditorModal
+            files={mediaPreviewQueue.images}
+            initialCaption={composerText}
+            maxFiles={Math.max(1, 10 - mediaPreviewQueue.nonImages.length)}
+            onAddFiles={handleValidateAddedEditorImages}
+            onSend={handleSendFromMediaEditor}
+            onClose={() => setMediaPreviewQueue(null)}
+            onNotify={(msg, type) => showToast(msg, type || 'info')}
+          />
+        </React.Suspense>
+      )}
+
       {!activeCall && (
         <P2PBuddyChitanda
           adminEnabled={buddyFeatureEnabled}
@@ -8839,7 +8985,8 @@ export function ChatWorkspace({
               safetyModalOpen ||
               clearScopeTarget ||
               lockModalState.open ||
-              booksOpen
+              booksOpen ||
+              mediaPreviewQueue
           )}
         />
       )}

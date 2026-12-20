@@ -130,6 +130,7 @@ import {
 } from './push.ts';
 import { createBooksRouter } from './books.ts';
 import { createBookShopRouter } from './bookShop.ts';
+import { createBookBotRouter } from './telegramBookBot.ts';
 import {
   deleteFcmDeviceToken,
   deleteFcmTokensForDevice,
@@ -8063,6 +8064,8 @@ export function createApiRouter(): express.Router {
   router.use('/books', createBooksRouter());
   // P2P Books Store: books the admin publishes for everyone (files in Backblaze B2).
   router.use(createBookShopRouter());
+  // Secondary book bot authenticated file proxy & optional webhook receiver (TELEGRAM_BOT_TOKEN2).
+  router.use(createBookBotRouter());
 
   router.use('/translate', createTranslateRouter());
   router.use('/khuljasimsim/translate', createKhuljasimsimTranslateRouter());

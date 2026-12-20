@@ -427,6 +427,15 @@ async function publicCatalog(): Promise<{ etag: string; body: string }> {
   return { etag: catalogEtag, body };
 }
 
+/** Read-only public catalog listing for Miko's independent /book bot command. */
+export async function listPublicBooksForBot(): Promise<PublicShopBook[]> {
+  const { books } = await loadCatalog();
+  return Array.from(books.values())
+    .filter((b) => !b.hidden)
+    .sort((a, b) => b.addedAt - a.addedAt)
+    .map(toPublic);
+}
+
 function adminView(b: ShopBook) {
   return {
     ...toPublic(b),
