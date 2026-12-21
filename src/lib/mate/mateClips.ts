@@ -256,9 +256,14 @@ async function fetchJsonCached(url: string): Promise<ClipPack> {
     }
   }
   const tryFetch = async (target: string, reload: boolean) => {
+    const signal =
+      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(5000)
+        : undefined;
     const res = await fetch(target, {
       credentials: 'same-origin',
       ...(reload ? { cache: 'reload' as RequestCache } : {}),
+      ...(signal ? { signal } : {}),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${target}`);
     const cloned = cache ? res.clone() : null;

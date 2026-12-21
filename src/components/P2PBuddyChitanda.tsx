@@ -1,4 +1,4 @@
-import React, { Component, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import React, { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest } from '../lib/api.ts';
 import { playBuddyVoice, stopBuddyVoice, VOICE_TAP_KEY } from '../lib/buddyVoice.ts';
 import { shouldYieldToScroll } from '../lib/perf.ts';
@@ -9,6 +9,7 @@ import {
   useSelectedBuddyVoices,
   useSelectedBuddyModelScale,
   useSelectedBuddyModelUrl,
+  useUnlockedBuddyModels,
 } from '../lib/buddyModels.ts';
 import type { MateEmoteMeta } from '../lib/mate/mateClips.ts';
 import type { MateRoleInfo } from './MateBuddy3D.tsx';
@@ -255,8 +256,9 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   const containerRef = useRef<HTMLDivElement | null>(null);
   const glb3DRef = useRef<BuddyMateHandle | null>(null);
   const [glbStatus, setGlbStatus] = useState<'loading' | 'ready' | 'error'>('loading');
-  // Selected buddy model (Nezuko by default). If an extra model fails to load, fall back to Nezuko.
+  // Selected buddy model (Nezuko by default). If selected or default model fails, fall back through unlocked alternatives.
   const selectedModelUrl = useSelectedBuddyModelUrl(adminEnabled);
+  const unlockedModels = useUnlockedBuddyModels();
   // Admin-set display size of the selected model (1 = default sprite size).
   const selectedModelScale = useSelectedBuddyModelScale();
   const emoteSettings = useSelectedBuddyEmoteSettings();
@@ -279,22 +281,47 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     simRef.current.walkMove = roles?.walkMove || 0;
     simRef.current.runMove = roles?.runMove || 0;
   }, []);
-  const [failedModelUrl, setFailedModelUrl] = useState<string | null>(null);
+  const [failedUrls, setFailedUrls] = useState<string[]>([]);
   const [retryTick, setRetryTick] = useState(0);
   const autoRetryCountRef = useRef(0);
+  const mateRetryCountRef = useRef(0);
   const webglDisabledRef = useRef(false);
   const prevSelectedUrlRef = useRef(selectedModelUrl);
   useEffect(() => {
     if (prevSelectedUrlRef.current !== selectedModelUrl) {
       prevSelectedUrlRef.current = selectedModelUrl;
       autoRetryCountRef.current = 0;
-      setFailedModelUrl(null);
+      mateRetryCountRef.current = 0;
+      setFailedUrls([]);
       setLegacyModelUrl(null);
       setGlbStatus('loading');
     }
   }, [selectedModelUrl]);
-  const activeModelUrl =
-    failedModelUrl && failedModelUrl === selectedModelUrl ? DEFAULT_BUDDY_MODEL_URL : selectedModelUrl;
+  const fallbackModel = useMemo(() => {
+    if (!failedUrls.includes(selectedModelUrl)) return null;
+    if (selectedModelUrl !== DEFAULT_BUDDY_MODEL_URL && !failedUrls.includes(DEFAULT_BUDDY_MODEL_URL)) {
+      return {
+        url: DEFAULT_BUDDY_MODEL_URL,
+        scale: 1,
+        animConfig: undefined,
+        voices: undefined,
+      };
+    }
+    const alt = unlockedModels.find((m) => m.unlocked && !m.isDefault && !failedUrls.includes(m.url));
+    return alt
+      ? {
+          url: alt.url,
+          scale: Math.min(1.8, Math.max(0.6, Number(alt.scale) || 1)),
+          animConfig: alt.animConfig,
+          voices: alt.voices,
+        }
+      : null;
+  }, [failedUrls, selectedModelUrl, unlockedModels]);
+  const hasFailedAllCandidates = failedUrls.includes(selectedModelUrl) && !fallbackModel;
+  const activeModelUrl = fallbackModel ? fallbackModel.url : selectedModelUrl;
+  const activeModelScale = fallbackModel ? fallbackModel.scale : selectedModelScale;
+  const activeAnimConfig = fallbackModel ? fallbackModel.animConfig : emoteSettings.animConfig;
+  const activeVoices = fallbackModel ? (fallbackModel.voices || []) : voices;
   const prevModelUrlRef = useRef(activeModelUrl);
   useEffect(() => {
     if (prevModelUrlRef.current !== activeModelUrl) {
@@ -323,7 +350,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   const recoverModelNow = useCallback((resetAutoCount = false) => {
     if (webglDisabledRef.current) return;
     if (resetAutoCount) autoRetryCountRef.current = 0;
-    setFailedModelUrl(null);
+    mateRetryCountRef.current = 0;
+    setFailedUrls([]);
     setLegacyModelUrl(null);
     setGlbStatus('loading');
     setRetryTick((n) => n + 1);
@@ -331,13 +359,19 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   }, []);
 
   const handleModelFailure = useCallback(() => {
-    if (activeModelUrl !== DEFAULT_BUDDY_MODEL_URL) {
-      setFailedModelUrl(activeModelUrl);
+    mateRetryCountRef.current = 0;
+    const nextFailed = failedUrls.includes(activeModelUrl) ? failedUrls : [...failedUrls, activeModelUrl];
+    const hasAlt =
+      (selectedModelUrl !== DEFAULT_BUDDY_MODEL_URL && !nextFailed.includes(DEFAULT_BUDDY_MODEL_URL)) ||
+      unlockedModels.some((m) => m.unlocked && !m.isDefault && !nextFailed.includes(m.url));
+    setFailedUrls(nextFailed);
+    if (hasAlt) {
+      setLegacyModelUrl(null);
       setGlbStatus('loading');
     } else {
       setGlbStatus('error');
     }
-  }, [activeModelUrl]);
+  }, [activeModelUrl, failedUrls, selectedModelUrl, unlockedModels]);
 
   const handleMateFailure = useCallback(
     (reason?: string) => {
@@ -346,17 +380,32 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         setGlbStatus('error');
         return;
       }
-      setLegacyModelUrl(activeModelUrl);
+      if (reason === 'no_humanoid_rig') {
+        setLegacyModelUrl(activeModelUrl);
+        return;
+      }
+      // Transient WebGL context loss or parse/network glitch: retry MateBuddy3D cleanly before giving up on the selected model.
+      if (mateRetryCountRef.current < 1) {
+        mateRetryCountRef.current += 1;
+        setLegacyModelUrl(null);
+        setGlbStatus('loading');
+        setRetryTick((n) => n + 1);
+        return;
+      }
+      mateRetryCountRef.current = 0;
+      handleModelFailure();
     },
-    [activeModelUrl]
+    [activeModelUrl, handleModelFailure]
   );
+
+  const isUsingFallbackModel = activeModelUrl !== selectedModelUrl;
 
   useEffect(() => {
     if (!isMounted || webglDisabledRef.current) return;
-    const isDegraded = glbStatus === 'error' || (failedModelUrl !== null && failedModelUrl === selectedModelUrl);
+    const isDegraded = glbStatus === 'error' || hasFailedAllCandidates || isUsingFallbackModel;
     if (!isDegraded) return;
 
-    const retryDelays = [4000, 12000, 30000];
+    const retryDelays = isUsingFallbackModel ? [8000, 20000, 45000] : [4000, 12000, 30000];
     const delay = retryDelays[autoRetryCountRef.current];
     let timer = 0;
     if (delay !== undefined) {
@@ -386,7 +435,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       document.removeEventListener('visibilitychange', handleWakeRecover);
       window.removeEventListener('p2p:native', handleNativeRecover);
     };
-  }, [failedModelUrl, glbStatus, isMounted, recoverModelNow, selectedModelUrl]);
+  }, [glbStatus, hasFailedAllCandidates, isMounted, isUsingFallbackModel, recoverModelNow]);
 
   const [speech, setSpeech] = useState<string | null>(null);
   const [particles, setParticles] = useState<FloatingParticle[]>([]);
@@ -402,8 +451,8 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
 
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
-  const voicesRef = useRef(voices);
-  voicesRef.current = voices;
+  const voicesRef = useRef(activeVoices);
+  voicesRef.current = activeVoices;
   /** Plays a voice line for an animation key (or 'tap'), if the admin added one and voice is on. */
   const speak = useCallback((key: string, interrupt = true): boolean => {
     if (!prefsRef.current.voiceEnabled || !key) return false;
@@ -859,7 +908,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     const updateMetrics = () => {
       const s = simRef.current;
       const isCompact = window.innerWidth < 640;
-      const k = Math.min(1.8, Math.max(0.6, selectedModelScale || 1));
+      const k = Math.min(1.8, Math.max(0.6, activeModelScale || 1));
       s.spriteW = Math.round((isCompact ? 96 : 120) * k);
       s.spriteH = Math.round((isCompact ? 124 : 156) * k);
       composerGeoCacheRef.current.at = 0;
@@ -908,7 +957,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       window.visualViewport?.removeEventListener('resize', updateMetrics);
       window.visualViewport?.removeEventListener('scroll', updateMetrics);
     };
-  }, [getPerchGeometry, selectedModelScale]);
+  }, [activeModelScale, getPerchGeometry]);
 
   // Initial time-aware warm greeting via Gemini (at most once per session)
   useEffect(() => {
@@ -1808,6 +1857,13 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       s.yawVel = (s.smoothYaw - prevTurn) / Math.max(0.004, dt);
       pose.turnRatio = s.smoothYaw;
 
+      if (!Number.isFinite(s.x) || !Number.isFinite(s.y)) {
+        s.x = bounds.minX;
+        s.y = bounds.maxY;
+        s.vx = 0;
+        s.vy = 0;
+      }
+
       if (containerRef.current) {
         containerRef.current.style.transform = `translate3d(${Math.round(s.x)}px, ${Math.round(s.y)}px, 0)`;
       }
@@ -2100,7 +2156,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     }
 
     const now = Date.now();
-    if (glbStatus === 'error' || (failedModelUrl !== null && failedModelUrl === selectedModelUrl)) {
+    if (glbStatus === 'error' || hasFailedAllCandidates) {
       recoverModelNow(true);
     }
     // PC: triple click opens the animation wheel.
@@ -2224,6 +2280,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
                     paused={!isVisible}
                     onReady={(report) => {
                       autoRetryCountRef.current = 0;
+                      mateRetryCountRef.current = 0;
                       sitClipSeatRef.current = Boolean(report.sitClip);
                       sitSeatRatioRef.current = 0.94;
                       sitTopRatioRef.current = 0.1;
@@ -2240,6 +2297,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
                     paused={!isVisible}
                     onReady={(report) => {
                       autoRetryCountRef.current = 0;
+                      mateRetryCountRef.current = 0;
                       sitClipSeatRef.current = Boolean(report.sitClip);
                       sitSeatRatioRef.current = report.seatRatio ?? 0.94;
                       sitTopRatioRef.current = report.sitTopRatio ?? 0.1;
@@ -2247,7 +2305,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
                       setGlbStatus('ready');
                     }}
                     onFallbackRequired={handleMateFailure}
-                    animConfig={emoteSettings.animConfig}
+                    animConfig={activeAnimConfig}
                     sharedClipsUrl={emoteSettings.sharedClipsUrl || undefined}
                     onEmotes={handleEmotes}
                   />

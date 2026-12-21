@@ -9,7 +9,8 @@ import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
-import { isPerfLite, shouldYieldToScroll } from '../lib/perf.ts';
+import { isPerfLite, isWeakDevice, shouldYieldToScroll } from '../lib/perf.ts';
+import { isNativeAndroid } from '../lib/nativeAndroid.ts';
 import { detectHumanoidRig, type DetectedRig, type RigBoneInput, type RigSlot } from '../lib/buddyRig.ts';
 import { prepareGltfLoader } from '../lib/mate/mateAvatar.ts';
 import {
@@ -488,6 +489,7 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
         renderer = new THREE.WebGLRenderer({
           alpha: true,
           premultipliedAlpha: false,
+          preserveDrawingBuffer: true,
           antialias: !liteGl,
           powerPreference: 'high-performance',
         });
@@ -495,6 +497,8 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
         try {
           renderer = new THREE.WebGLRenderer({
             alpha: true,
+            premultipliedAlpha: false,
+            preserveDrawingBuffer: true,
             antialias: false,
             powerPreference: 'default',
           });
@@ -562,16 +566,22 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
 
       const scene = new THREE.Scene();
 
-      try {
-        const pmremGenerator = new THREE.PMREMGenerator(renderer);
+      const skipPmrem =
+        isWeakDevice() ||
+        isNativeAndroid() ||
+        (typeof window !== 'undefined' && window.innerWidth < 640);
+      if (!skipPmrem) {
         try {
-          envRT = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
-          scene.environment = envRT.texture;
-        } finally {
-          pmremGenerator.dispose();
+          const pmremGenerator = new THREE.PMREMGenerator(renderer);
+          try {
+            envRT = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
+            scene.environment = envRT.texture;
+          } finally {
+            pmremGenerator.dispose();
+          }
+        } catch {
+          // Older Android WebView GPUs can fail PMREM float env maps; lights below keep the model lit.
         }
-      } catch {
-        // Older Android WebView GPUs can fail PMREM float env maps; lights below keep the model lit.
       }
 
       const hemi = new THREE.HemisphereLight(0xfff9f5, 0xc7d2e8, 0.92);
@@ -1054,18 +1064,27 @@ export const ChitandaGlbMate = forwardRef<BuddyMateHandle, ChitandaGlbMateProps>
         const yawDiff = targetYaw - smoothYaw;
         smoothYaw += yawDiff * Math.min(1, dt * 10);
 
+        const safeOffX = Number.isFinite(pose.offsetX) ? pose.offsetX : 0;
+        const safeOffY = Number.isFinite(pose.offsetY) ? pose.offsetY : 0;
+        const safeYaw = Number.isFinite(smoothYaw) ? smoothYaw : 0;
+        const safeHeadNod = Number.isFinite(pose.headNod) ? pose.headNod : 0;
+        const safeTilt = Number.isFinite(pose.dragTilt) ? pose.dragTilt : 0;
+        const safeLean = Number.isFinite(pose.bodyLean) ? pose.bodyLean : 0;
+        const safeSqX = Number.isFinite(pose.squashX) && pose.squashX > 0.2 ? pose.squashX : 1;
+        const safeSqY = Number.isFinite(pose.squashY) && pose.squashY > 0.2 ? pose.squashY : 1;
+
         actorRoot.position.set(
-          pose.offsetX * 0.005,
-          -pose.offsetY * 0.0052,
+          safeOffX * 0.005,
+          -safeOffY * 0.0052,
           0
         );
         actorRoot.rotation.set(
-          pose.headNod * 0.01,
-          smoothYaw,
-          -(pose.dragTilt + pose.bodyLean * 0.24),
+          safeHeadNod * 0.01,
+          safeYaw,
+          -(safeTilt + safeLean * 0.24),
           'YXZ'
         );
-        actorRoot.scale.set(pose.squashX, pose.squashY, pose.squashX);
+        actorRoot.scale.set(safeSqX, safeSqY, safeSqX);
 
         if (shadowMat) {
           shadowMat.opacity = pose.shadowOpacity;

@@ -90,9 +90,16 @@ const STORAGE_KEY = 'p2p_buddy_model_v1';
 const DEFAULT_SELECTED: SelectedModel = { id: DEFAULT_BUDDY_MODEL_ID, url: DEFAULT_BUDDY_MODEL_URL, name: 'Nezuko', scale: 1 };
 
 const listeners = new Set<(m: SelectedModel) => void>();
+const catalogListeners = new Set<(models: BuddyModelItem[]) => void>();
 let current: SelectedModel = loadSelected();
+let unlockedCatalog: BuddyModelItem[] = [];
 let syncedOnce = false;
 let syncInFlight: Promise<BuddyModelsState> | null = null;
+
+function setUnlockedCatalog(next: BuddyModelItem[]): void {
+  unlockedCatalog = next;
+  catalogListeners.forEach((fn) => fn(next));
+}
 
 function loadSelected(): SelectedModel {
   if (typeof window === 'undefined') return DEFAULT_SELECTED;
@@ -144,6 +151,7 @@ function setSelected(next: SelectedModel): void {
 
 /** Applies a server state (selected model must be unlocked, otherwise falls back to Nezuko). */
 export function applyBuddyModelsState(state: BuddyModelsState): void {
+  setUnlockedCatalog(Array.isArray(state.models) ? state.models.filter((m) => m.unlocked) : []);
   const sel = state.models.find((m) => m.id === state.selectedId && m.unlocked);
   const sharedClipsUrl = safeSharedUrl(state.sharedClipsUrl);
   setSelected(
@@ -193,6 +201,7 @@ export async function syncBuddyModelsNow(force = false): Promise<BuddyModelsStat
 export function resetBuddyModelsState(): void {
   syncedOnce = false;
   lastSyncAt = 0;
+  setUnlockedCatalog([]);
   try {
     window.localStorage.removeItem(STORAGE_KEY);
   } catch {
@@ -361,6 +370,19 @@ export function useSelectedBuddyVoices(): BuddyVoice[] {
     };
   }, []);
   return v;
+}
+
+export function useUnlockedBuddyModels(): BuddyModelItem[] {
+  const [models, setModels] = useState<BuddyModelItem[]>(() => unlockedCatalog);
+  useEffect(() => {
+    const fn = (list: BuddyModelItem[]) => setModels(list);
+    catalogListeners.add(fn);
+    setModels(unlockedCatalog);
+    return () => {
+      catalogListeners.delete(fn);
+    };
+  }, []);
+  return models;
 }
 
 export function formatModelSize(bytes: number): string {

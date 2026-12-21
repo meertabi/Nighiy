@@ -42,10 +42,87 @@ function isAndroidWebViewEnv(): boolean {
   return /\bAndroid\b/i.test(ua) && (/\bwv\b|; wv\)/i.test(ua) || /Version\/\d+\.\d+/i.test(ua));
 }
 
+function shouldUseCompatTextureDecoder(): boolean {
+  if (isAndroidWebViewEnv()) return true;
+  if (typeof navigator === 'undefined') return false;
+  if (/\bAndroid\b/i.test(navigator.userAgent || '')) return true;
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory <= 4) return true;
+  return false;
+}
+
+function decodeBlobToImageElement(blob: Blob): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const finishLoad = (src: string, revoke?: () => void) => {
+      const img = new Image();
+      img.onload = () => {
+        revoke?.();
+        resolve(img);
+      };
+      img.onerror = () => {
+        revoke?.();
+        reject(new Error('image_decode_failed'));
+      };
+      img.src = src;
+    };
+
+    if (typeof FileReader !== 'undefined') {
+      try {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string' && reader.result) {
+            finishLoad(reader.result);
+          } else {
+            const url = URL.createObjectURL(blob);
+            finishLoad(url, () => URL.revokeObjectURL(url));
+          }
+        };
+        reader.onerror = () => {
+          const url = URL.createObjectURL(blob);
+          finishLoad(url, () => URL.revokeObjectURL(url));
+        };
+        reader.readAsDataURL(blob);
+        return;
+      } catch {
+        // fall through to object URL
+      }
+    }
+
+    const url = URL.createObjectURL(blob);
+    finishLoad(url, () => URL.revokeObjectURL(url));
+  });
+}
+
+function downscaleImageIfNeeded(
+  img: HTMLImageElement,
+  maxDim: number
+): HTMLImageElement | HTMLCanvasElement {
+  const w = img.naturalWidth || img.width || 0;
+  const h = img.naturalHeight || img.height || 0;
+  if (!w || !h || (w <= maxDim && h <= maxDim) || typeof document === 'undefined') {
+    return img;
+  }
+  const scale = maxDim / Math.max(w, h);
+  const tw = Math.max(1, Math.round(w * scale));
+  const th = Math.max(1, Math.round(h * scale));
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = tw;
+    canvas.height = th;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return img;
+    ctx.drawImage(img, 0, 0, tw, th);
+    return canvas;
+  } catch {
+    return img;
+  }
+}
+
 /**
  * Configures a GLTFLoader with Meshopt decompression readiness and Android WebView compatibility.
- * Three.js defaults to ImageBitmapLoader (which uses fetch('blob:...')), which can fail in Android
- * WebView; swapping parser.textureLoader to TextureLoader (<img> decoding) avoids broken textures.
+ * Three.js defaults to ImageBitmapLoader (using fetch('blob:...')), which can fail or spike VRAM
+ * with high-res WebP textures in Android WebView; decoding bufferViews via data URLs and capping
+ * oversized textures avoids broken textures and GPU context loss on multi-texture models.
  */
 export async function prepareGltfLoader(loader: GLTFLoader): Promise<void> {
   if (MeshoptDecoder.supported !== false) {
@@ -56,11 +133,17 @@ export async function prepareGltfLoader(loader: GLTFLoader): Promise<void> {
       });
     }
   }
-  if (isAndroidWebViewEnv()) {
+  if (shouldUseCompatTextureDecoder()) {
     loader.register((parser) => ({
       name: 'P2P_WEBVIEW_TEXTURE_COMPAT',
       beforeRoot() {
         const p = parser as unknown as {
+          json: {
+            images?: Array<{ bufferView?: number; mimeType?: string; uri?: string; extras?: unknown }>;
+          };
+          sourceCache: Record<number, Promise<THREE.Texture> | undefined>;
+          getDependency: (type: string, index: number) => Promise<ArrayBuffer>;
+          loadImageSource: (sourceIndex: number, textureLoader: THREE.Loader) => Promise<THREE.Texture>;
           textureLoader?: THREE.Loader & { isImageBitmapLoader?: boolean };
           options: {
             manager?: THREE.LoadingManager;
@@ -75,6 +158,40 @@ export async function prepareGltfLoader(loader: GLTFLoader): Promise<void> {
           if (p.options.withCredentials) tl.setWithCredentials(true);
           if (p.options.requestHeader) tl.setRequestHeader(p.options.requestHeader);
           p.textureLoader = tl;
+        }
+        if (typeof document !== 'undefined' && typeof Image !== 'undefined' && typeof p.loadImageSource === 'function') {
+          const origLoadImageSource = p.loadImageSource.bind(p);
+          const imageCount = p.json.images?.length || 0;
+          // Small buddy viewport (~120x156): cap texture size on Android/low-RAM GPUs so 22-texture models stay well inside VRAM.
+          const maxDim = imageCount >= 8 ? 384 : 512;
+          p.loadImageSource = (sourceIndex: number, textureLoader: THREE.Loader) => {
+            if (p.sourceCache[sourceIndex] !== undefined) {
+              return p.sourceCache[sourceIndex]!.then((tex) => tex.clone());
+            }
+            const sourceDef = p.json.images?.[sourceIndex];
+            if (!sourceDef || sourceDef.bufferView === undefined) {
+              return origLoadImageSource(sourceIndex, textureLoader);
+            }
+            const promise = p
+              .getDependency('bufferView', sourceDef.bufferView)
+              .then((bufferView) => {
+                const blob = new Blob([bufferView], { type: sourceDef.mimeType || 'image/webp' });
+                return decodeBlobToImageElement(blob);
+              })
+              .then((img) => {
+                const surface = downscaleImageIfNeeded(img, maxDim);
+                const texture = new THREE.Texture(surface);
+                texture.needsUpdate = true;
+                if (typeof sourceDef.extras === 'object' && sourceDef.extras !== null) {
+                  Object.assign(texture.userData, sourceDef.extras);
+                }
+                texture.userData.mimeType = sourceDef.mimeType || '';
+                return texture;
+              })
+              .catch(() => origLoadImageSource(sourceIndex, textureLoader));
+            p.sourceCache[sourceIndex] = promise;
+            return promise;
+          };
         }
         return null;
       },
@@ -222,7 +339,7 @@ async function sampleOwnClips(src: OwnClipSource): Promise<OwnMateClip[]> {
     const hips = new Float32Array(n * 3);
     let maxAngle = 0;
     for (let i = 0; i < n; i++) {
-      if (i % 90 === 89) await yieldToMain();
+      if (i % 15 === 14) await yieldToMain();
       mixer.setTime(Math.min(dur, anim.duration - 1e-4, (i * dur) / (n - 1)));
       ghost.root.updateMatrixWorld(true);
       for (const nm of names) {
@@ -527,7 +644,13 @@ export async function loadMateAvatar(url: string): Promise<MateAvatar> {
     avatarBufferCache.set(url, bufPromise);
   }
   const buffer = (await bufPromise).slice(0);
-  const gltf = await parseGltf(buffer);
+  let gltf: GLTF;
+  try {
+    gltf = await parseGltf(buffer);
+  } catch (err) {
+    if (!isBlob) avatarBufferCache.delete(url);
+    throw err;
+  }
   const vrm = (gltf.userData.vrm as VRM | undefined) || null;
 
   const root = new THREE.Group();

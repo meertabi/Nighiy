@@ -311,6 +311,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       renderer = new THREE.WebGLRenderer({
         alpha: true,
         premultipliedAlpha: false,
+        preserveDrawingBuffer: true,
         antialias: !weakGl,
         powerPreference: 'high-performance',
       });
@@ -318,6 +319,8 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       try {
         renderer = new THREE.WebGLRenderer({
           alpha: true,
+          premultipliedAlpha: false,
+          preserveDrawingBuffer: true,
           antialias: false,
           powerPreference: 'default',
         });
@@ -345,7 +348,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
           disposed = true;
           onFallbackRef.current?.('webgl_context_lost');
         }
-      }, 2500);
+      }, 3500);
     };
     const handleContextLost = (ev: Event) => {
       ev.preventDefault();
@@ -361,9 +364,12 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         window.clearTimeout(contextLostTimer);
         contextLostTimer = 0;
       }
-      if (!disposed && loadedReady) {
+      if (!disposed && renderer) {
         updateSize();
-        tick();
+        if (loadedReady) {
+          renderer.render(scene, camera);
+          tick();
+        }
       }
     };
     const handleContextVis = () => {
@@ -749,11 +755,26 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
           }
         }
       }
+      if (Number.isFinite(desiredSit)) {
+        desiredSit = THREE.MathUtils.clamp(desiredSit, -0.85, 0.85);
+      } else {
+        desiredSit = 0;
+      }
       sitOffset += (desiredSit - sitOffset) * Math.min(1, dt * 7);
+      if (!Number.isFinite(sitOffset)) sitOffset = 0;
 
-      actor.position.set(pose.offsetX * 0.005, -pose.offsetY * 0.0052 + sitOffset, 0);
-      actor.rotation.set(pose.headNod * 0.004, smoothYaw, -(pose.dragTilt + pose.bodyLean * 0.24), 'YXZ');
-      actor.scale.set(pose.squashX, pose.squashY, pose.squashX);
+      const safeOffX = Number.isFinite(pose.offsetX) ? pose.offsetX : 0;
+      const safeOffY = Number.isFinite(pose.offsetY) ? pose.offsetY : 0;
+      const safeYaw = Number.isFinite(smoothYaw) ? smoothYaw : 0;
+      const safeHeadNod = Number.isFinite(pose.headNod) ? pose.headNod : 0;
+      const safeTilt = Number.isFinite(pose.dragTilt) ? pose.dragTilt : 0;
+      const safeLean = Number.isFinite(pose.bodyLean) ? pose.bodyLean : 0;
+      const safeSqX = Number.isFinite(pose.squashX) && pose.squashX > 0.2 ? pose.squashX : 1;
+      const safeSqY = Number.isFinite(pose.squashY) && pose.squashY > 0.2 ? pose.squashY : 1;
+
+      actor.position.set(safeOffX * 0.005, -safeOffY * 0.0052 + sitOffset, 0);
+      actor.rotation.set(safeHeadNod * 0.004, safeYaw, -(safeTilt + safeLean * 0.24), 'YXZ');
+      actor.scale.set(safeSqX, safeSqY, safeSqX);
       shadowMat.opacity = sittingNow ? 0 : pose.shadowOpacity;
       shadowMesh.scale.set(pose.shadowScale, pose.shadowScale, 1);
       shadowMesh.position.x = actor.position.x;
@@ -916,10 +937,10 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
           });
         };
         refreshEmotesRef.current = refreshEmotes;
-        // Let the first frames render before sampling the model's own animations.
+        // Let the first frames & shaders settle before sampling the model's own animations.
         window.setTimeout(() => {
           if (!disposed) refreshEmotes();
-        }, 600);
+        }, 1200);
       })
       .catch((err) => {
         if (disposed) return;
@@ -948,7 +969,6 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
         renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
         renderer.dispose();
-        renderer.forceContextLoss();
         renderer.domElement.remove();
       }
       renderer = null;

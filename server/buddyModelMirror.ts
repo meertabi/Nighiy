@@ -14,7 +14,7 @@ import type { Request, Response } from 'express';
  */
 const BUDDY_MODEL_SOURCES: Record<string, string> = {
   'neziko.glb':
-    'https://www.dropbox.com/scl/fi/sji4jz5vxl5m1cqep19en/neziko.glb?rlkey=eh3hoe1cexip1wnxih2w7n33t&dl=1',
+    'https://www.dropbox.com/scl/fi/ckuphnggad426seygw1m5/neziko-p3q4r5.glb?rlkey=sys49rptyhomo3jr26enxehlx&dl=1',
 };
 
 const MAX_MODEL_BYTES = 8 * 1024 * 1024;
@@ -126,7 +126,7 @@ let mateClipsFailUntil = 0;
 
 async function downloadMateClips(): Promise<string> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 30_000);
+  const timer = setTimeout(() => ctrl.abort(), 5_000);
   try {
     const res = await fetch(MATE_CLIPS_SOURCE, { redirect: 'follow', signal: ctrl.signal });
     if (!res.ok) throw new Error(`mirror HTTP ${res.status}`);
