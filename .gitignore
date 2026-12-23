@@ -9,3 +9,9 @@ coverage/
 !.env.example
 # AI Studio chat attachments (round notes, prompts, screenshots) — never publish
 public/assets/aistudio/
+# Local runtime database and user uploads (keep .data/exclusives/ shipped assets)
+.data/*.db
+.data/*.db-shm
+.data/*.db-wal
+.data/uploads/
+

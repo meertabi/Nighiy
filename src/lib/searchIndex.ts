@@ -1,14 +1,16 @@
 import { onCryptoSessionCleared } from './crypto.ts';
-import { registerPlaintextIndexHooks, type PlaintextIndexMeta } from './plaintextStore.ts';
+import {
+  loadAllPlaintextEntries,
+  registerPlaintextIndexHooks,
+  type PlaintextIndexMeta,
+} from './plaintextStore.ts';
 
-const DB_NAME = 'p2p_search_v1';
-const DB_VERSION = 1;
-const STORE_NAME = 'entries';
+const LEGACY_DB_NAME = 'p2p_search_v1';
 export const SEARCH_MAX_ROWS_PER_USER = 4000;
 const MAX_TOKENS_PER_ENTRY = 96;
 const MAX_TOKEN_LEN = 48;
 
-interface SearchEntryRow {
+interface SearchEntry {
   key: string;
   userId: string;
   messageId: string;
@@ -46,37 +48,117 @@ export function tokenizeForSearch(text: string): string[] {
   return out;
 }
 
-let dbPromise: Promise<IDBDatabase> | null = null;
+/**
+ * In-memory token index only.
+ * Plaintext words and tokens are NEVER written to IndexedDB; cold starts hydrate
+ * lazily from the device-encrypted plaintext cache (p2p_plaintext_v1).
+ */
+const memoryEntries = new Map<string, SearchEntry>();
+const hydratedUsers = new Set<string>();
+const hydratingPromises = new Map<string, Promise<void>>();
+let legacyDbDeleted = false;
 
-function hasIndexedDb(): boolean {
-  return typeof indexedDB !== 'undefined';
+function deleteLegacySearchDb(): void {
+  if (typeof indexedDB === 'undefined') return;
+  try {
+    indexedDB.deleteDatabase(LEGACY_DB_NAME);
+  } catch {
+    // Ignore cleanup errors
+  }
 }
 
-function openDb(): Promise<IDBDatabase> {
-  if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve, reject) => {
-    if (!hasIndexedDb()) {
-      reject(new Error('IndexedDB unavailable'));
-      return;
-    }
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        const store = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
-        store.createIndex('by_user', 'userId', { unique: false });
-        store.createIndex('by_user_ts', ['userId', 'ts'], { unique: false });
-        store.createIndex('by_conv', ['userId', 'conversationId'], { unique: false });
-        store.createIndex('by_token', 'tokens', { unique: false, multiEntry: true });
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => {
-      dbPromise = null;
-      reject(req.error);
-    };
+function ensureLegacyDbPurged(): void {
+  if (legacyDbDeleted) return;
+  legacyDbDeleted = true;
+  deleteLegacySearchDb();
+}
+
+function parseTimestamp(createdAt: string | number | undefined, fallback: number): number {
+  const parsed =
+    typeof createdAt === 'number'
+      ? createdAt
+      : createdAt
+        ? Date.parse(createdAt)
+        : NaN;
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function trimUserEntries(userId: string): void {
+  let count = 0;
+  for (const entry of memoryEntries.values()) {
+    if (entry.userId === userId) count += 1;
+  }
+  if (count <= SEARCH_MAX_ROWS_PER_USER) return;
+
+  const userRows: SearchEntry[] = [];
+  for (const entry of memoryEntries.values()) {
+    if (entry.userId === userId) userRows.push(entry);
+  }
+  userRows.sort((a, b) => a.ts - b.ts);
+  const removeCount = userRows.length - SEARCH_MAX_ROWS_PER_USER;
+  for (let i = 0; i < removeCount; i += 1) {
+    memoryEntries.delete(userRows[i].key);
+  }
+}
+
+function putEntryInMemory(
+  userId: string,
+  messageId: string,
+  cacheKey: string,
+  plaintext: string,
+  meta?: PlaintextIndexMeta,
+  fallbackTs = Date.now()
+): void {
+  if (!userId || !messageId) return;
+  const tokens = tokenizeForSearch(plaintext);
+  if (tokens.length === 0) return;
+
+  const key = `${userId}:${messageId}`;
+  memoryEntries.set(key, {
+    key,
+    userId,
+    messageId,
+    conversationId: meta?.conversationId || '',
+    cacheKey,
+    senderId: meta?.senderId || '',
+    ts: parseTimestamp(meta?.createdAt, fallbackTs),
+    tokens,
   });
-  return dbPromise;
+}
+
+async function ensureHydrated(userId: string): Promise<void> {
+  if (!userId || hydratedUsers.has(userId)) return;
+  const inflight = hydratingPromises.get(userId);
+  if (inflight) {
+    await inflight;
+    return;
+  }
+
+  const job = (async () => {
+    try {
+      ensureLegacyDbPurged();
+      const rows = await loadAllPlaintextEntries(userId);
+      for (const row of rows) {
+        const key = `${userId}:${row.messageId}`;
+        if (memoryEntries.has(key)) continue;
+        putEntryInMemory(
+          userId,
+          row.messageId,
+          row.cacheKey,
+          row.value.plaintext,
+          row.meta,
+          row.lastUsedAt || Date.now()
+        );
+      }
+      trimUserEntries(userId);
+      hydratedUsers.add(userId);
+    } finally {
+      hydratingPromises.delete(userId);
+    }
+  })();
+
+  hydratingPromises.set(userId, job);
+  await job;
 }
 
 export async function indexMessage(
@@ -86,74 +168,14 @@ export async function indexMessage(
   plaintext: string,
   meta?: PlaintextIndexMeta
 ): Promise<void> {
-  if (!userId || !messageId || !hasIndexedDb()) return;
-  const tokens = tokenizeForSearch(plaintext);
-  if (tokens.length === 0) return;
-
-  const parsedTs =
-    typeof meta?.createdAt === 'number'
-      ? meta.createdAt
-      : meta?.createdAt
-        ? Date.parse(meta.createdAt)
-        : NaN;
-  const ts = Number.isFinite(parsedTs) ? parsedTs : Date.now();
-  const row: SearchEntryRow = {
-    key: `${userId}:${messageId}`,
-    userId,
-    messageId,
-    conversationId: meta?.conversationId || '',
-    cacheKey,
-    senderId: meta?.senderId || '',
-    ts,
-    tokens,
-  };
-
-  try {
-    const db = await openDb();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.put(row);
-
-      const userTsIdx = store.index('by_user_ts');
-      const range = IDBKeyRange.bound([userId, -Infinity], [userId, Infinity]);
-      const countReq = userTsIdx.count(range);
-      countReq.onsuccess = () => {
-        let extra = countReq.result - SEARCH_MAX_ROWS_PER_USER;
-        if (extra <= 0) return;
-        const cursorReq = userTsIdx.openKeyCursor(range);
-        cursorReq.onsuccess = () => {
-          const cursor = cursorReq.result;
-          if (!cursor || extra <= 0) return;
-          store.delete(cursor.primaryKey);
-          extra -= 1;
-          cursor.continue();
-        };
-      };
-
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    });
-  } catch {
-    // Non-fatal
-  }
+  ensureLegacyDbPurged();
+  putEntryInMemory(userId, messageId, cacheKey, plaintext, meta);
+  trimUserEntries(userId);
 }
 
 export async function removeIndexedMessage(userId: string, messageId: string): Promise<void> {
-  if (!userId || !messageId || !hasIndexedDb()) return;
-  try {
-    const db = await openDb();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(`${userId}:${messageId}`);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    });
-  } catch {
-    // Non-fatal
-  }
+  if (!userId || !messageId) return;
+  memoryEntries.delete(`${userId}:${messageId}`);
 }
 
 export async function searchLocalMessages(
@@ -161,77 +183,41 @@ export async function searchLocalMessages(
   query: string,
   opts?: { conversationId?: string; limit?: number }
 ): Promise<LocalSearchHit[]> {
-  if (!userId || !hasIndexedDb()) return [];
+  if (!userId) return [];
   const terms = tokenizeForSearch(query);
   if (terms.length === 0) return [];
+
+  await ensureHydrated(userId);
+
   const limit = opts?.limit ?? 40;
   const targetConv = opts?.conversationId || '';
+  const matches: SearchEntry[] = [];
 
-  // Use the longest token as the primary index prefix scan for higher selectivity.
-  const primary = terms.reduce((best, cur) => (cur.length > best.length ? cur : best), terms[0]);
-  const others = terms.filter((t) => t !== primary);
-
-  try {
-    const db = await openDb();
-    const matches = await new Promise<SearchEntryRow[]>((resolve) => {
-      const out: SearchEntryRow[] = [];
-      const seenKeys = new Set<string>();
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const idx = tx.objectStore(STORE_NAME).index('by_token');
-      const range = IDBKeyRange.bound(primary, `${primary}\uffff`);
-      const req = idx.openCursor(range);
-      req.onsuccess = () => {
-        const cursor = req.result;
-        if (!cursor) return;
-        const row = cursor.value as SearchEntryRow | undefined;
-        if (
-          row &&
-          row.userId === userId &&
-          !seenKeys.has(row.key) &&
-          (!targetConv || row.conversationId === targetConv)
-        ) {
-          seenKeys.add(row.key);
-          const hasAll =
-            others.length === 0 ||
-            others.every((term) => row.tokens.some((tok) => tok.startsWith(term)));
-          if (hasAll) {
-            out.push(row);
-          }
-        }
-        cursor.continue();
-      };
-      tx.oncomplete = () => resolve(out);
-      tx.onerror = () => resolve([]);
-      tx.onabort = () => resolve([]);
-    });
-
-    matches.sort((a, b) => b.ts - a.ts);
-    return matches.slice(0, limit).map((r) => ({
-      messageId: r.messageId,
-      conversationId: r.conversationId,
-      cacheKey: r.cacheKey,
-      ts: r.ts,
-    }));
-  } catch {
-    return [];
+  for (const row of memoryEntries.values()) {
+    if (row.userId !== userId) continue;
+    if (targetConv && row.conversationId !== targetConv) continue;
+    if (terms.every((term) => row.tokens.some((tok) => tok.startsWith(term)))) {
+      matches.push(row);
+    }
   }
+
+  matches.sort((a, b) => b.ts - a.ts);
+  return matches.slice(0, limit).map((r) => ({
+    messageId: r.messageId,
+    conversationId: r.conversationId,
+    cacheKey: r.cacheKey,
+    ts: r.ts,
+  }));
 }
 
 export async function clearSearchIndex(): Promise<void> {
-  if (!hasIndexedDb()) return;
-  try {
-    const db = await openDb();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).clear();
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    });
-  } catch {
-    // Non-fatal
-  }
+  memoryEntries.clear();
+  hydratedUsers.clear();
+  hydratingPromises.clear();
+  deleteLegacySearchDb();
 }
+
+ensureLegacyDbPurged();
 
 registerPlaintextIndexHooks(
   (userId, messageId, cacheKey, plaintext, meta) => {

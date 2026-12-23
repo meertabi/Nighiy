@@ -27,6 +27,15 @@ export const PLAINTEXT_MAX_ROWS = 4000;
 export interface CachedPlaintext {
   plaintext: string;
   attachmentMeta?: EncryptedAttachmentMeta;
+  meta?: PlaintextIndexMeta;
+}
+
+export interface DecryptedPlaintextEntry {
+  cacheKey: string;
+  messageId: string;
+  value: CachedPlaintext;
+  meta?: PlaintextIndexMeta;
+  lastUsedAt: number;
 }
 
 export interface PlaintextIndexMeta {
@@ -200,6 +209,58 @@ export async function loadPlaintextBatch(
   return out;
 }
 
+/**
+ * Load and decrypt all cached rows for one user in a single readonly transaction.
+ * Used by the in-memory search index so no plaintext words are ever persisted in IndexedDB.
+ */
+export async function loadAllPlaintextEntries(userId: string): Promise<DecryptedPlaintextEntry[]> {
+  if (!userId) return [];
+  try {
+    const db = await openDb();
+    const key = await deviceKey(userId);
+    if (!db || !key) return [];
+    const rows = await new Promise<PlaintextRow[]>((resolve) => {
+      try {
+        const req = db
+          .transaction(MESSAGES, 'readonly')
+          .objectStore(MESSAGES)
+          .index('by_user')
+          .getAll(userId);
+        req.onsuccess = () => resolve((req.result as PlaintextRow[]) || []);
+        req.onerror = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+    const out: DecryptedPlaintextEntry[] = [];
+    await Promise.all(
+      rows.map(async (row) => {
+        try {
+          const plain = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: new Uint8Array(row.iv) },
+            key,
+            row.payload
+          );
+          const value = JSON.parse(new TextDecoder().decode(plain)) as CachedPlaintext;
+          if (typeof value?.plaintext !== 'string') return;
+          out.push({
+            cacheKey: row.key.slice(userId.length + 1),
+            messageId: row.messageId,
+            value,
+            meta: value.meta,
+            lastUsedAt: row.lastUsedAt || 0,
+          });
+        } catch {
+          // Ignore rows written with a previous device key.
+        }
+      })
+    );
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 /** Seal one decrypted message and store it. Fire-and-forget; never throws. */
 export async function savePlaintext(
   userId: string,
@@ -213,8 +274,9 @@ export async function savePlaintext(
     const db = await openDb();
     const key = await deviceKey(userId);
     if (!db || !key) return;
+    const sealed: CachedPlaintext = meta ? { ...value, meta } : value;
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const data = new TextEncoder().encode(JSON.stringify(value));
+    const data = new TextEncoder().encode(JSON.stringify(sealed));
     const payload = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, data);
     const tx = db.transaction(MESSAGES, 'readwrite');
     tx.objectStore(MESSAGES).put({
