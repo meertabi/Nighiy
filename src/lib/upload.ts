@@ -58,6 +58,8 @@ export interface ResumableUploadParams {
   mediaInfo?: MediaInfo | Promise<MediaInfo>;
   /** Round 41: the optimistic bubble's client id -> the server message carries it (dedupe, stable bubble). */
   clientMessageId?: string;
+  /** R54 Task 8: view-once media message (atomic single-open enforced server-side). */
+  isViewOnce?: boolean;
 }
 
 export class ResumableEncryptedUploader {
@@ -205,6 +207,7 @@ export class ResumableEncryptedUploader {
             clientMessageId: this.params.clientMessageId || crypto.randomUUID(),
             fileNameHint: this.params.file.name,
             recoveryPlaintext: this.params.caption,
+            isViewOnce: Boolean(this.params.isViewOnce),
           }),
         });
 

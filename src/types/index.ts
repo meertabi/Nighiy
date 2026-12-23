@@ -87,6 +87,10 @@ export interface ChatAttachment {
   decryptedMeta?: EncryptedAttachmentMeta;
   /** Round 36: 'scheduled' = every member has it, cloud copy goes in 5 min; 'removed' = only on devices. */
   cloud?: 'scheduled' | 'removed';
+  /** R54 Task 1: direct-to-B2 large file sent as an expiring link. */
+  isLargeLink?: boolean;
+  downloadToken?: string;
+  linkExpiresAt?: string;
 }
 
 export interface MessageReaction {
@@ -123,6 +127,9 @@ export interface EncryptedMessage {
   deliveryState?: 'sending' | 'queued' | 'sent' | 'failed';
   /** Client-only: how many times this message was forwarded (0/undefined = original). Carried E2E inside the ciphertext. */
   forwardHops?: number;
+  /** R54 Task 8: view-once media state (enforced atomically server-side). */
+  isViewOnce?: boolean;
+  viewOnceOpenedAt?: string | null;
 }
 
 /** Round 36: group chats */
@@ -192,6 +199,11 @@ export interface ConversationSummary {
   chatTheme?: ChatThemeId;
   disappearingSeconds?: number;
   clearedBeforeAt?: string | null;
+  /** R54 Task 2: unknown sender message request state. */
+  requestState?: 'accepted' | 'request' | 'declined' | 'blocked';
+  requestedBy?: string | null;
+  /** R54 Task 3: peer identity key changed since last verification. */
+  safetyChanged?: boolean;
   peer: PeerUser;
   unreadCount: number;
   lastMessage: {

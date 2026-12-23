@@ -89,7 +89,7 @@ export function isFrequentlyForwarded(hops: number): boolean {
 
 /** Can this message be forwarded at all? */
 export function canForwardMessage(message: EncryptedMessage): boolean {
-  if (message.deletedForEveryone) return false;
+  if (message.deletedForEveryone || message.isViewOnce) return false;
   if (message.isDecrypting || message.decryptionError) return false;
   if (message.deliveryState === 'sending' || message.deliveryState === 'failed' || message.deliveryState === 'queued') {
     return false;

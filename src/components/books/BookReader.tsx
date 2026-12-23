@@ -12,6 +12,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowLeft,
+  BookOpen,
   Bookmark,
   Check,
   ChevronLeft,
@@ -37,6 +38,13 @@ import {
   savePrefs,
   updateBook,
 } from '../../lib/books/bookStore.ts';
+import {
+  defineBookWord,
+  fetchSavedVocabulary,
+  saveVocabWord,
+  type DictionaryEntry,
+  type SavedVocabWord,
+} from '../../lib/books/dictionary.ts';
 import { openBookObject } from '../../lib/books/bookFormats.ts';
 import { openWithRenderer } from '../../lib/books/continuousScroller.ts';
 import { bookOtherLanguages, detectBookLanguage, detectDocLanguage, fontPlanFor } from '../../lib/books/bookLang.ts';
@@ -163,10 +171,42 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   const [toc, setToc] = useState<TocItem[]>([]);
   const [fixed, setFixed] = useState(false);
   const [panel, setPanel] = useState<null | 'menu' | 'toc' | 'search' | 'settings'>(null);
-  const [tocTab, setTocTab] = useState<'contents' | 'bookmarks' | 'highlights'>('contents');
+  const [tocTab, setTocTab] = useState<'contents' | 'bookmarks' | 'highlights' | 'words'>('contents');
   const [notesVersion, setNotesVersion] = useState(0);
   const [sel, setSel] = useState<SelState | null>(null);
   const [noteFor, setNoteFor] = useState<{ id: string; text: string } | null>(null);
+  const [dictState, setDictState] = useState<{
+    open: boolean;
+    loading: boolean;
+    word: string;
+    sourceSentence: string;
+    entry: DictionaryEntry | null;
+    saved: boolean;
+  } | null>(null);
+  const [vocabWords, setVocabWords] = useState<SavedVocabWord[]>([]);
+  useEffect(() => {
+    void fetchSavedVocabulary(book.hash)
+      .then(setVocabWords)
+      .catch(() => undefined);
+  }, [book.hash]);
+  const handleDefineWord = useCallback(
+    async (selectedText: string) => {
+      const cleaned = selectedText.trim();
+      if (!cleaned) return;
+      const firstWord = cleaned.split(/\s+/)[0] || cleaned;
+      setDictState({
+        open: true,
+        loading: true,
+        word: firstWord,
+        sourceSentence: cleaned.slice(0, 400),
+        entry: null,
+        saved: false,
+      });
+      const entry = await defineBookWord(firstWord, book.lang || 'en', cleaned);
+      setDictState((prev) => (prev ? { ...prev, loading: false, entry } : null));
+    },
+    [book.lang]
+  );
   const [scrub, setScrub] = useState<number | null>(null);
   const [backTo, setBackTo] = useState<number | null>(null);
   const [query, setQuery] = useState('');
@@ -975,6 +1015,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   }, [prefs.scroll]);
 
   // Device / browser Back button
+  useBackHandler('books-dict-modal', Boolean(dictState?.open), () => setDictState(null));
   useBackHandler('books-reader', true, () => {
     if (panelRef.current) setPanel(null);
     else void close();
@@ -1364,6 +1405,11 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
               void copyText(sel.text);
               setSel(null);
             }}
+            onDefine={() => {
+              const txt = sel.text;
+              setSel(null);
+              void handleDefineWord(txt);
+            }}
             onDelete={
               sel.mode === 'edit' && sel.id
                 ? () => {
@@ -1453,9 +1499,9 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
                 <>
                   <div className="px-4 pb-2">
                     <div className="pb-seg">
-                      {(['contents', 'bookmarks', 'highlights'] as const).map((t) => (
+                      {(['contents', 'bookmarks', 'highlights', 'words'] as const).map((t) => (
                         <button key={t} type="button" className={tocTab === t ? 'is-on' : ''} onClick={() => setTocTab(t)}>
-                          {t === 'contents' ? 'Contents' : t === 'bookmarks' ? 'Bookmarks' : 'Highlights'}
+                          {t === 'contents' ? 'Contents' : t === 'bookmarks' ? 'Bookmarks' : t === 'highlights' ? 'Highlights' : 'Words'}
                         </button>
                       ))}
                     </div>
@@ -1602,6 +1648,35 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
                       ) : (
                         <p className="px-4 py-6 text-center text-[14px]" style={{ color: 'var(--pb-fg-2)' }}>
                           Select text in the book to highlight it or add a note.
+                        </p>
+                      ))}
+                    {tocTab === 'words' &&
+                      (vocabWords.length ? (
+                        vocabWords.map((w) => (
+                          <div key={w.id} className="pb-row items-start flex-col gap-1 py-3">
+                            <div className="w-full flex items-center justify-between gap-2">
+                              <span className="font-semibold text-[15px]" dir="auto">
+                                {w.word}
+                              </span>
+                              {w.translation && (
+                                <span className="text-[12.5px] font-medium" style={{ color: 'var(--pb-accent)' }} dir="auto">
+                                  {w.translation}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[13px] leading-snug" dir="auto">
+                              {w.definition}
+                            </p>
+                            {w.source_sentence && (
+                              <p className="text-[12px] italic line-clamp-2" style={{ color: 'var(--pb-fg-2)' }} dir="auto">
+                                “{w.source_sentence}”
+                              </p>
+                            )}
+                          </div>
+                        ))
+                      ) : (
+                        <p className="px-4 py-6 text-center text-[14px]" style={{ color: 'var(--pb-fg-2)' }}>
+                          Select a word and tap Define to save vocabulary from this book.
                         </p>
                       ))}
                   </div>
@@ -1860,6 +1935,112 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* ---------- R54 dictionary definition modal ---------- */}
+      <AnimatePresence>
+        {dictState?.open && (
+          <motion.div
+            key="dict"
+            className="absolute inset-0 flex items-center justify-center p-4"
+            style={{ background: 'rgba(0,0,0,0.28)' }}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setDictState(null)}
+          >
+            <motion.div
+              className={`${glass} pb-glass-strong rounded-[26px] w-full max-w-md p-4 space-y-3`}
+              initial={{ scale: 0.92, y: 20 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.95, y: 10 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <p className="font-semibold text-[16px] truncate" dir="auto">
+                  {dictState.entry?.word || dictState.word}
+                </p>
+                <button
+                  type="button"
+                  className="pb-press text-[14px] font-medium"
+                  style={{ color: 'var(--pb-accent)' }}
+                  onClick={() => setDictState(null)}
+                >
+                  Close
+                </button>
+              </div>
+
+              {dictState.loading ? (
+                <div className="py-6 flex items-center justify-center gap-2 text-[14px]" style={{ color: 'var(--pb-fg-2)' }}>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Looking up…</span>
+                </div>
+              ) : dictState.entry ? (
+                <div className="space-y-2 text-[14.5px] leading-relaxed">
+                  <p dir="auto">{dictState.entry.definition}</p>
+                  {dictState.entry.translation && (
+                    <p dir="auto" className="font-medium" style={{ color: 'var(--pb-accent)' }}>
+                      {dictState.entry.translation}
+                    </p>
+                  )}
+                  {dictState.entry.example && (
+                    <p
+                      dir="auto"
+                      className="text-[13.5px] rounded-2xl px-3 py-2 italic"
+                      style={{ background: 'rgba(127,127,127,.12)', color: 'var(--pb-fg-2)' }}
+                    >
+                      “{dictState.entry.example}”
+                    </p>
+                  )}
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-[11px]" style={{ color: 'var(--pb-fg-2)' }}>
+                      {dictState.entry.source === 'offline'
+                        ? 'Offline dictionary'
+                        : dictState.entry.source === 'cache'
+                          ? 'Saved on device'
+                          : 'Looked up with Miko'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={dictState.saved}
+                      className="pb-press rounded-full px-3.5 py-1.5 text-[13px] font-semibold disabled:opacity-60"
+                      style={{
+                        background: 'var(--pb-accent)',
+                        color: '#fff',
+                      }}
+                      onClick={() => {
+                        if (!dictState.entry || dictState.saved) return;
+                        const entry = dictState.entry;
+                        setDictState((prev) => (prev ? { ...prev, saved: true } : null));
+                        void saveVocabWord({
+                          bookHash: book.hash,
+                          bookTitle: book.title,
+                          word: entry.word || dictState.word,
+                          language: book.lang || 'en',
+                          definition: entry.definition,
+                          translation: entry.translation,
+                          example: entry.example,
+                          sourceSentence: dictState.sourceSentence,
+                        })
+                          .then((saved) => {
+                            if (saved) {
+                              setVocabWords((prev) => [saved, ...prev]);
+                            }
+                          })
+                          .catch(() => {
+                            setDictState((prev) => (prev ? { ...prev, saved: false } : null));
+                          });
+                      }}
+                    >
+                      {dictState.saved ? 'Saved' : 'Save word'}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
@@ -1870,6 +2051,7 @@ function SelectionMenu({
   onColor,
   onNote,
   onCopy,
+  onDefine,
   onDelete,
 }: {
   sel: SelState;
@@ -1877,11 +2059,12 @@ function SelectionMenu({
   onColor: (c: HighlightColor) => void;
   onNote: () => void;
   onCopy: () => void;
+  onDefine?: () => void;
   onDelete?: () => void;
 }) {
   const maxW = Math.max(240, window.innerWidth - 16);
-  const W = Math.min(onDelete ? 372 : 332, maxW);
-  const tight = W < (onDelete ? 364 : 324);
+  const W = Math.min(onDelete ? 412 : 372, maxW);
+  const tight = W < (onDelete ? 404 : 364);
   const left = Math.max(8, Math.min(window.innerWidth - W - 8, sel.x - W / 2));
   const above = sel.y > 120;
   const top = above ? sel.y - 64 : Math.min(window.innerHeight - 80, sel.bottom + 14);
@@ -1912,6 +2095,11 @@ function SelectionMenu({
         </button>
       ))}
       <span className="w-px h-6 mx-0.5" style={{ background: 'rgba(127,127,127,.35)' }} />
+      {onDefine && (
+        <button type="button" aria-label="Define" title="Define" className="pb-press pb-icon-btn !w-10 !h-10" onClick={onDefine}>
+          <BookOpen className="w-[18px] h-[18px]" />
+        </button>
+      )}
       <button type="button" aria-label="Add note" className="pb-press pb-icon-btn !w-10 !h-10" onClick={onNote}>
         <StickyNote className="w-[18px] h-[18px]" />
       </button>

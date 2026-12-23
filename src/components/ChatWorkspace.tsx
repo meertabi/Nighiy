@@ -257,6 +257,25 @@ import { MENTION_TAP_EVENT, RichEmojiText } from './RichEmojiText.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { SaleCalculator } from './SaleCalculator.tsx';
 import { OPEN_BOOKS_EVENT, takePendingImport } from '../lib/books/bookSync.ts';
+import { MessageRequestsFolder } from './MessageRequestsPanel.tsx';
+import { SafetyChangeBanner } from './SafetyChangeBanner.tsx';
+import { ThreadRecapSheet } from './ThreadRecapSheet.tsx';
+import { ReplyCoachBar } from './ReplyCoachBar.tsx';
+import {
+  clearChatDraft,
+  getChatDraft,
+  setChatDraft,
+  useAllChatDrafts,
+} from '../lib/drafts.ts';
+import {
+  getSafetyRecord,
+  observePeerIdentityKey,
+  type SafetyRecord,
+} from '../lib/safetyAlerts.ts';
+import {
+  getLargeFileThresholdBytes as fetchLargeFileConfig,
+  uploadLargeFileDirectToB2,
+} from '../lib/largeUpload.ts';
 
 const P2PBooks = React.lazy(() => import('./books/P2PBooks.tsx'));
 const MediaEditorModal = React.lazy(() => import('./MediaEditorModal.tsx'));
@@ -672,6 +691,24 @@ export function ChatWorkspace({
   const [clearingScope, setClearingScope] = useState(false);
   const [chatMenuOpen, setChatMenuOpen] = useState(false);
   const [sidebarMenuOpen, setSidebarMenuOpen] = useState(false);
+  // R54: thread recap, reply coach, view-once attachment toggle, safety alert & chat list drafts
+  const [recapOpen, setRecapOpen] = useState(false);
+  const [coachOpen, setCoachOpen] = useState(false);
+  const [pendingViewOnce, setPendingViewOnce] = useState(false);
+  const [safetyRecord, setSafetyRecord] = useState<SafetyRecord | null>(null);
+  const [largeFileConfig, setLargeFileConfig] = useState<{
+    b2Configured: boolean;
+    thresholdBytes: number;
+    maxBytes: number;
+  }>({
+    b2Configured: false,
+    thresholdBytes: 30 * 1024 * 1024,
+    maxBytes: 500 * 1024 * 1024,
+  });
+  useEffect(() => {
+    void fetchLargeFileConfig().then(setLargeFileConfig).catch(() => undefined);
+  }, []);
+  const allDrafts = useAllChatDrafts();
   const [, setLiquidGlassPref, liquidGlassActive] = useLiquidGlassPref();
   // Round 36: Simple mode hides the Translate section; Advanced = the full app (default).
   const [appMode, setAppMode] = useAppMode();
@@ -869,6 +906,55 @@ export function ChatWorkspace({
     if (fromMiko.length) void applyMikoPackOps(user.id, fromMiko);
   }, [messages, activeConversation?.peer?.id, user?.id]);
 
+  // R54 Task 3: detect peer identity key changes for active 1-to-1 chat
+  useEffect(() => {
+    if (!user?.id || !activeConversation || activeConversation.isGroup || activeConversation.isSelfChat) {
+      setSafetyRecord(null);
+      return;
+    }
+    const rec = observePeerIdentityKey(
+      user.id,
+      activeConversation.peer.id,
+      activeConversation.peer.publicKeyJwk,
+      { isSelfOwnedDevice: activeConversation.peer.id === user.id }
+    );
+    setSafetyRecord(rec);
+  }, [user?.id, activeConversation?.id, activeConversation?.isGroup, activeConversation?.isSelfChat, activeConversation?.peer?.id, activeConversation?.peer?.publicKeyJwk]);
+
+  // R54 Task 4: memoized recent decrypted messages for AI thread recap
+  const recapMessages = useMemo(() => {
+    if (!recapOpen) return [];
+    return messages
+      .filter((m) => !m.deletedForEveryone && typeof m.plaintext === 'string' && m.plaintext.trim().length > 0)
+      .slice(-200)
+      .map((m) => {
+        const senderName =
+          m.senderId === user?.id
+            ? user.displayName || 'You'
+            : activeConversation?.isGroup
+              ? activeConversation.group?.members.find((gm) => gm.id === m.senderId)?.displayName || 'Member'
+              : activeConversation?.peer.displayName || 'Peer';
+        const myHandle = user?.username ? `@${user.username.toLowerCase()}` : '';
+        const isMention = Boolean(myHandle && (m.plaintext || '').toLowerCase().includes(myHandle));
+        return {
+          id: m.id,
+          senderName,
+          text: (m.plaintext || '').slice(0, 1000),
+          isMention,
+        };
+      });
+  }, [recapOpen, messages, user?.id, user?.displayName, user?.username, activeConversation?.isGroup, activeConversation?.group?.members, activeConversation?.peer.displayName]);
+
+  // R54 Task 7: restore local unsent draft when switching conversations
+  useEffect(() => {
+    if (!activeConversationId) return;
+    const saved = getChatDraft(activeConversationId);
+    if (saved) {
+      composerTextRef.current = saved;
+      setComposerText(saved);
+    }
+  }, [activeConversationId]);
+
   // Round 36: group key generations unwrapped on this device -> re-render bubbles / viewer with them.
   const [groupKeysTick, setGroupKeysTick] = useState(0);
   useEffect(() => {
@@ -983,12 +1069,16 @@ export function ChatWorkspace({
   }, []);
 
   const effectiveMaxFileSizeMb = useMemo(() => {
-    if (userStorage) return userStorage.maxFileSizeMb;
-    if (user?.effectivePremium && platformStatus?.premiumMaxFileSizeMb) {
-      return platformStatus.premiumMaxFileSizeMb;
+    const base = userStorage
+      ? userStorage.maxFileSizeMb
+      : user?.effectivePremium && platformStatus?.premiumMaxFileSizeMb
+        ? platformStatus.premiumMaxFileSizeMb
+        : (platformStatus?.freeMaxFileSizeMb ?? platformStatus?.maxFileSizeMb ?? 10);
+    if (largeFileConfig.b2Configured) {
+      return Math.max(base, Math.floor(largeFileConfig.maxBytes / (1024 * 1024)));
     }
-    return platformStatus?.freeMaxFileSizeMb ?? platformStatus?.maxFileSizeMb ?? 10;
-  }, [platformStatus, user?.effectivePremium, userStorage]);
+    return base;
+  }, [largeFileConfig.b2Configured, largeFileConfig.maxBytes, platformStatus, user?.effectivePremium, userStorage]);
 
   const effectiveTierLabel: 'Free' | 'Premium' =
     userStorage?.effectivePremium ?? user?.effectivePremium ? 'Premium' : 'Free';
@@ -3025,6 +3115,9 @@ export function ChatWorkspace({
   const handleTypingChange = (val: string) => {
     composerTextRef.current = val;
     setComposerText(val);
+    if (activeConversationId && !editingMsg) {
+      setChatDraft(activeConversationId, val);
+    }
     if (
       !activeConversationId ||
       activeConversation?.isSelfChat ||
@@ -3453,7 +3546,7 @@ export function ChatWorkspace({
     localAttId: string;
     convId: string;
     peerPubKey: JsonWebKey;
-    uploader: ResumableEncryptedUploader;
+    uploader: { start: () => Promise<EncryptedMessage | null>; cancel: () => Promise<void> };
     lane: 'media' | 'sticker';
     cancelled: boolean;
     running: boolean;
@@ -3599,6 +3692,7 @@ export function ChatWorkspace({
     albumId?: string;
     sticker?: boolean;
     stickerPack?: string;
+    isViewOnce?: boolean;
   }) => {
     if (!user?.id) return;
     const { file, convId } = opts;
@@ -3665,28 +3759,56 @@ export function ChatWorkspace({
         )
       );
     });
-    const uploader = new ResumableEncryptedUploader({
-      file,
-      conversationId: convId,
-      caption: opts.caption,
-      originalExt: opts.ext,
-      mimeCategory: opts.category,
-      replyToId: opts.replyToId,
-      myPrivateKeyJwk: opts.keys.priv,
-      myPublicKeyJwk: opts.keys.pub,
-      peerPublicKeyJwk: opts.peerPubKey,
-      albumId: opts.albumId,
-      sticker: opts.sticker,
-      stickerPack: opts.stickerPack,
-      mediaInfo: infoPromise,
-      clientMessageId: clientId,
-      onProgress: (info) => {
-        if (info.state === 'initializing') setOutgoingView(clientId, { state: 'preparing', percent: null });
-        else if (info.state === 'uploading') setOutgoingView(clientId, { state: 'uploading', percent: info.percent });
-        else if (info.state === 'completing' || info.state === 'completed')
-          setOutgoingView(clientId, { state: 'finishing', percent: 100 });
-      },
-    });
+    const useLargeB2 = !opts.sticker && largeFileConfig.b2Configured && file.size >= largeFileConfig.thresholdBytes;
+    const uploader: UploadJob['uploader'] = useLargeB2
+      ? {
+          start: async () => {
+            const res = await uploadLargeFileDirectToB2({
+              file,
+              conversationId: convId,
+              caption: opts.caption,
+              originalExt: opts.ext,
+              mimeCategory: opts.category,
+              replyToId: opts.replyToId,
+              myPrivateKeyJwk: opts.keys.priv,
+              myPublicKeyJwk: opts.keys.pub,
+              peerPublicKeyJwk: opts.peerPubKey,
+              isViewOnce: opts.isViewOnce,
+              onProgress: (info) => {
+                if (info.phase === 'initializing') setOutgoingView(clientId, { state: 'preparing', percent: null });
+                else if (info.phase === 'uploading') setOutgoingView(clientId, { state: 'uploading', percent: info.percent });
+                else if (info.phase === 'completing' || info.phase === 'completed') {
+                  setOutgoingView(clientId, { state: 'finishing', percent: 100 });
+                }
+              },
+            });
+            return res.message;
+          },
+          cancel: async () => undefined,
+        }
+      : new ResumableEncryptedUploader({
+          file,
+          conversationId: convId,
+          caption: opts.caption,
+          originalExt: opts.ext,
+          mimeCategory: opts.category,
+          replyToId: opts.replyToId,
+          myPrivateKeyJwk: opts.keys.priv,
+          myPublicKeyJwk: opts.keys.pub,
+          peerPublicKeyJwk: opts.peerPubKey,
+          albumId: opts.albumId,
+          sticker: opts.sticker,
+          stickerPack: opts.stickerPack,
+          mediaInfo: infoPromise,
+          clientMessageId: clientId,
+          isViewOnce: opts.isViewOnce,
+          onProgress: (info) => {
+            if (info.state === 'initializing') setOutgoingView(clientId, { state: 'preparing', percent: null });
+            else if (info.state === 'uploading') setOutgoingView(clientId, { state: 'uploading', percent: info.percent });
+            else if (info.state === 'completing' || info.state === 'completed')
+              setOutgoingView(clientId, { state: 'finishing', percent: 100 });
+          },
+        });
     uploadJobsRef.current.set(clientId, {
       clientId,
       tempId,
@@ -4342,6 +4464,7 @@ export function ChatWorkspace({
       keys: activeSendKeys,
       peerPubKey,
       albumId: albumFor(primary),
+      isViewOnce: pendingViewOnce,
     });
     for (const f of extras) {
       const c = validateUploadFile(f, effectiveMaxFileSizeMb, effectiveTierLabel);
@@ -4359,12 +4482,15 @@ export function ChatWorkspace({
         keys: activeSendKeys,
         peerPubKey,
         albumId: albumFor(f),
+        isViewOnce: pendingViewOnce,
       });
     }
     composerConsumedRef.current = true;
     setPendingFile(null);
     setPendingExtraFiles([]);
+    setPendingViewOnce(false);
     setComposerText('');
+    clearChatDraft(sendConvId);
     setReplyTo(null);
   };
 
@@ -4608,6 +4734,8 @@ export function ChatWorkspace({
     sendLockRef.current = null;
     composerTextRef.current = '';
     setComposerText('');
+    clearChatDraft(convId);
+    setCoachOpen(false);
     setReplyTo(null);
     setMentionQ(null);
     setCmdItems([]);
@@ -6302,6 +6430,13 @@ export function ChatWorkspace({
         lastSenderPrefix={lastSenderPrefix}
         hasLastMessage={Boolean(conv.lastMessage)}
         lastDeleted={Boolean(conv.lastMessage?.deletedForEveryone)}
+        draftText={allDrafts[conv.id]}
+        safetyChanged={Boolean(
+          user?.id &&
+            !conv.isGroup &&
+            !conv.isSelfChat &&
+            getSafetyRecord(user.id, conv.peer.id)?.changed
+        )}
         onOpen={handleRowOpen}
         onToggleSelect={handleRowToggleSelect}
         onSwipeSideChange={handleRowSwipeSideChange}
@@ -7181,6 +7316,12 @@ export function ChatWorkspace({
                             </button>
                           )}
 
+                          <MessageRequestsFolder
+                            onAccepted={(id) => {
+                              void loadConversations();
+                              onSelectConversation(id);
+                            }}
+                          />
                           {visibleFilteredConversations.map(renderConversationRow)}
                           {visibleConvCount < filteredConversations.length && (
                             <div ref={convSentinelRef} className="h-6" aria-hidden="true" />
@@ -7773,6 +7914,19 @@ export function ChatWorkspace({
                       <Download className="w-4 h-4 text-[#21C063]" />
                       Export chat
                     </button>
+                    {!activeConversation.isSelfChat && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChatMenuOpen(false);
+                          setRecapOpen(true);
+                        }}
+                        className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-left"
+                      >
+                        <Sparkles className="w-4 h-4 text-[#00A884]" />
+                        Recap
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -7991,6 +8145,24 @@ export function ChatWorkspace({
                 </div>
               </div>
             )}
+
+            {safetyRecord?.changed &&
+              user?.id &&
+              activeConversation &&
+              !activeIsGroup &&
+              !activeConversation.isSelfChat && (
+                <div className="pointer-events-auto mt-1 rounded-2xl overflow-hidden shadow-sm">
+                  <SafetyChangeBanner
+                    userId={user.id}
+                    peerId={activeConversation.peer.id}
+                    peerName={activeConversation.peer.displayName}
+                    myPublicKeyJwk={identityKeys?.publicKeyJwk}
+                    peerPublicKeyJwk={activeConversation.peer.publicKeyJwk}
+                    record={safetyRecord}
+                    onVerified={(updated) => setSafetyRecord(updated)}
+                  />
+                </div>
+              )}
 
             </div>
 
@@ -8434,37 +8606,61 @@ export function ChatWorkspace({
                         )}
 
                         {pendingFile && (
-                          <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-xs">
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <FileText className="w-4 h-4 text-[#00A884] shrink-0" />
-                              <div className="min-w-0">
-                                <p className="font-semibold text-slate-900 dark:text-white truncate">
-                                  {pendingFile.name}
-                                  {pendingExtraFiles.length > 0 && (
-                                    <span className="ml-1 font-medium text-[#008069] dark:text-emerald-300">
-                                      +{pendingExtraFiles.length} more
-                                    </span>
-                                  )}
-                                </p>
-                                <p className="text-slate-500 font-mono">
-                                  {formatFileSize(
-                                    pendingFile.size + pendingExtraFiles.reduce((sum, f) => sum + f.size, 0)
-                                  )}{' '}
-                                  · Ready for chunked E2EE upload ({effectiveTierLabel})
-                                </p>
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-xs">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <FileText className="w-4 h-4 text-[#00A884] shrink-0" />
+                                <div className="min-w-0">
+                                  <p className="font-semibold text-slate-900 dark:text-white truncate">
+                                    {pendingFile.name}
+                                    {pendingExtraFiles.length > 0 && (
+                                      <span className="ml-1 font-medium text-[#008069] dark:text-emerald-300">
+                                        +{pendingExtraFiles.length} more
+                                      </span>
+                                    )}
+                                  </p>
+                                  <p className="text-slate-500 font-mono">
+                                    {formatFileSize(
+                                      pendingFile.size + pendingExtraFiles.reduce((sum, f) => sum + f.size, 0)
+                                    )}{' '}
+                                    · Ready for chunked E2EE upload ({effectiveTierLabel})
+                                  </p>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingViewOnce((v) => !v)}
+                                  aria-label="Toggle view once"
+                                  aria-pressed={pendingViewOnce}
+                                  title="View once"
+                                  className={`w-7 h-7 rounded-full border text-[11px] font-bold flex items-center justify-center transition-colors ${
+                                    pendingViewOnce
+                                      ? 'bg-[#00A884] border-[#00A884] text-white'
+                                      : 'border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+                                  }`}
+                                >
+                                  1
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPendingFile(null);
+                                    setPendingExtraFiles([]);
+                                    setPendingViewOnce(false);
+                                  }}
+                                  aria-label="Remove attachment"
+                                  className="p-1 text-slate-400 hover:text-slate-600"
+                                >
+                                  <X className="w-4 h-4" />
+                                </button>
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setPendingFile(null);
-                                setPendingExtraFiles([]);
-                              }}
-                              aria-label="Remove attachment"
-                              className="p-1 text-slate-400 hover:text-slate-600"
-                            >
-                              <X className="w-4 h-4" />
-                            </button>
+                            {pendingViewOnce && (
+                              <p className="px-2 text-[11px] text-amber-700 dark:text-amber-300">
+                                View once enabled. Screenshots aren&apos;t blocked by browsers.
+                              </p>
+                            )}
                           </div>
                         )}
                       </div>
@@ -8481,7 +8677,19 @@ export function ChatWorkspace({
                     <span>You&apos;re offline. Messages can&apos;t be sent right now.</span>
                   </div>
                 ) : (
-                  <form onSubmit={handleSendMessage} className="flex items-end gap-2">
+                  <>
+                    {coachOpen && composerText.trim().length > 0 && (
+                      <ReplyCoachBar
+                        draft={composerText}
+                        onApply={(next) => {
+                          composerTextRef.current = next;
+                          setComposerText(next);
+                          if (activeConversationId) setChatDraft(activeConversationId, next);
+                        }}
+                        onClose={() => setCoachOpen(false)}
+                      />
+                    )}
+                    <form onSubmit={handleSendMessage} className="flex items-end gap-2">
                     {platformStatus?.attachmentsEnabled !== false && (
                       <>
                         <input
@@ -8643,6 +8851,23 @@ export function ChatWorkspace({
                           <span aria-hidden="true" className="-mt-px">/</span>
                         </button>
                       )}
+                      {!activeIsMiko && composerText.trim().length > 0 && (
+                        <button
+                          type="button"
+                          onPointerDown={(e) => e.preventDefault()}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => setCoachOpen((v) => !v)}
+                          aria-label="Reply coach"
+                          title="Polish reply"
+                          className={`w-8 h-8 mb-[1px] rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                            coachOpen
+                              ? 'bg-[#00A884]/15 text-[#00A884]'
+                              : 'text-slate-500 dark:text-zinc-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.1]'
+                          }`}
+                        >
+                          <Sparkles className="w-[16px] h-[16px]" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onPointerDown={(e) => e.preventDefault()}
@@ -8673,7 +8898,8 @@ export function ChatWorkspace({
                         <Send className="w-[18px] h-[18px]" />
                       )}
                     </button>
-                  </form>
+                    </form>
+                  </>
                 )}
               </div>
               {emojiOpen && emojiDocked && (
@@ -9603,6 +9829,13 @@ export function ChatWorkspace({
           </div>
         </div>
       )}
+
+      <ThreadRecapSheet
+        open={recapOpen}
+        messages={recapMessages}
+        onJumpToMessage={(id) => handleJumpToMessage(id)}
+        onClose={() => setRecapOpen(false)}
+      />
     </div>
   );
 }

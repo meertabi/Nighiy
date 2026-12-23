@@ -9,6 +9,8 @@ import {
   Copy,
   Download,
   Edit3,
+  Eye,
+  EyeOff,
   FileText,
   Forward,
   Languages,
@@ -22,10 +24,11 @@ import {
   Timer,
   Trash2,
   Video,
+  X,
 } from 'lucide-react';
 import type { EncryptedAttachmentMeta, EncryptedMessage } from '../types/index.ts';
 import { classifyMediaCategory, formatChatTimestamp, formatFileSize } from '../lib/validation.ts';
-import { apiDownloadBufferWithProgress } from '../lib/api.ts';
+import { apiDownloadBufferWithProgress, apiRequest } from '../lib/api.ts';
 import { decryptFileToBlobAuto, decryptTextFromPeer } from '../lib/crypto.ts';
 import { haptic } from '../lib/nativeAndroid.ts';
 import {
@@ -64,6 +67,7 @@ import { useOutgoingView } from '../lib/outgoingMedia.ts';
 import { getGroupInfo, isGroupConversationId } from '../lib/groupKeys.ts';
 import type { MentionContext } from './RichEmojiText.tsx';
 import { Avatar } from './Avatar.tsx';
+import { LargeFileCard } from './LargeFileCard.tsx';
 
 
 /* ---------------- Swipe-to-reply / double-click-to-reply tuning (WhatsApp + Telegram feel) ---------------- */
@@ -364,6 +368,19 @@ function MessageBubbleView({
   >('idle');
   const [downloadPercent, setDownloadPercent] = useState<number | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  // R54 Task 8: view-once ephemeral viewer state
+  const [viewOnceOpened, setViewOnceOpened] = useState(() => Boolean(message.viewOnceOpenedAt));
+  const [viewOnceBusy, setViewOnceBusy] = useState(false);
+  const [viewOnceModal, setViewOnceModal] = useState<{
+    url: string;
+    mimeType: string;
+    fileName: string;
+    isImage: boolean;
+    isVideo: boolean;
+  } | null>(null);
+  useEffect(() => {
+    if (message.viewOnceOpenedAt) setViewOnceOpened(true);
+  }, [message.viewOnceOpenedAt]);
   const downloadDoneTimerRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const pressStartRef = useRef<{ t: number; target: Element | null } | null>(null);
@@ -901,6 +918,8 @@ function MessageBubbleView({
       if (
         !isImage ||
         !message.attachment ||
+        message.isViewOnce ||
+        message.attachment.isLargeLink ||
         message.deletedForEveryone ||
         privateCandidates.length === 0 ||
         candidateKeys.length === 0
@@ -1284,7 +1303,19 @@ function MessageBubbleView({
   const isFailedSend = message.deliveryState === 'failed';
 
   // ============================== Round 37: media + action menu helpers ==============================
-  const isVisualMedia = Boolean(message.attachment) && !message.deletedForEveryone && (isImage || isVideo);
+  const isViewOnceMsg = Boolean(message.isViewOnce && message.attachment && !message.deletedForEveryone);
+  const isLargeFileLink = Boolean(
+    !isViewOnceMsg &&
+      message.attachment?.isLargeLink &&
+      message.attachment?.downloadToken &&
+      !message.deletedForEveryone
+  );
+  const isVisualMedia =
+    Boolean(message.attachment) &&
+    !message.deletedForEveryone &&
+    !isViewOnceMsg &&
+    !isLargeFileLink &&
+    (isImage || isVideo);
   const isAutoCaption = (text: string) => !text.trim() || /^Shared file: /.test(text);
   const hasRealCaption = isVisualMedia && !isAutoCaption(message.plaintext || '');
   // Photos / videos never show the automatic "Shared file: name" text (Telegram shows no caption).
@@ -1436,7 +1467,7 @@ function MessageBubbleView({
     ) {
       list.push({ key: 'edit', label: 'Edit', icon: <Edit3 className={iconCls} />, onSelect: () => onEdit(t) });
     }
-    if (t.attachment && !t.deletedForEveryone && !tFailed) {
+    if (t.attachment && !t.deletedForEveryone && !tFailed && !t.isViewOnce) {
       list.push({
         key: 'save',
         label: tVisual ? 'Save to device' : 'Download',
@@ -1943,6 +1974,115 @@ function MessageBubbleView({
                 <div className={`absolute bottom-0 ${isMine ? 'right-0' : 'left-0'} pointer-events-none`}>{renderFooter(true)}</div>
               </div>
             )}
+            {isViewOnceMsg && message.attachment && (
+              <div className="mb-1.5" data-no-dblclick-reply="true">
+                {viewOnceOpened ? (
+                  <div className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-black/[0.04] dark:bg-white/[0.06] text-xs text-slate-500 dark:text-slate-400 select-none">
+                    <EyeOff className="w-4 h-4 shrink-0" />
+                    <span>Opened</span>
+                  </div>
+                ) : isMine ? (
+                  <div className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-black/[0.05] dark:bg-white/[0.08] text-xs text-slate-600 dark:text-slate-300 select-none">
+                    <span className="w-5 h-5 rounded-full border border-current text-[10px] font-bold flex items-center justify-center shrink-0">
+                      1
+                    </span>
+                    <span>View-once {isImage ? 'photo' : isVideo ? 'video' : 'file'} sent</span>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={viewOnceBusy}
+                    onClick={() => {
+                      if (viewOnceBusy || !message.attachment) return;
+                      void (async () => {
+                        setViewOnceBusy(true);
+                        try {
+                          await apiRequest(`/messages/${encodeURIComponent(message.id)}/view-once/open`, {
+                            method: 'POST',
+                          });
+                        } catch (err: unknown) {
+                          setViewOnceBusy(false);
+                          setViewOnceOpened(true);
+                          onDownloadError?.(
+                            err instanceof Error ? err.message : 'This view-once message has already been opened.'
+                          );
+                          return;
+                        }
+                        try {
+                          const encBuf = await apiDownloadBufferWithProgress(
+                            `/attachments/${message.attachment!.id}/download`
+                          );
+                          const privList = collectUniqueCandidateKeys(
+                            myPrivateKeyJwk,
+                            ...historicalPrivateKeys
+                          );
+                          const pubList = collectUniqueCandidateKeys(
+                            peerPublicKeyJwk,
+                            message.senderPublicKey,
+                            isSelfChat ? myPublicKeyJwk : null,
+                            myPublicKeyJwk
+                          );
+                          let blob: Blob | null = null;
+                          for (const priv of privList) {
+                            for (const pub of pubList) {
+                              try {
+                                blob = await decryptFileToBlobAuto(
+                                  encBuf,
+                                  meta?.mimeType || (isImage ? 'image/jpeg' : isVideo ? 'video/mp4' : 'application/octet-stream'),
+                                  priv,
+                                  pub
+                                );
+                                if (blob) break;
+                              } catch {
+                                // try next key
+                              }
+                            }
+                            if (blob) break;
+                          }
+                          if (!blob) throw new Error('Unable to decrypt view-once media.');
+                          const url = URL.createObjectURL(blob);
+                          setViewOnceOpened(true);
+                          setViewOnceModal({
+                            url,
+                            mimeType: blob.type || meta?.mimeType || '',
+                            fileName: displayFileName,
+                            isImage,
+                            isVideo,
+                          });
+                        } catch (err) {
+                          onDownloadError?.(
+                            err instanceof Error ? err.message : 'Could not open view-once attachment.'
+                          );
+                        } finally {
+                          setViewOnceBusy(false);
+                        }
+                      })();
+                    }}
+                    className="inline-flex items-center gap-2.5 px-3 py-2 rounded-xl bg-[#00A884]/12 hover:bg-[#00A884]/20 border border-[#00A884]/30 text-xs font-semibold text-[#008069] dark:text-emerald-300 transition-colors disabled:opacity-60"
+                  >
+                    <span className="w-5 h-5 rounded-full border border-current text-[10px] font-bold flex items-center justify-center shrink-0">
+                      {viewOnceBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : '1'}
+                    </span>
+                    <Eye className="w-4 h-4 shrink-0" />
+                    <span>Tap to view {isImage ? 'photo' : isVideo ? 'video' : 'file'}</span>
+                  </button>
+                )}
+              </div>
+            )}
+            {isLargeFileLink && message.attachment?.downloadToken && (
+              <div className="mb-1.5" data-no-dblclick-reply="true">
+                <LargeFileCard
+                  fileName={displayFileName}
+                  sizeBytes={meta?.fileSize || message.attachment.fileSizeBytes}
+                  downloadToken={message.attachment.downloadToken}
+                  linkExpiresAt={message.attachment.linkExpiresAt}
+                  downloadPercent={downloadState === 'downloading' ? downloadPercent : null}
+                  downloaded={downloadState === 'done'}
+                  onDownload={() => void handleDownloadAttachment()}
+                  isMine={isMine}
+                />
+              </div>
+            )}
             {message.attachment && isVisualMedia && !isCustomSticker && (albumList ? (
               <MediaAlbum
                 messages={albumList}
@@ -1953,7 +2093,7 @@ function MessageBubbleView({
             ) : (
               renderSingleMedia()
             ))}
-            {message.attachment && !isVisualMedia && (
+            {message.attachment && !isVisualMedia && !isViewOnceMsg && !isLargeFileLink && (
               <div className="mb-1.5 space-y-2" data-no-dblclick-reply="true">
                 <div className="p-2.5 rounded-xl bg-black/5 dark:bg-black/25 border border-black/5 dark:border-white/10">
                   <div className="flex items-center justify-between gap-3">
@@ -2258,6 +2398,74 @@ function MessageBubbleView({
             onReact={(emoji) => onReact?.(message, emoji)}
             onClose={closeActionMenu}
           />
+        )}
+        {viewOnceModal && (
+          <div
+            className="fixed inset-0 z-[150] bg-black/92 flex flex-col items-center justify-between p-4"
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div className="w-full max-w-2xl flex items-center justify-between text-white">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold truncate">{viewOnceModal.fileName}</p>
+                <p className="text-[11px] text-white/70">
+                  View-once media · Screenshots are not blocked by browsers
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close view-once viewer"
+                onClick={() => {
+                  URL.revokeObjectURL(viewOnceModal.url);
+                  setViewOnceModal(null);
+                  void apiRequest(`/messages/${encodeURIComponent(message.id)}/view-once/close`, {
+                    method: 'POST',
+                  }).catch(() => undefined);
+                }}
+                className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="flex-1 flex items-center justify-center max-w-full overflow-hidden my-3">
+              {viewOnceModal.isImage ? (
+                <img
+                  src={viewOnceModal.url}
+                  alt={viewOnceModal.fileName}
+                  draggable={false}
+                  className="max-h-[75dvh] max-w-full object-contain rounded-xl select-none"
+                />
+              ) : viewOnceModal.isVideo ? (
+                <video
+                  src={viewOnceModal.url}
+                  controls
+                  autoPlay
+                  controlsList="nodownload"
+                  className="max-h-[75dvh] max-w-full rounded-xl"
+                />
+              ) : (
+                <div className="rounded-2xl bg-white/10 text-white p-6 text-center space-y-2 max-w-sm">
+                  <FileText className="w-10 h-10 mx-auto text-[#00A884]" />
+                  <p className="text-sm font-semibold break-all">{viewOnceModal.fileName}</p>
+                  <p className="text-xs text-white/75">
+                    Closing removes this file from the server permanently.
+                  </p>
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                URL.revokeObjectURL(viewOnceModal.url);
+                setViewOnceModal(null);
+                void apiRequest(`/messages/${encodeURIComponent(message.id)}/view-once/close`, {
+                  method: 'POST',
+                }).catch(() => undefined);
+              }}
+              className="px-5 py-2.5 rounded-full bg-[#00A884] text-white text-xs font-semibold"
+            >
+              Done &amp; Erase
+            </button>
+          </div>
         )}
       </div>
     </div>

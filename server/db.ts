@@ -773,5 +773,97 @@ db.exec(`
     PRIMARY KEY(user_id, day)
   );
   CREATE INDEX IF NOT EXISTS idx_miko_voice_usage_day ON miko_voice_usage(day);
+
+  -- R54 Task 1: Direct-to-B2 multipart large-file uploads & expiring download links
+  CREATE TABLE IF NOT EXISTS large_uploads (
+    id TEXT PRIMARY KEY,
+    uploader_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    b2_file_id TEXT NOT NULL,
+    b2_file_name TEXT NOT NULL,
+    b2_bucket_id TEXT NOT NULL DEFAULT '',
+    part_size INTEGER NOT NULL,
+    total_parts INTEGER NOT NULL,
+    expected_size INTEGER NOT NULL,
+    mime_category TEXT NOT NULL CHECK (mime_category IN ('image', 'document')),
+    original_ext TEXT NOT NULL DEFAULT 'bin',
+    file_name_hint TEXT NOT NULL DEFAULT 'file.bin',
+    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    ciphertext TEXT NOT NULL,
+    iv TEXT NOT NULL,
+    sender_public_key TEXT NOT NULL,
+    encrypted_meta TEXT NOT NULL,
+    encrypted_meta_iv TEXT NOT NULL,
+    reply_to_id TEXT,
+    client_message_id TEXT,
+    is_view_once INTEGER NOT NULL DEFAULT 0,
+    parts_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'uploading' CHECK (status IN ('uploading', 'completed', 'cancelled', 'expired')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_large_uploads_user ON large_uploads(uploader_id, status);
+  CREATE INDEX IF NOT EXISTS idx_large_uploads_expiry ON large_uploads(expires_at);
+
+  CREATE TABLE IF NOT EXISTS large_file_links (
+    token TEXT PRIMARY KEY,
+    attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    uploader_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    b2_file_id TEXT NOT NULL,
+    b2_file_name TEXT NOT NULL,
+    file_name_hint TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_large_links_attachment ON large_file_links(attachment_id);
+  CREATE INDEX IF NOT EXISTS idx_large_links_expiry ON large_file_links(expires_at);
+
+  -- R54 Task 5: Per-account saved book vocabulary
+  CREATE TABLE IF NOT EXISTS book_vocabulary (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    book_hash TEXT NOT NULL,
+    book_title TEXT NOT NULL DEFAULT '',
+    word TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT 'en',
+    definition TEXT NOT NULL DEFAULT '',
+    translation TEXT NOT NULL DEFAULT '',
+    example TEXT NOT NULL DEFAULT '',
+    source_sentence TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(user_id, book_hash, word)
+  );
+  CREATE INDEX IF NOT EXISTS idx_book_vocab_user ON book_vocabulary(user_id, created_at DESC);
+
+  -- R54 Task 9: Reading goal + streak freeze per account
+  CREATE TABLE IF NOT EXISTS book_reading_goals (
+    user_id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+    daily_minutes INTEGER NOT NULL DEFAULT 15,
+    streak_days INTEGER NOT NULL DEFAULT 0,
+    freezes_used_week INTEGER NOT NULL DEFAULT 0,
+    week_key TEXT NOT NULL DEFAULT '',
+    last_read_date TEXT,
+    today_date TEXT,
+    today_minutes REAL NOT NULL DEFAULT 0,
+    missed_date TEXT,
+    repaired_date TEXT,
+    updated_at TEXT NOT NULL
+  );
 `);
+
+ensureColumn('attachments', 'is_large_link', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('attachments', 'download_token', 'TEXT');
+ensureColumn('attachments', 'link_expires_at', 'TEXT');
+ensureColumn('conversations', 'request_state', "TEXT NOT NULL DEFAULT 'accepted'");
+ensureColumn('conversations', 'requested_by', 'TEXT');
+ensureColumn('conversations', 'request_updated_at', 'TEXT');
+ensureColumn('messages', 'is_view_once', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('messages', 'view_once_opened_at', 'TEXT');
+ensureColumn('messages', 'view_once_opened_by', 'TEXT');
+ensureColumn('resumable_uploads', 'is_view_once', 'INTEGER NOT NULL DEFAULT 0');
+
 

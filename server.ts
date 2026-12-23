@@ -16,6 +16,7 @@ import { serveBuddyModel, serveMateClips } from './server/buddyModelMirror.ts';
 import { serveAppleEmojiFont } from './server/appleEmojiFont.ts';
 import { serveAdminBuddyModel, serveBuddyVoice, serveSharedBuddyClips } from './server/buddyModels.ts';
 import { getPublicBookById } from './server/bookShop.ts';
+import { handlePublicDownloadLink } from './server/largeFiles.ts';
 import {
   createLimiter,
   extractClientIp,
@@ -275,6 +276,22 @@ async function startServer() {
           `</head><body style="font-family:system-ui,sans-serif;text-align:center;padding:48px 16px;">` +
           `<h1>${eTitle}</h1><p>${eDesc}</p><p><a href="${ePath}">Open in P2P Books</a></p></body></html>`
       );
+  });
+
+  // R54 Task 1: Public rate-limited expiring download link for encrypted large files (ciphertext only).
+  const downloadLinkLimiter = createLimiter({
+    name: 'large_download_link',
+    capacity: 60,
+    refillPerSec: 1,
+  });
+  app.get('/d/:token', async (req, res) => {
+    const ip = extractClientIp(req);
+    const hit = downloadLinkLimiter.take(`ip:${ip}`, 1);
+    if (!hit.ok) {
+      sendRateLimit429(res, hit.retryAfterSec);
+      return;
+    }
+    await handlePublicDownloadLink(req, res);
   });
 
   app.use(express.json({ limit: '1mb' }));

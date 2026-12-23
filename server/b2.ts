@@ -710,3 +710,48 @@ export async function listB2UnfinishedLargeFiles(namePrefix: string): Promise<Ar
     return [];
   }
 }
+
+/**
+ * Mints a short-lived direct-to-B2 part upload URL so clients can PUT/POST encrypted
+ * slices straight to Backblaze B2 without routing large payloads through the app server.
+ */
+export async function getB2UploadPartUrl(
+  fileId: string
+): Promise<{ uploadUrl: string; authorizationToken: string; expiresAt: string }> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const auth = await authorizeB2(attempt > 0);
+    const res = await fetch(`${auth.apiUrl}/b2api/v2/b2_get_upload_part_url`, {
+      method: 'POST',
+      headers: {
+        Authorization: auth.authorizationToken,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ fileId }),
+    });
+    if (res.status === 401 && attempt === 0) {
+      cachedAuthSession = null;
+      continue;
+    }
+    if (!res.ok) {
+      const msg = await res.text().catch(() => '');
+      throw new Error(
+        `b2_get_upload_part_url failed (${res.status})${msg ? `: ${msg.slice(0, 180)}` : ''}`
+      );
+    }
+    const data = (await res.json()) as {
+      uploadUrl?: string;
+      authorizationToken?: string;
+    };
+    if (!data.uploadUrl || !data.authorizationToken) {
+      throw new Error('Missing uploadUrl from Backblaze B2 part URL request.');
+    }
+    return {
+      uploadUrl: data.uploadUrl,
+      authorizationToken: data.authorizationToken,
+      // B2 upload part tokens are short-lived; clamp advertised expiry to 1h.
+      expiresAt: new Date(Date.now() + 55 * 60 * 1000).toISOString(),
+    };
+  }
+  throw new Error('Failed to mint Backblaze B2 upload part URL.');
+}
+

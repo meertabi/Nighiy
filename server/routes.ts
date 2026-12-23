@@ -132,6 +132,12 @@ import {
 import { createBooksRouter } from './books.ts';
 import { createBookShopRouter } from './bookShop.ts';
 import { createBookBotRouter } from './telegramBookBot.ts';
+import { createLargeFilesRouter, sweepExpiredLargeFiles } from './largeFiles.ts';
+import { checkMessageRequestSendGate, createMessageRequestsRouter } from './messageRequests.ts';
+import { createMikoAssistRouter } from './mikoAssist.ts';
+import { createBookVocabRouter } from './bookVocab.ts';
+import { createReadingGoalRouter } from './readingGoal.ts';
+import { createViewOnceRouter } from './viewOnce.ts';
 import {
   deleteFcmDeviceToken,
   deleteFcmTokensForDevice,
@@ -3404,12 +3410,16 @@ export function createApiRouter(): express.Router {
       const convId = crypto.randomUUID();
       const now = new Date().toISOString();
 
+      const initialRequestState =
+        Boolean(inviteToken) || resolvedTargetId === COMPANION_USER_ID ? 'accepted' : 'request';
+      const initialRequestedBy = initialRequestState === 'request' ? req.userId! : null;
+
       db.exec('BEGIN');
       try {
         db.prepare(
-          `INSERT INTO conversations (id, participant_pair_key, created_at, updated_at)
-           VALUES (?, ?, ?, ?)`
-        ).run(convId, pair, now, now);
+          `INSERT INTO conversations (id, participant_pair_key, request_state, requested_by, request_updated_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(convId, pair, initialRequestState, initialRequestedBy, now, now, now);
 
         db.prepare(
           `INSERT INTO conversation_members (id, conversation_id, user_id, joined_at)
@@ -3824,7 +3834,9 @@ export function createApiRouter(): express.Router {
         useAfterCursor
           ? `SELECT m.*, a.id AS att_id, a.encrypted_meta, a.encrypted_meta_iv,
                     a.mime_category, a.file_size_bytes, a.sha256_ciphertext,
-                    a.retention_days AS att_retention_days, a.storage_provider AS att_storage_provider
+                    a.retention_days AS att_retention_days, a.storage_provider AS att_storage_provider,
+                    a.is_large_link AS att_is_large_link, a.download_token AS att_download_token,
+                    a.link_expires_at AS att_link_expires_at
              FROM messages m
              LEFT JOIN attachments a ON a.message_id = m.id
              WHERE m.conversation_id = ?
@@ -3835,7 +3847,9 @@ export function createApiRouter(): express.Router {
              LIMIT ?`
           : `SELECT m.*, a.id AS att_id, a.encrypted_meta, a.encrypted_meta_iv,
                     a.mime_category, a.file_size_bytes, a.sha256_ciphertext,
-                    a.retention_days AS att_retention_days, a.storage_provider AS att_storage_provider
+                    a.retention_days AS att_retention_days, a.storage_provider AS att_storage_provider,
+                    a.is_large_link AS att_is_large_link, a.download_token AS att_download_token,
+                    a.link_expires_at AS att_link_expires_at
              FROM messages m
              LEFT JOIN attachments a ON a.message_id = m.id
              WHERE m.conversation_id = ?
@@ -3876,6 +3890,11 @@ export function createApiRouter(): express.Router {
       sha256_ciphertext: string | null;
       att_retention_days?: number | null;
       att_storage_provider?: string | null;
+      att_is_large_link?: number | null;
+      att_download_token?: string | null;
+      att_link_expires_at?: string | null;
+      is_view_once?: number | null;
+      view_once_opened_at?: string | null;
     }[];
 
     const filtered = rows.filter((r) => {
@@ -3904,6 +3923,8 @@ export function createApiRouter(): express.Router {
       deliveredAt: r.delivered_at,
       readAt: r.read_at,
       expiresAt: r.expires_at ?? null,
+      isViewOnce: Boolean(r.is_view_once),
+      viewOnceOpenedAt: r.view_once_opened_at ?? null,
       createdAt: r.created_at,
       recoveredPlaintext: r.deleted_for_everyone
         ? null
@@ -3919,6 +3940,9 @@ export function createApiRouter(): express.Router {
               fileSizeBytes: r.file_size_bytes,
               sha256Ciphertext: r.sha256_ciphertext,
               downloadUrl: `/api/attachments/${r.att_id}/download`,
+              isLargeLink: Boolean(r.att_is_large_link),
+              downloadToken: r.att_download_token || undefined,
+              linkExpiresAt: r.att_link_expires_at || undefined,
               cloud:
                 r.att_storage_provider === 'purged'
                   ? ('removed' as const)
@@ -3975,6 +3999,14 @@ export function createApiRouter(): express.Router {
         if (peer && isBlockedBetween(req.userId!, peer.user_id)) {
           res.status(403).json({ error: 'Messaging is disabled because one account has blocked the other.' });
           return;
+        }
+
+        if (!isGroup && !isSelfChat && peer && peer.user_id !== COMPANION_USER_ID) {
+          const reqGate = checkMessageRequestSendGate(convId, req.userId!, { isAttachment: false });
+          if (!reqGate.allowed) {
+            res.status(reqGate.status || 403).json({ error: reqGate.error || 'Message request pending.' });
+            return;
+          }
         }
 
         if (peer && peer.user_id === COMPANION_USER_ID) {
@@ -4589,7 +4621,11 @@ export function createApiRouter(): express.Router {
     ).run(now, convId, req.userId!);
 
     // Groups: only this member's last_read_at moves (no per-message read receipts in groups).
-    if (!peer || isGroupConversation(convId)) {
+    // Pending message requests: suppress read receipts until accepted.
+    const convReqRow = db
+      .prepare('SELECT request_state FROM conversations WHERE id = ?')
+      .get(convId) as { request_state?: string } | undefined;
+    if (!peer || isGroupConversation(convId) || convReqRow?.request_state === 'request') {
       persistConversationReadToCloud(convId, req.userId!, null);
       res.json({ ok: true, emittedReceipt: false });
       return;
@@ -5829,6 +5865,12 @@ export function createApiRouter(): express.Router {
         return;
       }
 
+      const attGate = checkMessageRequestSendGate(conversationId, req.userId!, { isAttachment: true });
+      if (!attGate.allowed) {
+        res.status(attGate.status || 403).json({ error: attGate.error || 'Media is disabled until accepted.' });
+        return;
+      }
+
       const precheck = validateAttachmentUploadPrecheck({
         userId: req.userId!,
         conversationId,
@@ -6044,6 +6086,7 @@ export function createApiRouter(): express.Router {
         clientMessageId,
         fileNameHint,
         recoveryPlaintext,
+        isViewOnce,
       } = req.body as Record<string, unknown>;
 
       if (
@@ -6135,8 +6178,8 @@ export function createApiRouter(): express.Router {
           expected_encrypted_size, uploaded_bytes, chunk_size, total_chunks,
           next_chunk_index, temp_filename, ciphertext, iv, sender_public_key,
           encrypted_meta, encrypted_meta_iv, reply_to_id, client_message_id, recovery_ciphertext,
-          status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?)`
+          is_view_once, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?)`
       ).run(
         uploadId,
         req.userId!,
@@ -6155,6 +6198,7 @@ export function createApiRouter(): express.Router {
         typeof replyToId === 'string' && replyToId ? replyToId : null,
         typeof clientMessageId === 'string' && clientMessageId ? clientMessageId.slice(0, 80) : null,
         recoveryCiphertext,
+        isViewOnce === true ? 1 : 0,
         now,
         now
       );
@@ -6364,6 +6408,7 @@ export function createApiRouter(): express.Router {
             reply_to_id: string | null;
             client_message_id: string | null;
             recovery_ciphertext?: string | null;
+            is_view_once?: number;
             status: string;
           }
         | undefined;
@@ -6448,8 +6493,8 @@ export function createApiRouter(): express.Router {
         db.prepare(
           `INSERT INTO messages (
             id, conversation_id, sender_id, ciphertext, iv, sender_public_key,
-            message_type, reply_to_id, delivered_at, read_at, expires_at, recovery_ciphertext, created_at, client_message_id
-          ) VALUES (?, ?, ?, ?, ?, ?, 'file', ?, ?, ?, ?, ?, ?, ?)`
+            message_type, reply_to_id, delivered_at, read_at, expires_at, recovery_ciphertext, is_view_once, created_at, client_message_id
+          ) VALUES (?, ?, ?, ?, ?, ?, 'file', ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           msgId,
           row.conversation_id,
@@ -6462,6 +6507,7 @@ export function createApiRouter(): express.Router {
           readAt,
           expiresAt,
           row.recovery_ciphertext ?? null,
+          row.is_view_once ? 1 : 0,
           now,
           row.client_message_id
         );
@@ -6513,6 +6559,7 @@ export function createApiRouter(): express.Router {
         deliveredAt,
         readAt,
         expiresAt,
+        isViewOnce: Boolean(row.is_view_once),
         createdAt: now,
         recoveredPlaintext: decryptServerEnvelope(row.recovery_ciphertext),
         reactions: [] as { userId: string; emoji: string }[],
@@ -8081,6 +8128,14 @@ export function createApiRouter(): express.Router {
   // Secondary book bot authenticated file proxy & optional webhook receiver (TELEGRAM_BOT_TOKEN2).
   router.use(createBookBotRouter());
 
+  // R54 routers: large direct-to-B2 files, message requests, AI recap/coach, book vocab, reading goals, view-once
+  router.use(createLargeFilesRouter());
+  router.use(createMessageRequestsRouter());
+  router.use(createMikoAssistRouter());
+  router.use(createBookVocabRouter());
+  router.use(createReadingGoalRouter());
+  router.use(createViewOnceRouter());
+
   router.use('/translate', createTranslateRouter());
   router.use('/khuljasimsim/translate', createKhuljasimsimTranslateRouter());
 
@@ -9072,6 +9127,14 @@ export function createApiRouter(): express.Router {
   setInterval(() => {
     void cleanupExpiredChatAttachments(true);
   }, 5 * 60 * 1000).unref();
+
+  // R54 Task 1: sweep expired large-file download links & unfinished B2 multipart uploads
+  setTimeout(() => {
+    void sweepExpiredLargeFiles().catch(() => undefined);
+  }, 30_000).unref();
+  setInterval(() => {
+    void sweepExpiredLargeFiles().catch(() => undefined);
+  }, 6 * 60 * 60 * 1000).unref();
 
   return router;
 }

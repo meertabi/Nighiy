@@ -1,5 +1,5 @@
 import React from 'react';
-import { BellOff, Bookmark, Check, CheckCheck, Heart, Lock, Pin } from 'lucide-react';
+import { BellOff, Bookmark, Check, CheckCheck, Heart, Lock, Pin, ShieldAlert } from 'lucide-react';
 import type { VerificationBadge } from '../types/index.ts';
 import { Avatar } from './Avatar.tsx';
 import { GroupAvatar } from './GroupDialogs.tsx';
@@ -36,6 +36,10 @@ export interface ConversationRowProps {
   lastSenderPrefix: string;
   hasLastMessage: boolean;
   lastDeleted: boolean;
+  /** R54 Task 7: unsent draft text displayed in red above the last message preview. */
+  draftText?: string;
+  /** R54 Task 3: peer identity key changed since last verification. */
+  safetyChanged?: boolean;
   onOpen: (convId: string) => void;
   onToggleSelect: (convId: string) => void;
   onSwipeSideChange: (convId: string, side: 'none' | 'left' | 'right') => void;
@@ -75,6 +79,8 @@ function ConversationRowInner({
   lastSenderPrefix,
   hasLastMessage,
   lastDeleted,
+  draftText,
+  safetyChanged,
   onOpen,
   onToggleSelect,
   onSwipeSideChange,
@@ -123,15 +129,26 @@ function ConversationRowInner({
           </span>
         )}
 
-        {isSelf ? (
-          <div className="w-12 h-12 rounded-full bg-[#21C063] text-white flex items-center justify-center shrink-0 shadow-xs">
-            <Bookmark className="w-5 h-5" />
-          </div>
-        ) : isGroup ? (
-          <GroupAvatar src={avatarUrl} name={displayName} size="md" />
-        ) : (
-          <Avatar src={avatarUrl} name={displayName} size="md" isOnline={isOnline} />
-        )}
+        <div className="relative shrink-0">
+          {isSelf ? (
+            <div className="w-12 h-12 rounded-full bg-[#21C063] text-white flex items-center justify-center shrink-0 shadow-xs">
+              <Bookmark className="w-5 h-5" />
+            </div>
+          ) : isGroup ? (
+            <GroupAvatar src={avatarUrl} name={displayName} size="md" />
+          ) : (
+            <Avatar src={avatarUrl} name={displayName} size="md" isOnline={isOnline} />
+          )}
+          {safetyChanged && !isSelf && (
+            <span
+              className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-red-600 text-white flex items-center justify-center ring-2 ring-white dark:ring-black"
+              title="Security code changed"
+              aria-label="Security code changed"
+            >
+              <ShieldAlert className="w-2.5 h-2.5" />
+            </span>
+          )}
+        </div>
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2">
@@ -158,6 +175,12 @@ function ConversationRowInner({
             </span>
           </div>
 
+          {draftText && draftText.trim() && !isLockedHidden && (
+            <p className="text-[12.5px] leading-tight truncate mt-0.5" dir="auto">
+              <span className="font-semibold text-red-600 dark:text-red-400">Draft: </span>
+              <span className="text-slate-600 dark:text-zinc-300">{draftText.replace(/\s+/g, ' ').trim()}</span>
+            </p>
+          )}
           <div className="flex items-center justify-between gap-2 mt-0.5">
             <p className="text-[13px] text-slate-500 dark:text-zinc-400 truncate flex items-center gap-1">
               {isLockedHidden ? (
