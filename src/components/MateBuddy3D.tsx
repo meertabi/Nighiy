@@ -13,7 +13,7 @@ import React, { forwardRef, useEffect, useImperativeHandle, useRef } from 'react
 import { isMediaFocusActive } from '../lib/mediaFocus.ts';
 import * as THREE from 'three';
 import { isPerfLite, isWeakDevice, shouldYieldToScroll } from '../lib/perf.ts';
-import { loadMateAvatar, MATE_TARGET_HEIGHT, type MateAvatar } from '../lib/mate/mateAvatar.ts';
+import { isAndroidWebViewEnv, loadMateAvatar, MATE_TARGET_HEIGHT, type MateAvatar } from '../lib/mate/mateAvatar.ts';
 import {
   bindMateClip,
   loadMateClips,
@@ -303,9 +303,10 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
     let frameId = 0;
     let renderer: THREE.WebGLRenderer | null = null;
     const liteGl = isPerfLite();
-    // Weak phones (3–4 GB RAM, 4 cores): no antialiasing, 1x pixels, 30 fps. On a small buddy this
-    // looks the same but uses about half the GPU time, so chats and scrolling stay smooth.
-    const weakGl = liteGl || isWeakDevice();
+    const androidWebView = isAndroidWebViewEnv();
+    // Weak phones and Android WebView: no antialiasing, 1x pixels, 30 fps. On a small buddy this
+    // looks the same while cutting GPU memory and preventing context loss on heavier GLB models.
+    const weakGl = liteGl || isWeakDevice() || androidWebView;
 
     try {
       renderer = new THREE.WebGLRenderer({
@@ -358,6 +359,24 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       frameId = 0;
       scheduleLostFallback();
     };
+    const safeRender = (): boolean => {
+      if (disposed || contextLost || !renderer) return false;
+      try {
+        const gl = renderer.getContext();
+        if (gl && gl.isContextLost()) {
+          contextLost = true;
+          scheduleLostFallback();
+          return false;
+        }
+        renderer.render(scene, camera);
+        return true;
+      } catch (err) {
+        console.warn('[buddy-3d] Render error:', err instanceof Error ? err.message : err);
+        contextLost = true;
+        scheduleLostFallback();
+        return false;
+      }
+    };
     const handleContextRestored = () => {
       contextLost = false;
       if (contextLostTimer) {
@@ -366,8 +385,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       }
       if (!disposed && renderer) {
         updateSize();
-        if (loadedReady) {
-          renderer.render(scene, camera);
+        if (loadedReady && safeRender()) {
           tick();
         }
       }
@@ -782,12 +800,21 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       avatar.update(dt);
     };
 
+    let wasPaused = pausedRef.current;
+    let emoteInitTimer = 0;
+
     const tick = (ts?: number) => {
       if (disposed || contextLost || !renderer) return;
       if (pausedRef.current || document.hidden || isMediaFocusActive()) {
+        wasPaused = true;
         lastTs = performance.now();
         frameId = window.setTimeout(() => tick(), 300);
         return;
+      }
+      if (wasPaused) {
+        wasPaused = false;
+        updateSize();
+        if (loadedReady) safeRender();
       }
       if (shouldYieldToScroll()) {
         if (isSoftwareGl) frameId = window.setTimeout(() => tick(), 60);
@@ -806,7 +833,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       const dt = Math.min(0.05, Math.max(0.004, (now - lastTs) / 1000));
       lastTs = now;
       frame(dt);
-      renderer.render(scene, camera);
+      if (!safeRender()) return;
       if (isSoftwareGl) frameId = window.setTimeout(() => tick(), 66);
       else frameId = requestAnimationFrame(tick);
     };
@@ -832,8 +859,8 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         play({ id: 'idle', loop: true, speed: 1, fade: 0.01 });
         frame(0.016);
         av.resetPhysics();
-        if (!contextLost) {
-          renderer.render(scene, camera);
+        updateSize();
+        if (!contextLost && safeRender()) {
           tick();
         }
         // Headroom while sitting: how far below the sprite top the head is when seated
@@ -938,9 +965,10 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         };
         refreshEmotesRef.current = refreshEmotes;
         // Let the first frames & shaders settle before sampling the model's own animations.
-        window.setTimeout(() => {
+        emoteInitTimer = window.setTimeout(() => {
+          emoteInitTimer = 0;
           if (!disposed) refreshEmotes();
-        }, 1200);
+        }, androidWebView || weakGl ? 2200 : 1200);
       })
       .catch((err) => {
         if (disposed) return;
@@ -953,6 +981,7 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
       disposed = true;
       refreshEmotesRef.current = null;
       if (contextLostTimer) window.clearTimeout(contextLostTimer);
+      if (emoteInitTimer) window.clearTimeout(emoteInitTimer);
       window.cancelAnimationFrame(frameId);
       window.clearTimeout(frameId);
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
@@ -969,6 +998,8 @@ export const MateBuddy3D = forwardRef<BuddyMateHandle, MateBuddy3DProps>(functio
         renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
         renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
         renderer.dispose();
+        renderer.domElement.width = 1;
+        renderer.domElement.height = 1;
         renderer.domElement.remove();
       }
       renderer = null;

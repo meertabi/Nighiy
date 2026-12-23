@@ -89,7 +89,7 @@ const btnGhost =
 
 /**
  * Admin → Buddy Models.
- * Nezuko is built-in (free default for everyone). Add more models (.vrm / .glb ≤ 12 MB or a direct
+ * Nezuko is built-in (free default for everyone). Add more models (.vrm / .glb ≤ 32 MB or a direct
  * https link, e.g. a Dropbox link) and create public redeem codes that unlock them.
  */
 export function AdminBuddyModelsTab() {
@@ -134,12 +134,12 @@ export function AdminBuddyModelsTab() {
       const finalFile = opt?.file || picked;
       const check = await checkMateModel(finalFile);
       const sizeNote = opt?.changed ? ` Size ${fmtSize(opt.before)} → ${fmtSize(opt.after)}.` : '';
-      const tooBig = finalFile.size > 12 * 1024 * 1024;
+      const tooBig = finalFile.size > 32 * 1024 * 1024;
       setFile(check.ok && !tooBig ? finalFile : null);
       setFileCheck({
         busy: false,
         ok: check.ok && !tooBig,
-        message: tooBig ? `Still ${fmtSize(finalFile.size)} after optimizing — max is 12 MB.` : check.message + sizeNote,
+        message: tooBig ? `Still ${fmtSize(finalFile.size)} after optimizing — max is 32 MB.` : check.message + sizeNote,
       });
     } catch (err) {
       setFileCheck({ busy: false, ok: false, message: err instanceof Error ? err.message : 'Could not read this model.' });
@@ -192,7 +192,7 @@ export function AdminBuddyModelsTab() {
     if (!name.trim()) return showToast('Model name is required.', 'error');
     if (fileCheck?.busy) return showToast('Please wait — the model is still being checked.', 'error');
     if (!file && !sourceUrl.trim()) return showToast('Choose a .vrm / .glb file or paste a direct https link.', 'error');
-    if (file && file.size > 12 * 1024 * 1024) return showToast('Model must be 12 MB or smaller.', 'error');
+    if (file && file.size > 32 * 1024 * 1024) return showToast('Model must be 32 MB or smaller.', 'error');
     setSaving(true);
     try {
       const fd = new FormData();

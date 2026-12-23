@@ -35,7 +35,7 @@ import type { MateClipData } from './mateClips.ts';
 export const MATE_TARGET_HEIGHT = 1.55;
 const CACHE_STORAGE_NAME = 'p2p-buddy-glb-v1';
 
-function isAndroidWebViewEnv(): boolean {
+export function isAndroidWebViewEnv(): boolean {
   if (isNativeAndroid()) return true;
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
@@ -51,18 +51,64 @@ function shouldUseCompatTextureDecoder(): boolean {
   return false;
 }
 
-function decodeBlobToImageElement(blob: Blob): Promise<HTMLImageElement> {
+function createDecodeLimiter(maxConcurrent: number) {
+  let active = 0;
+  const queue: Array<() => void> = [];
+  const next = () => {
+    if (active >= maxConcurrent) return;
+    const job = queue.shift();
+    if (!job) return;
+    active += 1;
+    job();
+  };
+  return <T,>(task: () => Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const run = () => {
+        Promise.resolve()
+          .then(task)
+          .then(resolve, reject)
+          .finally(() => {
+            active -= 1;
+            next();
+          });
+      };
+      queue.push(run);
+      next();
+    });
+}
+
+function decodeBlobToImageElement(blob: Blob, timeoutMs = 10000): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let revokeCurrent: (() => void) | undefined;
+    const timer =
+      typeof window !== 'undefined'
+        ? window.setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            revokeCurrent?.();
+            reject(new Error('image_decode_timeout'));
+          }, timeoutMs)
+        : 0;
+    const done = (ok: boolean, imgOrErr: HTMLImageElement | Error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) window.clearTimeout(timer);
+      revokeCurrent?.();
+      revokeCurrent = undefined;
+      if (ok) resolve(imgOrErr as HTMLImageElement);
+      else reject(imgOrErr as Error);
+    };
+
     const finishLoad = (src: string, revoke?: () => void) => {
+      if (settled) {
+        revoke?.();
+        return;
+      }
+      revokeCurrent = revoke;
       const img = new Image();
-      img.onload = () => {
-        revoke?.();
-        resolve(img);
-      };
-      img.onerror = () => {
-        revoke?.();
-        reject(new Error('image_decode_failed'));
-      };
+      img.onload = () => done(true, img);
+      img.onerror = () => done(false, new Error('image_decode_failed'));
       img.src = src;
     };
 
@@ -112,6 +158,8 @@ function downscaleImageIfNeeded(
     const ctx = canvas.getContext('2d');
     if (!ctx) return img;
     ctx.drawImage(img, 0, 0, tw, th);
+    // Release the full-resolution source bitmap once copied into the smaller canvas.
+    img.src = '';
     return canvas;
   } catch {
     return img;
@@ -162,8 +210,9 @@ export async function prepareGltfLoader(loader: GLTFLoader): Promise<void> {
         if (typeof document !== 'undefined' && typeof Image !== 'undefined' && typeof p.loadImageSource === 'function') {
           const origLoadImageSource = p.loadImageSource.bind(p);
           const imageCount = p.json.images?.length || 0;
-          // Small buddy viewport (~120x156): cap texture size on Android/low-RAM GPUs so 22-texture models stay well inside VRAM.
-          const maxDim = imageCount >= 8 ? 384 : 512;
+          // Small buddy viewport (~120x156): cap texture size and limit parallel decodes on Android/low-RAM GPUs.
+          const maxDim = imageCount >= 12 ? 256 : imageCount >= 4 ? 384 : 512;
+          const runLimited = createDecodeLimiter(2);
           p.loadImageSource = (sourceIndex: number, textureLoader: THREE.Loader) => {
             if (p.sourceCache[sourceIndex] !== undefined) {
               return p.sourceCache[sourceIndex]!.then((tex) => tex.clone());
@@ -172,23 +221,28 @@ export async function prepareGltfLoader(loader: GLTFLoader): Promise<void> {
             if (!sourceDef || sourceDef.bufferView === undefined) {
               return origLoadImageSource(sourceIndex, textureLoader);
             }
-            const promise = p
-              .getDependency('bufferView', sourceDef.bufferView)
-              .then((bufferView) => {
-                const blob = new Blob([bufferView], { type: sourceDef.mimeType || 'image/webp' });
-                return decodeBlobToImageElement(blob);
-              })
-              .then((img) => {
-                const surface = downscaleImageIfNeeded(img, maxDim);
-                const texture = new THREE.Texture(surface);
-                texture.needsUpdate = true;
-                if (typeof sourceDef.extras === 'object' && sourceDef.extras !== null) {
-                  Object.assign(texture.userData, sourceDef.extras);
-                }
-                texture.userData.mimeType = sourceDef.mimeType || '';
-                return texture;
-              })
-              .catch(() => origLoadImageSource(sourceIndex, textureLoader));
+            const promise = runLimited(() =>
+              p
+                .getDependency('bufferView', sourceDef.bufferView!)
+                .then((bufferView) => {
+                  const blob = new Blob([bufferView], { type: sourceDef.mimeType || 'image/webp' });
+                  return decodeBlobToImageElement(blob);
+                })
+                .then((img) => {
+                  const surface = downscaleImageIfNeeded(img, maxDim);
+                  const texture = new THREE.Texture(surface);
+                  texture.generateMipmaps = false;
+                  texture.minFilter = THREE.LinearFilter;
+                  texture.magFilter = THREE.LinearFilter;
+                  texture.anisotropy = 1;
+                  texture.needsUpdate = true;
+                  if (typeof sourceDef.extras === 'object' && sourceDef.extras !== null) {
+                    Object.assign(texture.userData, sourceDef.extras);
+                  }
+                  texture.userData.mimeType = sourceDef.mimeType || '';
+                  return texture;
+                })
+            ).catch(() => origLoadImageSource(sourceIndex, textureLoader));
             p.sourceCache[sourceIndex] = promise;
             return promise;
           };
@@ -1020,11 +1074,81 @@ export async function loadMateAvatar(url: string): Promise<MateAvatar> {
     morphNames = ex.names;
   }
 
+  const optimizeCompatMaterials = shouldUseCompatTextureDecoder();
+  const seenTex = new Set<THREE.Texture>();
+  const simplifyTexture = (tex: THREE.Texture | null | undefined) => {
+    if (!tex || seenTex.has(tex)) return;
+    seenTex.add(tex);
+    tex.generateMipmaps = false;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = 1;
+    tex.needsUpdate = true;
+  };
+  const simplifyMaterial = (mat: THREE.Material): THREE.Material => {
+    const anyMat = mat as THREE.Material & Record<string, unknown>;
+    (['map', 'normalMap', 'emissiveMap', 'roughnessMap', 'metalnessMap', 'alphaMap', 'aoMap'] as const).forEach((k) => {
+      const val = anyMat[k];
+      if (val && typeof val === 'object' && (val as THREE.Texture).isTexture) {
+        simplifyTexture(val as THREE.Texture);
+      }
+    });
+    if ((mat as THREE.MeshPhysicalMaterial).isMeshPhysicalMaterial) {
+      const pm = mat as THREE.MeshPhysicalMaterial;
+      const usesPhysicalFeatures =
+        (pm.transmission || 0) > 0.01 ||
+        (pm.clearcoat || 0) > 0.01 ||
+        (pm.iridescence || 0) > 0.01 ||
+        (pm.sheen || 0) > 0.01 ||
+        (pm.anisotropy || 0) > 0.01;
+      if (!usesPhysicalFeatures) {
+        const std = new THREE.MeshStandardMaterial({
+          name: pm.name,
+          color: pm.color.clone(),
+          map: pm.map,
+          emissive: pm.emissive.clone(),
+          emissiveIntensity: pm.emissiveIntensity,
+          emissiveMap: pm.emissiveMap,
+          roughness: pm.roughness,
+          roughnessMap: pm.roughnessMap,
+          metalness: pm.metalness,
+          metalnessMap: pm.metalnessMap,
+          normalMap: pm.normalMap,
+          normalScale: pm.normalScale.clone(),
+          alphaMap: pm.alphaMap,
+          alphaTest: pm.alphaTest,
+          aoMap: pm.aoMap,
+          aoMapIntensity: pm.aoMapIntensity,
+          envMapIntensity: pm.envMapIntensity,
+          transparent: pm.transparent,
+          opacity: pm.opacity,
+          side: pm.side,
+          depthWrite: pm.depthWrite,
+          depthTest: pm.depthTest,
+          vertexColors: pm.vertexColors,
+          fog: pm.fog,
+          toneMapped: pm.toneMapped,
+        });
+        std.userData = { ...pm.userData };
+        pm.dispose();
+        return std;
+      }
+    }
+    return mat;
+  };
+
   scene.traverse((o) => {
     const mesh = o as THREE.Mesh;
     if (mesh.isMesh) {
       meshCount++;
       mesh.frustumCulled = false;
+      if (optimizeCompatMaterials && mesh.material) {
+        if (Array.isArray(mesh.material)) {
+          mesh.material = mesh.material.map(simplifyMaterial);
+        } else {
+          mesh.material = simplifyMaterial(mesh.material);
+        }
+      }
     }
     if ((o as THREE.Bone).isBone) boneCount++;
   });

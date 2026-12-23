@@ -14,6 +14,15 @@ export interface P2PNativeBridge {
   exitApp?: () => void;
   /** 2.1.6+: pin a "P2P Books" icon on the home screen ('requested' | 'exists' | 'unsupported' | 'error'). */
   addBooksShortcut?: () => string;
+  /** Existing in APK 2.2.x: tint Android status/navigation bars to match current surface. */
+  setSystemBarColor?: (color: string) => void;
+  /** Hide/restore Android system navigation & status bars while reading in P2P Books. */
+  setImmersiveMode?: (enabled: boolean) => void;
+  setReadingImmersive?: (enabled: boolean) => void;
+  setImmersive?: (enabled: boolean) => void;
+  setSystemBarsHidden?: (hidden: boolean) => void;
+  setNavigationBarHidden?: (hidden: boolean) => void;
+  setFullscreen?: (enabled: boolean) => void;
 }
 
 export interface NativeAndroidEventDetail {

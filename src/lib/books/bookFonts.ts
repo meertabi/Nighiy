@@ -142,6 +142,12 @@ export function planCss(plan: FontPlan): string {
       `p, li, blockquote, dd, td, div, dt, figcaption { line-height: max(var(--p2p-lh, 1.5), ${plan.minLineHeight}) !important; }`
     );
   }
+  if (plan.rtl) {
+    rules.push(
+      `html[dir="rtl"], html[dir="rtl"] :is(p, li, blockquote, dd, div, h1, h2, h3, h4, h5, h6) { unicode-bidi: isolate !important; text-align: right !important; -webkit-hyphens: manual !important; hyphens: manual !important; }`
+    );
+    rules.push(`.p2p-bdi, bdi { unicode-bidi: isolate !important; }`);
+  }
   return rules.join('\n');
 }
 
@@ -178,7 +184,13 @@ export function mixedCss(page: FontPlan, others: FontPlan[]): string {
     if (Math.abs(scale - 1) > 0.001) decl.push(`font-size: ${scale.toFixed(4)}em !important;`);
     if (p.minLineHeight) decl.push(`line-height: max(var(--p2p-lh, 1.5), ${p.minLineHeight}) !important;`);
     else if (page.minLineHeight) decl.push('line-height: var(--p2p-lh, 1.5) !important;');
+    if (p.rtl) {
+      decl.push('direction: rtl !important;', 'unicode-bidi: isolate !important;', 'text-align: right !important;', '-webkit-hyphens: manual !important;', 'hyphens: manual !important;');
+    } else {
+      decl.push('unicode-bidi: isolate !important;');
+    }
     if (decl.length) rules.push(`${sel} { ${decl.join(' ')} }`);
+    rules.push(`${sel} .p2p-tr-line + .p2p-tr-line { margin-top: 0.7em !important; }`);
   }
   return rules.join('\n');
 }

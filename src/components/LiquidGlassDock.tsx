@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { LayoutGroup, motion } from 'motion/react';
 import { BookOpen, MessageCircle, Phone, User as UserIcon } from 'lucide-react';
 import { Avatar } from './Avatar.tsx';
+import { IOS_SPRING } from '../lib/motionPresets.ts';
 
 export type SidebarTabId = 'chats' | 'calls' | 'translate' | 'you';
 
@@ -145,18 +146,17 @@ export function LiquidGlassDock({
                 {isActive && (
                   <motion.div
                     layoutId="liquid-glass-active-lens"
-                    transition={{
-                      type: 'spring',
-                      stiffness: 460,
-                      damping: 33,
-                      mass: 0.72,
-                    }}
+                    transition={IOS_SPRING}
                     className="lg-lens-dock absolute inset-0 rounded-full bg-black/[0.065] dark:bg-white/[0.15] border border-black/[0.06] dark:border-white/[0.2] shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]"
                   />
                 )}
 
-                <span className="relative z-10 flex flex-col items-center justify-center gap-0.5 transition-transform duration-150 group-active:scale-92">
-                  <span className="relative inline-flex items-center justify-center">
+                <span className="lg-press-spring relative z-10 flex flex-col items-center justify-center gap-0.5 group-active:scale-[0.91]">
+                  <motion.span
+                    animate={isActive ? { scale: [1, 1.12, 1] } : { scale: 1 }}
+                    transition={IOS_SPRING}
+                    className="relative inline-flex items-center justify-center"
+                  >
                     {tab.id === 'chats' && (
                       <MessageCircle
                         className={`w-[21px] h-[21px] transition-colors ${
@@ -226,7 +226,7 @@ export function LiquidGlassDock({
                         {badgeCount > 99 ? '99+' : badgeCount}
                       </span>
                     )}
-                  </span>
+                  </motion.span>
 
                   <span
                     className={`text-[10.5px] leading-none tracking-tight transition-colors ${

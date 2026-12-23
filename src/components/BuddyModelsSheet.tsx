@@ -1,8 +1,11 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import { Check, Gift, Loader2, Lock, Sparkles, X } from 'lucide-react';
+import { scrimFade, sheetFromBottom } from '../lib/motionPresets.ts';
 import {
   fetchBuddyModels,
   formatModelSize,
+  getSelectedBuddyModelId,
   redeemBuddyModelCode,
   selectBuddyModel,
   type BuddyModelItem,
@@ -21,23 +24,27 @@ interface BuddyModelsSheetProps {
  */
 export function BuddyModelsSheet({ open, onClose, focusRedeem = false }: BuddyModelsSheetProps) {
   const [models, setModels] = useState<BuddyModelItem[]>([]);
-  const [selectedId, setSelectedId] = useState('neziko');
+  const [selectedId, setSelectedId] = useState(() => getSelectedBuddyModelId());
   const [loading, setLoading] = useState(false);
   const [code, setCode] = useState('');
   const [redeeming, setRedeeming] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const state = await fetchBuddyModels();
+      if (seq !== loadSeqRef.current) return;
       setModels(state.models);
       setSelectedId(state.selectedId);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setNotice({ kind: 'error', text: err instanceof Error ? err.message : 'Could not load buddy models.' });
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -47,6 +54,7 @@ export function BuddyModelsSheet({ open, onClose, focusRedeem = false }: BuddyMo
       setCode('');
       return;
     }
+    setSelectedId(getSelectedBuddyModelId());
     void load();
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -62,12 +70,15 @@ export function BuddyModelsSheet({ open, onClose, focusRedeem = false }: BuddyMo
     e.preventDefault();
     const trimmed = code.trim();
     if (!trimmed || redeeming) return;
+    const seq = ++loadSeqRef.current;
     setRedeeming(true);
     setNotice(null);
     try {
       const res = await redeemBuddyModelCode(trimmed);
-      setModels(res.models);
-      setSelectedId(res.selectedId);
+      if (seq === loadSeqRef.current) {
+        setModels(res.models);
+        setSelectedId(res.selectedId);
+      }
       setNotice({ kind: 'ok', text: res.message || 'Code redeemed.' });
       setCode('');
     } catch (err) {
@@ -79,12 +90,16 @@ export function BuddyModelsSheet({ open, onClose, focusRedeem = false }: BuddyMo
 
   const handleSelect = async (m: BuddyModelItem) => {
     if (!m.unlocked || m.id === selectedId || busyId) return;
+    const seq = ++loadSeqRef.current;
     setBusyId(m.id);
     setNotice(null);
     try {
       const res = await selectBuddyModel(m.id);
-      setModels(res.models);
-      setSelectedId(res.selectedId);
+      if (seq === loadSeqRef.current) {
+        setModels(res.models);
+        setSelectedId(res.selectedId);
+      }
+      window.dispatchEvent(new CustomEvent('p2p:buddy-model-retry', { detail: { modelId: m.id } }));
       setNotice({ kind: 'ok', text: `${m.name} is now your buddy.` });
     } catch (err) {
       setNotice({ kind: 'error', text: err instanceof Error ? err.message : 'Unable to select this buddy.' });
@@ -93,25 +108,31 @@ export function BuddyModelsSheet({ open, onClose, focusRedeem = false }: BuddyMo
     }
   };
 
-  if (!open) return null;
-
   return (
-    <div
-      className="fixed inset-0 z-[60] bg-black/55 flex items-end sm:items-center justify-center sm:p-4"
-      onClick={(e) => {
-        // Do not let the click reach the Settings sheet behind (it would close too).
-        e.stopPropagation();
-        onClose();
-      }}
-      role="dialog"
-      aria-modal="true"
-      aria-label="Buddy models"
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full sm:max-w-md max-h-[88dvh] rounded-t-[28px] sm:rounded-[28px] bg-[#F2F2F7] dark:bg-[#0D0D0F] border border-black/[0.08] dark:border-white/[0.12] shadow-2xl flex flex-col overflow-hidden text-slate-900 dark:text-white"
-      >
-        <div className="px-4 py-3 flex items-center justify-between gap-3">
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          {...scrimFade(0.55)}
+          transition={{ duration: 0.14 }}
+          className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center sm:p-4"
+          onClick={(e) => {
+            // Do not let the click reach the Settings sheet behind (it would close too).
+            e.stopPropagation();
+            onClose();
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Buddy models"
+        >
+          <motion.div
+            {...sheetFromBottom}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md max-h-[88dvh] rounded-t-[28px] sm:rounded-[28px] ios-glass-sheet flex flex-col overflow-hidden text-slate-900 dark:text-white"
+          >
+            <div className="pt-2.5 pb-0.5 flex justify-center sm:hidden">
+              <div className="w-9 h-1 rounded-full bg-slate-300 dark:bg-zinc-600" />
+            </div>
+            <div className="px-4 py-3 flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={onClose}
@@ -236,7 +257,9 @@ export function BuddyModelsSheet({ open, onClose, focusRedeem = false }: BuddyMo
             New buddies are added from time to time. Follow p2p chats for public codes.
           </p>
         </div>
-      </div>
-    </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }

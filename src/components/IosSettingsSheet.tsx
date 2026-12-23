@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { sheetFromBottom } from '../lib/motionPresets.ts';
+import { sheetFromBottom, scrimFade } from '../lib/motionPresets.ts';
 import {
   Bell,
   Bookmark,
@@ -115,11 +115,9 @@ export function IosSettingsSheet({
     <AnimatePresence>
       {open && (
         <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.11 }}
-          className="fixed inset-0 z-50 bg-black/55 flex items-end sm:items-center justify-center sm:p-4"
+          {...scrimFade(0.55)}
+          transition={{ duration: 0.14 }}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4"
           onClick={onClose}
           role="dialog"
           aria-modal="true"
@@ -128,7 +126,7 @@ export function IosSettingsSheet({
           <motion.div
             {...sheetFromBottom}
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md max-h-[90dvh] sm:max-h-[85dvh] rounded-t-[28px] sm:rounded-[28px] bg-[#F2F2F7] dark:bg-[#0D0D0F] border border-black/[0.08] dark:border-white/[0.12] shadow-2xl flex flex-col overflow-hidden text-slate-900 dark:text-white"
+            className="w-full sm:max-w-md max-h-[90dvh] sm:max-h-[85dvh] rounded-t-[28px] sm:rounded-[28px] ios-glass-sheet flex flex-col overflow-hidden text-slate-900 dark:text-white"
           >
             {/* Grabber */}
             <div className="pt-2.5 pb-1 flex justify-center sm:hidden">

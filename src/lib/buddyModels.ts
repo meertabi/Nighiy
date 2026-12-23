@@ -95,6 +95,12 @@ let current: SelectedModel = loadSelected();
 let unlockedCatalog: BuddyModelItem[] = [];
 let syncedOnce = false;
 let syncInFlight: Promise<BuddyModelsState> | null = null;
+let stateSeq = 0;
+
+/** Returns the currently selected model id (reads local cache immediately without waiting for network). */
+export function getSelectedBuddyModelId(): string {
+  return current.id || DEFAULT_BUDDY_MODEL_ID;
+}
 
 function setUnlockedCatalog(next: BuddyModelItem[]): void {
   unlockedCatalog = next;
@@ -175,17 +181,22 @@ export function applyBuddyModelsState(state: BuddyModelsState): void {
 
 export async function fetchBuddyModels(): Promise<BuddyModelsState> {
   if (syncInFlight) return syncInFlight;
-  syncInFlight = (async () => {
+  const seq = ++stateSeq;
+  const req = (async () => {
     const state = await apiRequest<BuddyModelsState>('/buddy/models/me');
-    syncedOnce = true;
-    lastSyncAt = Date.now();
-    applyBuddyModelsState(state);
+    // Ignore stale response if select/redeem/reset started while this GET was in flight.
+    if (seq === stateSeq) {
+      syncedOnce = true;
+      lastSyncAt = Date.now();
+      applyBuddyModelsState(state);
+    }
     return state;
   })();
+  syncInFlight = req;
   try {
-    return await syncInFlight;
+    return await req;
   } finally {
-    syncInFlight = null;
+    if (syncInFlight === req) syncInFlight = null;
   }
 }
 
@@ -199,6 +210,8 @@ export async function syncBuddyModelsNow(force = false): Promise<BuddyModelsStat
 }
 
 export function resetBuddyModelsState(): void {
+  stateSeq += 1;
+  syncInFlight = null;
   syncedOnce = false;
   lastSyncAt = 0;
   setUnlockedCatalog([]);
@@ -219,24 +232,32 @@ export function resetBuddyModelsState(): void {
 }
 
 export async function redeemBuddyModelCode(code: string): Promise<RedeemResult> {
+  const seq = ++stateSeq;
+  syncInFlight = null;
   const res = await apiRequest<RedeemResult>('/buddy/models/redeem', {
     method: 'POST',
     body: JSON.stringify({ code }),
   });
-  syncedOnce = true;
-  lastSyncAt = Date.now();
-  applyBuddyModelsState(res);
+  if (seq === stateSeq) {
+    syncedOnce = true;
+    lastSyncAt = Date.now();
+    applyBuddyModelsState(res);
+  }
   return res;
 }
 
 export async function selectBuddyModel(modelId: string): Promise<BuddyModelsState> {
+  const seq = ++stateSeq;
+  syncInFlight = null;
   const res = await apiRequest<BuddyModelsState>('/buddy/models/select', {
     method: 'POST',
     body: JSON.stringify({ modelId }),
   });
-  syncedOnce = true;
-  lastSyncAt = Date.now();
-  applyBuddyModelsState(res);
+  if (seq === stateSeq) {
+    syncedOnce = true;
+    lastSyncAt = Date.now();
+    applyBuddyModelsState(res);
+  }
   return res;
 }
 

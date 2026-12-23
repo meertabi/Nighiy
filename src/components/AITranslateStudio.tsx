@@ -43,6 +43,12 @@ import {
 import { useToast } from '../context/ToastContext.tsx';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
 import { requestOpenRemoteInBooks } from '../lib/books/bookSync.ts';
+import {
+  formatReadablePlainLines,
+  isRtlTextLanguage,
+  splitReadableLines,
+  stripTagsPreservingBreaks,
+} from '../../shared/translationFormat.ts';
 
 export type SupportedLanguage =
   | 'English'
@@ -280,24 +286,102 @@ interface ChapterReaderData {
 }
 
 function htmlToEditableText(html: string): string {
-  return html
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#(\d+);/g, (_m, dec) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
-    })
-    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
-    })
-    .trim();
+  return formatReadablePlainLines(html);
+}
+
+const LATIN_BIDI_TOKEN_RE = /([A-Za-z][A-Za-z0-9'’-]*(?:[\s./+&_-]+[A-Za-z0-9'’-]+)*[A-Za-z0-9'’]?)/g;
+
+function renderBidiText(text: string, rtl: boolean): React.ReactNode {
+  if (!rtl || !text || !/[A-Za-z]/.test(text)) return text;
+  const parts = text.split(LATIN_BIDI_TOKEN_RE);
+  if (parts.length <= 1) return text;
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <bdi key={idx} dir="auto" style={{ unicodeBidi: 'isolate' }}>
+        {part}
+      </bdi>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    )
+  );
+}
+
+function FormattedReaderBlock({
+  textOrHtml,
+  rtl,
+  className,
+  onClick,
+}: {
+  textOrHtml: string;
+  rtl: boolean;
+  className: string;
+  onClick?: () => void;
+}) {
+  const plain = stripTagsPreservingBreaks(textOrHtml);
+  const lines = splitReadableLines(plain);
+  const dir: 'rtl' | 'ltr' = rtl ? 'rtl' : 'ltr';
+  const alignClass = rtl ? 'text-right leading-[2.05]' : 'text-left leading-relaxed';
+
+  if (lines.length <= 1) {
+    const single = lines[0];
+    return (
+      <div
+        dir={rtl ? 'rtl' : 'auto'}
+        style={{ unicodeBidi: 'isolate' }}
+        onClick={onClick}
+        className={`${alignClass} ${className}`}
+      >
+        {single?.speaker ? (
+          <>
+            <span className="font-semibold">
+              {rtl && /[A-Za-z]/.test(single.speaker) ? (
+                <bdi dir="auto" style={{ unicodeBidi: 'isolate' }}>
+                  {single.speaker}
+                </bdi>
+              ) : (
+                single.speaker
+              )}
+              {single.colon}
+            </span>{' '}
+            {renderBidiText(single.body, rtl)}
+          </>
+        ) : (
+          renderBidiText(plain, rtl)
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      dir={dir}
+      style={{ unicodeBidi: 'isolate' }}
+      onClick={onClick}
+      className={`${rtl ? 'space-y-3 text-right leading-[2.05]' : 'space-y-2.5 text-left leading-relaxed'} ${className}`}
+    >
+      {lines.map((line, i) => (
+        <p key={i} dir={dir} style={{ unicodeBidi: 'isolate' }}>
+          {line.speaker ? (
+            <>
+              <span className="font-semibold">
+                {rtl && /[A-Za-z]/.test(line.speaker) ? (
+                  <bdi dir="auto" style={{ unicodeBidi: 'isolate' }}>
+                    {line.speaker}
+                  </bdi>
+                ) : (
+                  line.speaker
+                )}
+                {line.colon}
+              </span>{' '}
+              {renderBidiText(line.body, rtl)}
+            </>
+          ) : (
+            renderBidiText(line.raw, rtl)
+          )}
+        </p>
+      ))}
+    </div>
+  );
 }
 
 function formatTimer(seconds: number): string {
@@ -1272,7 +1356,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     }
   };
 
-  const isTargetRtl = activeJob?.targetLanguage === 'Urdu';
+  const isTargetRtl = isRtlTextLanguage(activeJob?.targetLanguage);
   const showUnlockPanel = !isEffectivelyUnlocked || showUnlockBox;
 
   const renderEngineButton = () => (
@@ -1851,12 +1935,13 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                           Original paragraph with translation right beneath it.
                         </p>
                         <div className="pt-1.5 text-[11px] space-y-0.5 text-slate-600 dark:text-zinc-300">
-                          <p dir="auto" className="truncate opacity-80">
+                          <p dir="auto" style={{ unicodeBidi: 'isolate' }} className="truncate opacity-80">
                             {activeJob.targetLanguage === 'English' ? '港のそばでランタンが灯っていた。' : LAYOUT_SOURCE_SAMPLE}
                           </p>
                           <p
-                            dir={isTargetRtl ? 'rtl' : 'auto'}
-                            className="truncate font-medium text-[#1DA855] dark:text-[#25D366]"
+                            dir={isTargetRtl ? 'rtl' : 'ltr'}
+                            style={{ unicodeBidi: 'isolate' }}
+                            className={`truncate font-medium text-[#1DA855] dark:text-[#25D366] ${isTargetRtl ? 'text-right' : 'text-left'}`}
                           >
                             {LAYOUT_SAMPLE[activeJob.targetLanguage] || LAYOUT_SAMPLE.German}
                           </p>
@@ -1886,8 +1971,9 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                         </p>
                         <div className="pt-1.5 text-[11px]">
                           <p
-                            dir={isTargetRtl ? 'rtl' : 'auto'}
-                            className="truncate font-medium text-slate-800 dark:text-zinc-200"
+                            dir={isTargetRtl ? 'rtl' : 'ltr'}
+                            style={{ unicodeBidi: 'isolate' }}
+                            className={`truncate font-medium text-slate-800 dark:text-zinc-200 ${isTargetRtl ? 'text-right' : 'text-left'}`}
                           >
                             {LAYOUT_SAMPLE[activeJob.targetLanguage] || LAYOUT_SAMPLE.German}
                           </p>
@@ -2454,20 +2540,27 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
               ) : (
                 <div className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.05] dark:border-white/[0.08] divide-y divide-black/[0.06] dark:divide-white/[0.07] overflow-hidden">
                   {readerChapter.segments.map((seg) => {
-                    const isRtl = readerChapter.targetLanguage === 'Urdu';
+                    const isRtl = isRtlTextLanguage(readerChapter.targetLanguage);
+                    const isOnlyMode = activeJob?.mode === 'only';
                     const canEditLine =
                       activeJob?.status === 'completed' ||
                       readerChapter.chapterStatus === 'done' ||
                       Boolean(seg.translatedHtml);
                     const isEditingThis = editingSegId === seg.id;
+                    const origHasRtl = /[\u0590-\u08FF]/.test(seg.originalText || '');
                     return (
-                      <div key={seg.id} className="p-4 sm:p-5 space-y-2">
-                        <p dir="auto" className="text-sm text-slate-600 dark:text-zinc-400 leading-relaxed">
-                          {seg.originalText}
-                        </p>
+                      <div key={seg.id} className="p-4 sm:p-5 space-y-2.5">
+                        {!isOnlyMode && (
+                          <FormattedReaderBlock
+                            textOrHtml={seg.originalText}
+                            rtl={origHasRtl}
+                            className="text-sm text-slate-600 dark:text-zinc-400"
+                          />
+                        )}
                         {isEditingThis ? (
                           <div
                             dir={isRtl ? 'rtl' : 'ltr'}
+                            style={{ unicodeBidi: 'isolate' }}
                             className="flex items-end gap-2"
                           >
                             <textarea
@@ -2501,7 +2594,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                                 }
                               }}
                               className={`flex-1 min-w-0 bg-transparent text-sm sm:text-base font-medium text-slate-900 dark:text-white border-b border-[#21C063]/70 focus:border-[#21C063] focus:outline-none resize-none pb-0.5 ${
-                                isRtl ? 'leading-[2]' : 'leading-relaxed'
+                                isRtl ? 'leading-[2] text-right' : 'leading-relaxed text-left'
                               }`}
                             />
                             <button
@@ -2520,23 +2613,26 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                             </button>
                           </div>
                         ) : seg.translatedHtml ? (
-                          <p
-                            dir={isRtl ? 'rtl' : 'ltr'}
-                            onClick={
-                              canEditLine ? () => handleStartSegmentEdit(seg) : undefined
-                            }
-                            className={`text-sm sm:text-base font-medium text-slate-900 dark:text-white whitespace-pre-line ${
-                              isRtl ? 'leading-[2]' : 'leading-relaxed'
-                            } ${canEditLine ? 'cursor-text' : ''}`}
-                          >
-                            {htmlToEditableText(seg.translatedHtml)}
-                          </p>
+                          <FormattedReaderBlock
+                            textOrHtml={seg.translatedHtml}
+                            rtl={isRtl}
+                            onClick={canEditLine ? () => handleStartSegmentEdit(seg) : undefined}
+                            className={`text-sm sm:text-base font-medium text-slate-900 dark:text-white ${
+                              canEditLine ? 'cursor-text' : ''
+                            }`}
+                          />
                         ) : (
-                          <p className="text-xs italic text-slate-400 dark:text-zinc-500">
-                            {activeJob?.status === 'completed'
-                              ? 'Original text preserved for this paragraph.'
-                              : 'Not yet translated.'}
-                          </p>
+                          <FormattedReaderBlock
+                            textOrHtml={
+                              isOnlyMode && seg.originalText
+                                ? seg.originalText
+                                : activeJob?.status === 'completed'
+                                  ? 'Original text preserved for this paragraph.'
+                                  : 'Not yet translated.'
+                            }
+                            rtl={isOnlyMode ? origHasRtl : false}
+                            className="text-xs italic text-slate-400 dark:text-zinc-500"
+                          />
                         )}
                       </div>
                     );

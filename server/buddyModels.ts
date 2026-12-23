@@ -12,7 +12,7 @@ import { pgDb } from '../src/db/index.ts';
  * P2P Buddy model catalog + public redeem codes.
  *
  *  - "neziko" (Nezuko) is BUILT-IN: free, default, always unlocked for everyone.
- *  - Admin adds more models (upload a .vrm / .glb ≤ 12 MB, or an https link such as a Dropbox dl=1 link).
+ *  - Admin adds more models (upload a .vrm / .glb ≤ 32 MB, or an https link such as a Dropbox dl=1 link).
  *  - Admin creates redeem codes (shared publicly). A code unlocks one or more models,
  *    with optional max uses and expiry. Users redeem it in Settings → Buddy Model.
  *  - Local SQLite is the working store; Cloud SQL (if configured) is the durable copy
@@ -40,7 +40,7 @@ function clampScale(v: unknown, fallback = 1): number {
   return Math.round(Math.min(MAX_MODEL_SCALE, Math.max(MIN_MODEL_SCALE, n)) * 100) / 100;
 }
 
-const MAX_MODEL_BYTES = 12 * 1024 * 1024;
+const MAX_MODEL_BYTES = 32 * 1024 * 1024;
 const CACHE_DIR = path.join(os.tmpdir(), 'p2p-buddy-models');
 
 export interface BuddyModelRow {
@@ -591,10 +591,11 @@ function refreshBuddyLive(): Promise<void> {
   if (Date.now() - liveSyncAt < 20_000) return Promise.resolve();
   liveSyncAt = Date.now();
   liveSyncing = (async () => {
-    const [modelMeta, cfgs, clipMeta] = await Promise.all([
+    const [modelMeta, cfgs, clipMeta, codeMeta] = await Promise.all([
       pgSelect('SELECT id, version, updated_at, status, is_free, scale FROM buddy_models'),
       pgSelect('SELECT model_id, config, updated_at FROM buddy_anim_configs'),
       pgSelect('SELECT id, updated_at FROM buddy_shared_clips'),
+      pgSelect('SELECT id, status, updated_at FROM buddy_redeem_codes'),
     ]);
     // Keep buddy_models in sync across server instances (uploads, status/free/scale edits, deletes).
     const localModels = new Map(
@@ -635,6 +636,39 @@ function refreshBuddyLive(): Promise<void> {
     localModels.forEach((m, id) => {
       if (!remoteModelIds.has(id) && m.updated_at < oldModelCutoff) {
         db.prepare('DELETE FROM buddy_models WHERE id = ?').run(id);
+      }
+    });
+
+    // Keep buddy_redeem_codes in sync across server instances (new codes, revokes, deletes).
+    const localCodes = new Map(
+      (db.prepare('SELECT id, status, updated_at FROM buddy_redeem_codes').all() as Array<{
+        id: string; status: string; updated_at: string;
+      }>).map((r) => [r.id, r])
+    );
+    const codesChanged = codeMeta.some((r) => {
+      const mine = localCodes.get(String(r.id));
+      return !mine || String(r.updated_at) > mine.updated_at || String(r.status || 'live') !== mine.status;
+    });
+    if (codesChanged) {
+      const rows = await pgSelect('SELECT * FROM buddy_redeem_codes');
+      const insCode = db.prepare(
+        `INSERT OR REPLACE INTO buddy_redeem_codes (id, code, label, model_ids, max_uses, expires_at, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of rows) {
+        const mine = localCodes.get(String(r.id));
+        if (mine && String(r.updated_at) < mine.updated_at) continue;
+        insCode.run(
+          String(r.id), String(r.code), String(r.label || ''), String(r.model_ids || '[]'),
+          Number(r.max_uses || 0), r.expires_at ? String(r.expires_at) : null, String(r.status || 'live'),
+          String(r.created_at), String(r.updated_at)
+        );
+      }
+    }
+    const remoteCodeIds = new Set(codeMeta.map((r) => String(r.id)));
+    localCodes.forEach((c, id) => {
+      if (!remoteCodeIds.has(id) && c.updated_at < oldModelCutoff) {
+        db.prepare('DELETE FROM buddy_redeem_codes WHERE id = ?').run(id);
       }
     });
 
@@ -698,6 +732,92 @@ function refreshBuddyLive(): Promise<void> {
       liveSyncing = null;
     });
   return liveSyncing;
+}
+
+/**
+ * Syncs one user's unlocked/selected buddy row from Cloud SQL (if newer), preventing stale
+ * multi-instance Cloud Run reads from reverting a user's selected model back to Nezuko.
+ */
+export async function syncUserBuddyFromCloud(userId: string): Promise<void> {
+  if (!pgDb || !userId) return;
+  try {
+    const res = await pgDb.execute(
+      sql`SELECT user_id, unlocked_json, selected_model_id, updated_at FROM buddy_user_models WHERE user_id = ${userId} LIMIT 1`
+    );
+    const rows = ((res as unknown as { rows?: PgRows }).rows || []) as PgRows;
+    const remote = rows[0];
+    if (!remote) return;
+    const remoteAt = String(remote.updated_at || '');
+    const local = db
+      .prepare('SELECT updated_at FROM buddy_user_models WHERE user_id = ?')
+      .get(userId) as { updated_at?: string } | undefined;
+    if (!local || (remoteAt && remoteAt > String(local.updated_at || ''))) {
+      db.prepare(
+        `INSERT OR REPLACE INTO buddy_user_models (user_id, unlocked_json, selected_model_id, updated_at)
+         VALUES (?, ?, ?, ?)`
+      ).run(
+        String(remote.user_id),
+        String(remote.unlocked_json || '[]'),
+        remote.selected_model_id ? String(remote.selected_model_id) : null,
+        remoteAt || nowIso()
+      );
+    }
+  } catch (err) {
+    console.warn('[buddy-models] user cloud sync failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+/**
+ * Syncs a specific redeem code (and its redemptions) from Cloud SQL so codes created or used on
+ * another server instance work immediately without waiting for the periodic live sync.
+ */
+export async function syncRedeemCodeFromCloud(rawCode: string, userId: string): Promise<void> {
+  if (!pgDb) return;
+  const code = normalizeRedeemCode(rawCode);
+  if (code.length < 4) return;
+  try {
+    const res = await pgDb.execute(
+      sql`SELECT id, code, label, model_ids, max_uses, expires_at, status, created_at, updated_at FROM buddy_redeem_codes WHERE code = ${code} LIMIT 1`
+    );
+    const rows = ((res as unknown as { rows?: PgRows }).rows || []) as PgRows;
+    const remote = rows[0];
+    if (!remote) return;
+    const remoteId = String(remote.id);
+    const remoteAt = String(remote.updated_at || '');
+    const local = db
+      .prepare('SELECT updated_at FROM buddy_redeem_codes WHERE id = ?')
+      .get(remoteId) as { updated_at?: string } | undefined;
+    if (!local || (remoteAt && remoteAt >= String(local.updated_at || ''))) {
+      db.prepare(
+        `INSERT OR REPLACE INTO buddy_redeem_codes (id, code, label, model_ids, max_uses, expires_at, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        remoteId,
+        String(remote.code),
+        String(remote.label || ''),
+        String(remote.model_ids || '[]'),
+        Number(remote.max_uses || 0),
+        remote.expires_at ? String(remote.expires_at) : null,
+        String(remote.status || 'live'),
+        String(remote.created_at),
+        remoteAt || nowIso()
+      );
+    }
+    const redRes = await pgDb.execute(
+      sql`SELECT code_id, user_id, redeemed_at FROM buddy_code_redemptions WHERE code_id = ${remoteId} AND (user_id = ${userId} OR ${Number(remote.max_uses || 0)} > 0)`
+    );
+    const redRows = ((redRes as unknown as { rows?: PgRows }).rows || []) as PgRows;
+    if (redRows.length) {
+      const insRed = db.prepare(
+        'INSERT OR IGNORE INTO buddy_code_redemptions (code_id, user_id, redeemed_at) VALUES (?, ?, ?)'
+      );
+      for (const rr of redRows) {
+        insRed.run(String(rr.code_id), String(rr.user_id), String(rr.redeemed_at || nowIso()));
+      }
+    }
+  } catch (err) {
+    console.warn('[buddy-models] redeem code cloud sync failed:', err instanceof Error ? err.message : err);
+  }
 }
 
 /**
@@ -1224,14 +1344,14 @@ export async function adminBuddyCloudCheck() {
 
 async function downloadGlb(url: string): Promise<Buffer> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 30_000);
+  const timer = setTimeout(() => ctrl.abort(), 90_000);
   try {
     const res = await fetch(url, { redirect: 'follow', signal: ctrl.signal });
     if (!res.ok) throw new Error(`Model link returned HTTP ${res.status}`);
     const len = Number(res.headers.get('content-length') || 0);
-    if (len > MAX_MODEL_BYTES) throw new Error('Model is larger than 12 MB.');
+    if (len > MAX_MODEL_BYTES) throw new Error('Model is larger than 32 MB.');
     const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > MAX_MODEL_BYTES) throw new Error('Model is larger than 12 MB.');
+    if (buf.length > MAX_MODEL_BYTES) throw new Error('Model is larger than 32 MB.');
     if (!isGlb(buf)) throw new Error('The link did not return a .vrm / .glb file (use a direct download link).');
     return buf;
   } finally {
@@ -1296,7 +1416,7 @@ export async function adminSaveBuddyModel(input: {
   let newBuf: Buffer | null = null;
 
   if (input.fileBuffer && input.fileBuffer.length > 0) {
-    if (input.fileBuffer.length > MAX_MODEL_BYTES) throw new Error('Model is larger than 12 MB.');
+    if (input.fileBuffer.length > MAX_MODEL_BYTES) throw new Error('Model is larger than 32 MB.');
     if (!isGlb(input.fileBuffer)) throw new Error('Please upload a .vrm or binary .glb file.');
     newBuf = input.fileBuffer;
     source = 'upload';
@@ -1897,6 +2017,14 @@ const VOICE_PACKS: VoicePack[] = [
     nameRe: /(^|[^a-z])mi(li|o)([^a-z]|$)|(^|[^ァ-ヶー])(ミリ|ミオ)([^ァ-ヶー]|$)/i,
     // Its meshes and materials have no names, but the armature node is "Mio_231".
     glbNodeRe: /^mio([_\s-]|$)/i,
+  },
+  {
+    // School girl "Q" model with 24 multi-animations + tap line (Japanese anime girl voice pack).
+    id: 'new-model-ss-v1',
+    label: 'NEW MODEL SS (25 lines)',
+    url: 'https://www.dropbox.com/scl/fi/dmjqyym54q10w67by0ald/new-model-ss-voices-v1.json?rlkey=dkzq5v6lm0x6cr0fuqfb26spi&dl=1',
+    sha256: 'b5056e7c579d698d79e1f0a28219a32303f5f1f52521d65e38add264a297d88f',
+    nameRe: /new[\s_-]*model[\s_-]*ss/i,
   },
 ];
 

@@ -84,6 +84,16 @@ p, li, blockquote, dd {
   -webkit-hyphens: ${prefs.justify ? 'auto' : 'manual'}; hyphens: ${prefs.justify ? 'auto' : 'manual'};
   hanging-punctuation: allow-end last; widows: 2; orphans: 2;
 }
+:is([dir="rtl"], [dir="ltr"], .p2p-bdi, bdi) { unicode-bidi: isolate !important; }
+[dir="rtl"] { direction: rtl; text-align: right; }
+[dir="rtl"] :is(p, li, blockquote, dd, div) { text-align: right; -webkit-hyphens: manual; hyphens: manual; }
+[dir="rtl"] ol, [dir="rtl"] ul { padding-left: 0; padding-right: 1.5em; }
+p:has(> br) { text-align: start !important; -webkit-hyphens: manual !important; hyphens: manual !important; }
+[dir="rtl"]:has(> br) { text-align: right !important; }
+.p2p-speaker { font-weight: 600; }
+.p2p-tr-line { display: block; text-align: start !important; -webkit-hyphens: manual !important; hyphens: manual !important; }
+[dir="rtl"] .p2p-tr-line { text-align: right !important; }
+.p2p-tr-line + .p2p-tr-line { margin-top: 0.7em !important; }
 [align="left"] { text-align: left; } [align="right"] { text-align: right; }
 [align="center"] { text-align: center; } [align="justify"] { text-align: justify; }
 ${override ? `body *:not(a):not(svg):not(svg *):not(img) { color: inherit !important; background-color: transparent !important; }` : ''}
@@ -92,8 +102,9 @@ ${theme.bold ? 'body, body p, body li, body span, body div, body blockquote { fo
 img, svg, video { max-width: 100%; height: auto; }
 ${theme.dark ? 'img { filter: brightness(0.88) contrast(1.05); }' : ''}
 pre { white-space: pre-wrap !important; }
-.p2p-bilingual-tr { border: 0 !important; padding-left: 0 !important; padding-right: 0 !important; opacity: 1 !important; text-decoration: none !important; }
+.p2p-bilingual-tr { border: 0 !important; padding-left: 0 !important; padding-right: 0 !important; opacity: 1 !important; text-decoration: none !important; margin-top: 0.45em !important; margin-bottom: 1.25em !important; unicode-bidi: isolate !important; }
 .p2p-bilingual-tr:not(span) { text-align: ${prefs.justify ? 'justify' : 'start'}; }
+[dir="rtl"].p2p-bilingual-tr, .p2p-bilingual-tr[dir="rtl"] { text-align: right !important; -webkit-hyphens: manual !important; hyphens: manual !important; }
 span.p2p-bilingual-tr { text-align: start; }
 :is(h1, h2, h3, h4, h5, h6):has(+ .p2p-bilingual-tr) { border-bottom: 0 !important; text-decoration: none !important; box-shadow: none !important; }
 ::selection { background: ${theme.dark ? 'rgba(10,132,255,.45)' : 'rgba(10,132,255,.28)'}; }

@@ -1,4 +1,9 @@
 import JSZip from 'jszip';
+import {
+  formatTranslatedSegmentXhtml,
+  splitReadableLines,
+  stripTagsPreservingBreaks,
+} from '../shared/translationFormat.ts';
 
 // This file is also bundled into the browser (src/lib/epubDeviceWorker.ts parses the book on the
 // user's device), so it must not import Node modules. Minimal POSIX path helpers with exactly the
@@ -243,7 +248,7 @@ export function sanitizeTranslatedInlineHtml(raw: string): string {
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
 
   const ALLOWED_VOID = new Set(['br']);
-  const ALLOWED_PAIRED = new Set(['em', 'strong', 'i', 'b', 'span']);
+  const ALLOWED_PAIRED = new Set(['em', 'strong', 'i', 'b', 'span', 'bdi']);
 
   const tokens: string[] = [];
   const tagRe = /<\/?([a-zA-Z0-9:-]+)(\s[^>]*)?\/?>/g;
@@ -516,7 +521,7 @@ function extractChapterSegments(html: string): { templateHtml: string; segments:
         }
 
         const cleanHtml = stripRubyFurigana(innerHtmlRaw).trim();
-        const plain = stripTags(cleanHtml);
+        const plain = stripTagsPreservingBreaks(cleanHtml);
         const hasMediaOnly = /<(img|svg|image)\b/i.test(innerHtmlRaw) && plain.length < 2;
 
         if (plain.length > 0 && !hasMediaOnly) {
@@ -529,7 +534,7 @@ function extractChapterSegments(html: string): { templateHtml: string; segments:
                 rebuilt.push(part);
                 continue;
               }
-              const partPlain = stripTags(part);
+              const partPlain = stripTagsPreservingBreaks(part);
               if (partPlain.length > 0) {
                 const segIndex = segments.length;
                 segments.push({
@@ -872,7 +877,7 @@ export async function parseEpubBytes(buffer: Uint8Array, maxBytes: number): Prom
     const tocTitle = tocTitles.get(item.zipPath);
     const derivedTitle =
       tocTitle ||
-      headingSeg?.plainText ||
+      (headingSeg?.plainText ? headingSeg.plainText.replace(/\s+/g, ' ').trim() : '') ||
       (titleFromTag && titleFromTag.toLowerCase() !== title.toLowerCase() ? titleFromTag : '') ||
       `Chapter ${chapters.length + 1}`;
 
@@ -946,17 +951,23 @@ function injectDocumentAttributesAndStyle(
   mode: 'bilingual' | 'only',
   sourceDir: 'rtl' | 'ltr' = 'ltr'
 ): string {
-  // Bilingual: only the translation blocks get the target direction. The page itself keeps the
-  // ORIGINAL language and direction (before, the page was marked as the target language, so readers
-  // laid an English original out right-to-left like the Urdu translation).
+  // CRITICAL: Use `unicode-bidi: isolate` (NEVER `plaintext`!). `plaintext` ignores `dir="rtl"` and flips
+  // an entire Urdu/Arabic paragraph left-to-right whenever it begins with a Latin name (`Anonymous:`) or digit.
+  const baseTypoRule =
+    '.p2p-bdi,bdi{unicode-bidi:isolate;}' +
+    '.p2p-speaker{font-weight:600;}' +
+    '.p2p-tr-line{display:block;text-align:inherit;}' +
+    '.p2p-tr-line+.p2p-tr-line{margin-top:0.7em;}' +
+    'body{overflow-wrap:break-word;}';
+
   const trRule =
     dir === 'rtl'
-      ? '.p2p-bilingual-tr { direction: rtl; unicode-bidi: plaintext; text-align: right; line-height: 1.9; }'
-      : '.p2p-bilingual-tr { direction: ltr; unicode-bidi: plaintext; text-align: left; line-height: 1.65; }';
+      ? '.p2p-bilingual-tr{direction:rtl;unicode-bidi:isolate;text-align:right;line-height:1.95;}.p2p-bilingual-tr .p2p-tr-line{text-align:right;}'
+      : '.p2p-bilingual-tr{direction:ltr;unicode-bidi:isolate;text-align:left;line-height:1.7;}.p2p-bilingual-tr .p2p-tr-line{text-align:left;}';
   const onlyRule =
     dir === 'rtl'
-      ? '[dir="rtl"] { direction: rtl; unicode-bidi: plaintext; text-align: right; line-height: 1.9; }'
-      : '';
+      ? '[dir="rtl"]{direction:rtl;unicode-bidi:isolate;text-align:right;line-height:1.95;}[dir="rtl"] .p2p-tr-line{text-align:right;}[dir="rtl"] ol,[dir="rtl"] ul{padding-left:0;padding-right:1.5em;}'
+      : '[dir="ltr"]{direction:ltr;unicode-bidi:isolate;}';
 
   // Latin / Urdu / Devanagari text in a vertical Japanese page is turned on its side: lay the page
   // out horizontally unless the translation is Japanese or Chinese.
@@ -966,12 +977,8 @@ function injectDocumentAttributesAndStyle(
 
   const styleBlock =
     mode === 'bilingual'
-      ? // No border or opacity on the translation: a side line looked like a line drawn on the text in
-        // many readers, and opacity on every paragraph is slow on weak phones. Spacing alone separates them.
-        `<style type="text/css">.p2p-bilingual-tr{margin-top:0.3em;margin-bottom:1em;}span.p2p-bilingual-tr{display:block;margin:0.2em 0 0;}${trRule}${horizontalRule}</style>`
-      : onlyRule || horizontalRule
-        ? `<style type="text/css">${onlyRule}${horizontalRule}</style>`
-        : '';
+      ? `<style type="text/css">${baseTypoRule}.p2p-bilingual-tr{margin-top:0.45em;margin-bottom:1.25em;}span.p2p-bilingual-tr{display:block;margin:0.35em 0 0;}${trRule}${horizontalRule}</style>`
+      : `<style type="text/css">${baseTypoRule}${onlyRule}${horizontalRule}</style>`;
 
   let out = html.replace(/<html\b([^>]*)>/i, (_full, attrs: string) => {
     const raw = String(attrs || '');
@@ -1221,11 +1228,22 @@ export async function exportTranslatedEpub(params: {
       let rendered = chapter.templateHtml;
       for (const seg of chapter.segments) {
         const token = `%%SEG_${seg.index}%%`;
-        const trHtml = seg.translatedHtml ? sanitizeTranslatedInlineHtml(seg.translatedHtml) : '';
+        const sanitizedTr = seg.translatedHtml ? sanitizeTranslatedInlineHtml(seg.translatedHtml) : '';
+        const trHtml = sanitizedTr ? formatTranslatedSegmentXhtml(sanitizedTr, params.targetLanguage) : '';
         let replacement: string;
 
         if (params.mode === 'bilingual') {
-          const origBlock = `${seg.openTag}${seg.sourceHtml}${seg.closeTag}`;
+          let sourceFormatted = seg.sourceHtml;
+          if (!/<(?:a|img|svg|image|table|ul|ol|li)\b/i.test(seg.sourceHtml)) {
+            const origLines = splitReadableLines(stripRubyFurigana(seg.sourceHtml));
+            if (origLines.length > 1) {
+              sourceFormatted = formatTranslatedSegmentXhtml(
+                sanitizeTranslatedInlineHtml(seg.sourceHtml),
+                sourceDir === 'rtl' ? 'Urdu' : 'English'
+              );
+            }
+          }
+          const origBlock = `${seg.openTag}${sourceFormatted}${seg.closeTag}`;
           if (trHtml) {
             const isInlineSeg = seg.tagName === 'span';
             // list items / table cells: a <p> after </li> or </td> would break the list or table
@@ -1236,7 +1254,7 @@ export async function exportTranslatedEpub(params: {
             const trTag = isInlineSeg || isCellLike ? 'span' : 'p';
             const trOpen = `<${trTag} class="p2p-bilingual-tr" lang="${bcp47}" xml:lang="${bcp47}" dir="${dir}">`;
             replacement = isCellLike
-              ? `${seg.openTag}${seg.sourceHtml}<br/>${trOpen}${trHtml}</${trTag}>${seg.closeTag}`
+              ? `${seg.openTag}${sourceFormatted}<br/>${trOpen}${trHtml}</${trTag}>${seg.closeTag}`
               : isInlineSeg
                 ? `${origBlock} ${trOpen}${trHtml}</${trTag}>`
                 : `${origBlock}\n${trOpen}${trHtml}</${trTag}>`;

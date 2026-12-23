@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Send, Star, X } from 'lucide-react';
+import { useBackHandler } from '../hooks/useBackHandler.ts';
 import { LottieSticker } from './LottieSticker.tsx';
 import { PackSticker } from './PackSticker.tsx';
 import {
@@ -16,7 +17,7 @@ import {
  * - StickerRefView: draws a sticker reference (built-in Noto or imported pack).
  * - StickerPreview: Telegram's long-press preview - the sticker big, with Send and
  *   Add to / Remove from Favourites.
- * - useLongPress: one hold detector for touch + mouse (right-click opens it too).
+ * - useStickerPress: one hold detector for touch + mouse (right-click opens it too).
  */
 export function StickerRefView({ sref, size, still = true }: { sref: StickerRef; size: number; still?: boolean }) {
   if (sref.k === 'noto') return <LottieSticker cp={sref.cp} size={size} mode={still ? 'hover' : 'loop'} />;
@@ -47,6 +48,15 @@ export function StickerPreview({
   onSend?: (r: StickerRef) => void;
 }) {
   const fav = useFavState(sref);
+  const backdropDownRef = useRef(false);
+  const openedAtRef = useRef(Date.now());
+  useEffect(() => {
+    openedAtRef.current = Date.now();
+    backdropDownRef.current = false;
+  }, [sref]);
+
+  useBackHandler('sticker-preview', true, onClose);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -60,12 +70,26 @@ export function StickerPreview({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[95] flex items-center justify-center bg-black/45 backdrop-blur-[2px] p-6"
+      className="fixed inset-0 z-[95] flex items-center justify-center bg-black/45 backdrop-blur-[2px] p-6 select-none [-webkit-touch-callout:none] [-webkit-user-select:none]"
       data-sticker-preview="true"
-      onClick={onClose}
+      onPointerDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onTouchStart={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (e.target !== e.currentTarget) return;
+        const fromFreshPress = backdropDownRef.current;
+        const keyboardActivate = e.detail === 0 && Date.now() - openedAtRef.current > 250;
+        backdropDownRef.current = false;
+        if (fromFreshPress || keyboardActivate) onClose();
+      }}
       onContextMenu={(e) => {
+        // Android WebView fires a delayed `contextmenu` right as the long-press timer opens this
+        // overlay under the held finger; swallow it instead of closing the preview immediately.
         e.preventDefault();
-        onClose();
+        e.stopPropagation();
       }}
     >
       <div className="flex flex-col items-center gap-4" onClick={(e) => e.stopPropagation()}>
@@ -115,55 +139,219 @@ export function StickerPreview({
   );
 }
 
+const STICKER_HOLD_MS = 350;
+const STICKER_CANCEL_MIN_MS = 220;
+const STICKER_TOUCH_SLOP_PX = 14;
+const STICKER_MOUSE_SLOP_PX = 10;
+
+interface PressState {
+  t: number;
+  x: number;
+  y: number;
+  startedAt: number;
+  via: 'touch' | 'pointer';
+  touchId?: number;
+  moved: boolean;
+  fired: boolean;
+}
+
 /**
- * Tap = `onTap`, hold 380 ms (touch / pen / mouse) or right-click = `onHold`.
- * Returns props for the cell element.
+ * Tap = `onTap`, hold 350 ms (touch / pen / mouse) or right-click = `onHold`.
+ * Uses Touch Events on touch devices (so Android WebView `:active` scale transforms or native
+ * long-press `touchcancel`/`contextmenu` never drop or insta-close the preview) and Pointer Events
+ * for mouse / pen. Returns props for the cell element.
  */
 export function useStickerPress(onTap: () => void, onHold: () => void) {
-  const ref = React.useRef<{ t: number; x: number; y: number; fired: boolean } | null>(null);
-  const clear = () => {
-    if (ref.current) window.clearTimeout(ref.current.t);
+  const stateRef = useRef<PressState | null>(null);
+  const lastTouchAtRef = useRef(0);
+  const suppressClickUntilRef = useRef(0);
+  const onTapRef = useRef(onTap);
+  const onHoldRef = useRef(onHold);
+  onTapRef.current = onTap;
+  onHoldRef.current = onHold;
+
+  const clearTimer = () => {
+    const st = stateRef.current;
+    if (st && st.t) {
+      window.clearTimeout(st.t);
+      st.t = 0;
+    }
   };
+
+  const resetState = () => {
+    clearTimer();
+    stateRef.current = null;
+  };
+
+  useEffect(() => () => resetState(), []);
+
+  const fireHold = () => {
+    const st = stateRef.current;
+    clearTimer();
+    if (st && (st.fired || st.moved)) return;
+    if (st) st.fired = true;
+    suppressClickUntilRef.current = Date.now() + 800;
+    try {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed) sel.removeAllRanges();
+    } catch {
+      // ignore
+    }
+    try {
+      navigator.vibrate?.(10);
+    } catch {
+      // ignore
+    }
+    onHoldRef.current();
+  };
+
   return {
-    onPointerDown: (e: React.PointerEvent) => {
-      if (e.button !== 0) return;
-      clear();
-      const st = { t: 0, x: e.clientX, y: e.clientY, fired: false };
-      st.t = window.setTimeout(() => {
-        st.fired = true;
-        try {
-          navigator.vibrate?.(10);
-        } catch {
-          // ignore
-        }
-        onHold();
-      }, 380);
-      ref.current = st;
+    onTouchStart: (e: React.TouchEvent) => {
+      lastTouchAtRef.current = Date.now();
+      if (e.touches.length !== 1) {
+        resetState();
+        return;
+      }
+      resetState();
+      const touch = e.touches[0];
+      const st: PressState = {
+        t: 0,
+        x: touch.clientX,
+        y: touch.clientY,
+        startedAt: Date.now(),
+        via: 'touch',
+        touchId: touch.identifier,
+        moved: false,
+        fired: false,
+      };
+      st.t = window.setTimeout(fireHold, STICKER_HOLD_MS);
+      stateRef.current = st;
     },
-    onPointerMove: (e: React.PointerEvent) => {
-      const st = ref.current;
-      if (st && !st.fired && Math.hypot(e.clientX - st.x, e.clientY - st.y) > 10) {
-        clear();
-        ref.current = null;
+    onTouchMove: (e: React.TouchEvent) => {
+      const st = stateRef.current;
+      if (!st || st.via !== 'touch' || st.fired || st.moved) return;
+      if (e.touches.length !== 1) {
+        st.moved = true;
+        clearTimer();
+        return;
+      }
+      let touch = e.touches[0];
+      if (st.touchId !== undefined) {
+        for (let i = 0; i < e.touches.length; i += 1) {
+          if (e.touches[i].identifier === st.touchId) {
+            touch = e.touches[i];
+            break;
+          }
+        }
+      }
+      if (Math.hypot(touch.clientX - st.x, touch.clientY - st.y) > STICKER_TOUCH_SLOP_PX) {
+        st.moved = true;
+        clearTimer();
       }
     },
-    onPointerUp: clear,
-    onPointerCancel: clear,
-    onPointerLeave: clear,
+    onTouchEnd: (e: React.TouchEvent) => {
+      lastTouchAtRef.current = Date.now();
+      const st = stateRef.current;
+      if (!st || st.via !== 'touch') return;
+      clearTimer();
+      if (st.fired) {
+        suppressClickUntilRef.current = Date.now() + 800;
+        if (e.cancelable) e.preventDefault();
+        stateRef.current = null;
+        return;
+      }
+      if (st.moved) {
+        suppressClickUntilRef.current = Date.now() + 400;
+        stateRef.current = null;
+      }
+    },
+    onTouchCancel: () => {
+      lastTouchAtRef.current = Date.now();
+      const st = stateRef.current;
+      if (!st || st.via !== 'touch') return;
+      // Android WebView sends touchcancel when its native long-press gesture claims the touch (~300-400 ms).
+      if (!st.fired && !st.moved && Date.now() - st.startedAt >= STICKER_CANCEL_MIN_MS) {
+        fireHold();
+        stateRef.current = null;
+        return;
+      }
+      if (st.moved || st.fired) suppressClickUntilRef.current = Date.now() + 400;
+      resetState();
+    },
+    onPointerDown: (e: React.PointerEvent) => {
+      if (e.pointerType === 'touch' || Date.now() - lastTouchAtRef.current < 700) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      resetState();
+      const st: PressState = {
+        t: 0,
+        x: e.clientX,
+        y: e.clientY,
+        startedAt: Date.now(),
+        via: 'pointer',
+        moved: false,
+        fired: false,
+      };
+      st.t = window.setTimeout(fireHold, STICKER_HOLD_MS);
+      stateRef.current = st;
+    },
+    onPointerMove: (e: React.PointerEvent) => {
+      const st = stateRef.current;
+      if (!st || st.via !== 'pointer' || st.fired || st.moved) return;
+      if (Math.hypot(e.clientX - st.x, e.clientY - st.y) > STICKER_MOUSE_SLOP_PX) {
+        st.moved = true;
+        clearTimer();
+      }
+    },
+    onPointerUp: () => {
+      const st = stateRef.current;
+      if (!st || st.via !== 'pointer') return;
+      clearTimer();
+      if (st.fired || st.moved) suppressClickUntilRef.current = Date.now() + 500;
+    },
+    onPointerCancel: () => {
+      const st = stateRef.current;
+      if (!st || st.via !== 'pointer') return;
+      if (!st.fired && !st.moved && Date.now() - st.startedAt >= STICKER_CANCEL_MIN_MS) {
+        fireHold();
+        stateRef.current = null;
+        return;
+      }
+      resetState();
+    },
+    onPointerLeave: (e: React.PointerEvent) => {
+      if (e.pointerType !== 'mouse') return;
+      const st = stateRef.current;
+      if (!st || st.via !== 'pointer' || st.fired) return;
+      resetState();
+    },
+    onDragStart: (e: React.DragEvent) => {
+      e.preventDefault();
+    },
     onClick: (e: React.MouseEvent) => {
       e.stopPropagation();
-      const st = ref.current;
-      ref.current = null;
-      if (st?.fired) return;
-      onTap();
+      const st = stateRef.current;
+      const suppressed = Date.now() < suppressClickUntilRef.current || Boolean(st?.fired) || Boolean(st?.moved);
+      resetState();
+      if (suppressed) {
+        e.preventDefault();
+        return;
+      }
+      onTapRef.current();
     },
     onContextMenu: (e: React.MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      clear();
-      if (ref.current?.fired) return;
-      ref.current = null;
-      onHold();
+      const st = stateRef.current;
+      if (Date.now() < suppressClickUntilRef.current || st?.fired) {
+        clearTimer();
+        return;
+      }
+      if (st?.moved) {
+        resetState();
+        return;
+      }
+      fireHold();
+      stateRef.current = null;
     },
   };
 }

@@ -21,6 +21,8 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { LiquidButton } from '../components/LiquidButton.tsx';
 import { GlassAuthBackdrop } from '../components/GlassAuthBackdrop.tsx';
 import { shouldYieldToScroll } from '../lib/perf.ts';
+import { LayoutGroup, motion } from 'motion/react';
+import { IOS_SPRING, TG_EASE } from '../lib/motionPresets.ts';
 
 interface LandingPageProps {
   onNavigate: (
@@ -271,31 +273,50 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
                       </span>
                     </div>
 
-                    <div className="lg-tabs flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-white/[0.06] border border-slate-200/70 dark:border-white/[0.08]">
-                      {(
-                        [
-                          { id: 'chat', label: 'Chat' },
-                          { id: 'call', label: 'Voice' },
-                          { id: 'keys', label: 'Keys' },
-                        ] as { id: HeroPreviewTab; label: string }[]
-                      ).map((tab) => (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          onClick={() => setPreviewTab(tab.id)}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 min-h-[32px] ${
-                            previewTab === tab.id
-                              ? 'lg-tab-on bg-white dark:bg-[#162130] text-slate-900 dark:text-white shadow-2xs'
-                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                          }`}
-                        >
-                          {tab.label}
-                        </button>
-                      ))}
-                    </div>
+                    <LayoutGroup id="hero-preview-tabs">
+                      <div className="lg-tabs flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-white/[0.06] border border-slate-200/70 dark:border-white/[0.08]">
+                        {(
+                          [
+                            { id: 'chat', label: 'Chat' },
+                            { id: 'call', label: 'Voice' },
+                            { id: 'keys', label: 'Keys' },
+                          ] as { id: HeroPreviewTab; label: string }[]
+                        ).map((tab) => {
+                          const active = previewTab === tab.id;
+                          return (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              onClick={() => setPreviewTab(tab.id)}
+                              className={`relative px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 min-h-[32px] active:scale-95 ${
+                                active
+                                  ? 'text-slate-900 dark:text-white'
+                                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                              }`}
+                            >
+                              {active && (
+                                <motion.span
+                                  layoutId="hero-preview-tab-thumb"
+                                  transition={IOS_SPRING}
+                                  className="lg-tab-on absolute inset-0 rounded-lg bg-white dark:bg-[#162130] shadow-2xs"
+                                />
+                              )}
+                              <span className="relative z-10">{tab.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </LayoutGroup>
                   </div>
 
                   {/* Interactive Preview Body */}
+                  <motion.div
+                    key={previewTab}
+                    initial={{ opacity: 1, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.22, ease: TG_EASE }}
+                    className="flex-1 flex flex-col justify-center"
+                  >
                   {previewTab === 'chat' && (
                     <div className="space-y-4 flex-1 flex flex-col justify-center py-1">
                       <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-1">
@@ -377,6 +398,7 @@ export function LandingPage({ onNavigate, onPopToRoot }: LandingPageProps) {
                       </p>
                     </div>
                   )}
+                  </motion.div>
 
                   {/* Bottom Interactive Quick Action */}
                   <div className="pt-4 border-t border-slate-200/80 dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3">

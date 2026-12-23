@@ -67,6 +67,7 @@ import {
 import { fontPlanFor } from '../../lib/books/bookLang.ts';
 import { type SharedHint, isAndroidAppShare, readSharedHint, takeSharedBooks } from '../../lib/books/sharedInbox.ts';
 import { prefetchFonts } from '../../lib/books/bookFonts.ts';
+import { enterImmersiveReading, exitImmersiveReading } from '../../lib/books/immersiveReading.ts';
 import BookReader from './BookReader.tsx';
 import AddToHomeSheet from './AddToHomeSheet.tsx';
 import { StoreDetail, StoreHome, useBookStore } from './BookStoreView.tsx';
@@ -220,6 +221,7 @@ export default function P2PBooks({
             const healed = { ...b, hasFile: true };
             void updateBook(userId, b.hash, { hasFile: true }, { sync: false }).catch(() => undefined);
             void reload();
+            enterImmersiveReading({ userGesture: false });
             setReading({ book: healed, rect });
             return;
           }
@@ -229,6 +231,7 @@ export default function P2PBooks({
         });
         return;
       }
+      enterImmersiveReading({ userGesture: true });
       setReading({ book: b, rect });
     },
     [reload, showToast, userId]
@@ -256,7 +259,10 @@ export default function P2PBooks({
       setImporting(null);
       await reload();
       if (ok > 0 && !openFirst) showToast(ok === 1 ? 'Added to your library' : `${ok} books added`, 'success');
-      if (openFirst && firstBook) setReading({ book: firstBook, rect: null });
+      if (openFirst && firstBook) {
+        enterImmersiveReading({ userGesture: false });
+        setReading({ book: firstBook, rect: null });
+      }
       return firstBook;
     },
     [reload, showToast, userId]
@@ -278,6 +284,7 @@ export default function P2PBooks({
         const hash = lookupOpenedKey(userId, p.key);
         const saved = hash ? await getBook(userId, hash).catch(() => undefined) : undefined;
         if (saved && saved.hasFile && !saved.deletedAt) {
+          enterImmersiveReading({ userGesture: false });
           setReading({ book: saved, rect: null });
           return;
         }
@@ -393,6 +400,7 @@ export default function P2PBooks({
     // Reading starts → BookReader turns reading mode on → the app is offline at once
     // (storeClient aborts every Store request still running).
     setStoreBook(null);
+    enterImmersiveReading({ userGesture: true });
     setReading({ book: b, rect: null });
   }, []);
 
@@ -412,6 +420,7 @@ export default function P2PBooks({
   };
 
   const closeReader = useCallback(() => {
+    exitImmersiveReading();
     setReading(null);
     void reload();
     // The socket reconnects instantly on close; push the new position right after.

@@ -42,6 +42,13 @@ import { openWithRenderer } from '../../lib/books/continuousScroller.ts';
 import { bookOtherLanguages, detectBookLanguage, detectDocLanguage, fontPlanFor } from '../../lib/books/bookLang.ts';
 import { applyFontPlan, preloadFontPlan } from '../../lib/books/bookFonts.ts';
 import { enterReadingMode, exitReadingMode } from '../../lib/books/readingMode.ts';
+import {
+  applyReadingSystemBarColor,
+  enterImmersiveReading,
+  exitImmersiveReading,
+  retryImmersiveOnGesture,
+  syncImmersiveOnResume,
+} from '../../lib/books/immersiveReading.ts';
 import { useBackHandler } from '../../hooks/useBackHandler.ts';
 import {
   type Seg,
@@ -243,6 +250,10 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
     applyPrefs();
   }, [prefs, appDark, applyPrefs]);
 
+  useEffect(() => {
+    applyReadingSystemBarColor(theme.bg);
+  }, [theme.bg]);
+
   const changePrefs = (patch: Partial<ReaderPrefs>) => {
     setPrefs((cur) => {
       const next = { ...cur, ...patch, updatedAt: Date.now() };
@@ -384,6 +395,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   const fixedRef = useRef(false);
 
   const handleTap = useCallback((x: number) => {
+    retryImmersiveOnGesture();
     if (Date.now() - annotationHitRef.current < 400) return;
     if (panelRef.current) {
       setPanel(null);
@@ -542,6 +554,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   const close = useCallback(async () => {
     if (closingRef.current) return;
     closingRef.current = true;
+    exitImmersiveReading();
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     await persist();
     onClose();
@@ -553,6 +566,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   useEffect(() => {
     let cancelled = false;
     const host = hostRef.current;
+    enterImmersiveReading({ userGesture: false });
 
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
@@ -584,9 +598,10 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
     };
 
     const selTimers = new WeakMap<Document, number>();
+    const docScrollingUntil = new WeakMap<Document, number>();
     const touchSelectCleanups: Array<() => void> = [];
     const checkSelection = (doc: Document) => {
-      if (ownSel) return; // R50: iOS uses our own selection (touchSelect.ts)
+      if (ownSel) return; // R50: iOS/Android WebView uses our own selection (touchSelect.ts)
       const prev = selTimers.get(doc);
       if (prev) window.clearTimeout(prev);
       selTimers.set(
@@ -600,6 +615,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
             }
             return;
           }
+          if (Date.now() < (docScrollingUntil.get(doc) ?? 0)) return;
           const range = s.getRangeAt(0);
           const text = range.toString().trim();
           if (!text) return;
@@ -754,6 +770,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
             void openPicture(doc, pic);
           });
           doc.addEventListener('click', (ev: MouseEvent) => {
+            retryImmersiveOnGesture();
             if (ev.defaultPrevented) return; // links
             const pic = pictureAt(ev.target);
             const s = doc.getSelection();
@@ -790,6 +807,9 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
             }
             window.setTimeout(() => handleTap(x), 0);
           });
+          const markScrolling = () => docScrollingUntil.set(doc, Date.now() + 450);
+          doc.addEventListener('scroll', markScrolling, { capture: true, passive: true });
+          doc.addEventListener('touchmove', markScrolling, { capture: true, passive: true });
           doc.addEventListener('keydown', onKey);
           doc.addEventListener('wheel', onWheel, { passive: true });
           doc.addEventListener('selectionchange', () => checkSelection(doc));
@@ -909,6 +929,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
         void persist();
       } else {
         readStartRef.current = Date.now();
+        if (!closingRef.current) syncImmersiveOnResume();
       }
     };
     document.addEventListener('visibilitychange', onVis);
@@ -942,6 +963,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
         // ignore
       }
       viewRef.current = null;
+      exitImmersiveReading();
       exitReadingMode();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1271,7 +1293,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
             <p className="text-[14px] mb-5" style={{ color: 'var(--pb-fg-2)' }}>
               {errorMsg}
             </p>
-            <button type="button" onClick={onClose} className="pb-press pb-pill h-11 px-6 bg-[#0a84ff] text-white font-semibold">
+            <button type="button" onClick={() => void close()} className="pb-press pb-pill h-11 px-6 bg-[#0a84ff] text-white font-semibold">
               Back to Library
             </button>
           </div>

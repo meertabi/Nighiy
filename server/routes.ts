@@ -174,6 +174,8 @@ import {
   adminAddBuddyVoice,
   adminDeleteBuddyVoice,
   adminAddBuiltinVoicePack,
+  syncUserBuddyFromCloud,
+  syncRedeemCodeFromCloud,
 } from './buddyModels.ts';
 import { isUserOnline, onlineUserIds, sendToUser } from './ws.ts';
 import {
@@ -247,7 +249,7 @@ const uploadExclusiveMemory = multer({
 
 const uploadBuddyModelMemory = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 12 * 1024 * 1024 },
+  limits: { fileSize: 32 * 1024 * 1024 },
 });
 
 const uploadMemory = multer({
@@ -989,6 +991,7 @@ export function createApiRouter(): express.Router {
   // P2P Buddy models: Nezuko is the free default; extra models unlock with admin redeem codes.
   router.get('/buddy/models/me', requireAuth, async (req: AuthedRequest, res) => {
     await ensureBuddyHydrated();
+    await syncUserBuddyFromCloud(req.userId!);
     res.setHeader('Cache-Control', 'no-store');
     res.json(getUserBuddyState(req.userId!));
   });
@@ -1001,7 +1004,12 @@ export function createApiRouter(): express.Router {
       try {
         await ensureBuddyHydrated();
         const { code } = (req.body || {}) as { code?: unknown };
-        const out = redeemBuddyCode(req.userId!, typeof code === 'string' ? code : '');
+        const rawCode = typeof code === 'string' ? code : '';
+        await Promise.all([
+          syncUserBuddyFromCloud(req.userId!),
+          syncRedeemCodeFromCloud(rawCode, req.userId!),
+        ]);
+        const out = redeemBuddyCode(req.userId!, rawCode);
         await flushBuddyCloudWrites(); // keep the unlock in Cloud SQL (survives republish)
         res.json(out);
       } catch (err) {
@@ -1013,6 +1021,7 @@ export function createApiRouter(): express.Router {
   router.post('/buddy/models/select', requireAuth, async (req: AuthedRequest, res) => {
     try {
       await ensureBuddyHydrated();
+      await syncUserBuddyFromCloud(req.userId!);
       const { modelId } = (req.body || {}) as { modelId?: unknown };
       const out = selectUserBuddyModel(req.userId!, typeof modelId === 'string' ? modelId : '');
       await flushBuddyCloudWrites();

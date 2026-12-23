@@ -461,6 +461,7 @@ interface ScriptCount {
   family: string;
   share: number;
   letters: number;
+  counts: Map<string, number>;
 }
 
 function countScripts(text: string, limit = 4000): ScriptCount {
@@ -485,7 +486,7 @@ function countScripts(text: string, limit = 4000): ScriptCount {
       topN = c;
     }
   }
-  return { top: first.get(family) || null, family, share: letters ? topN / letters : 0, letters };
+  return { top: first.get(family) || null, family, share: letters ? topN / letters : 0, letters, counts };
 }
 
 /** Letters per script family in a text (for the quick "is this page mixed?" check). */
@@ -562,8 +563,14 @@ export function tagBlockLanguages(doc: Document, docLang: string): string[] {
   if (!blocks.length) return done([]);
 
   // Language of each script family on this page, decided from all its paragraphs together.
-  // A language mark (lang="…") on a paragraph is trusted when it matches the paragraph's script.
-  const trusted = (b: Block) => b.explicit && b.sc.share >= 0.6 && familyOfLang(b.explicit) === b.sc.family;
+  // A language mark (lang="…") on a paragraph is trusted when its script is genuinely present
+  // (so short RTL lines with Latin character names like "Anonymous: ہاں" stay RTL + Nastaliq).
+  const trusted = (b: Block) => {
+    if (!b.explicit) return false;
+    const expFam = familyOfLang(b.explicit);
+    const expCount = b.sc.counts.get(expFam) || 0;
+    return (b.sc.share >= 0.6 && expFam === b.sc.family) || expCount >= 2;
+  };
   const famText = new Map<string, string>();
   const famMarked = new Set<string>();
   for (const b of blocks) {
@@ -596,6 +603,7 @@ export function tagBlockLanguages(doc: Document, docLang: string): string[] {
     let lang = '';
     if (trusted(b)) lang = b.explicit;
     else if (b.sc.share >= 0.6) lang = famLang.get(b.sc.family) || '';
+    else if ((b.sc.counts.get('arabic') || 0) >= 3 && b.sc.family === 'latin') lang = famLang.get('arabic') || '';
     if (!lang) continue;
     const el = b.el;
     if (lang === pageLang || (!pageLang && lang === 'en')) {

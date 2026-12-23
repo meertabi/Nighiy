@@ -54,8 +54,9 @@ function StickerCell({
     <button
       type="button"
       aria-label={label}
+      draggable={false}
       {...press}
-      className="aspect-square rounded-xl hover:bg-black/[0.05] dark:hover:bg-white/[0.07] flex items-center justify-center transition-transform active:scale-90 select-none [-webkit-touch-callout:none]"
+      className="aspect-square rounded-xl hover:bg-black/[0.05] dark:hover:bg-white/[0.07] flex items-center justify-center transition-transform active:scale-90 select-none [-webkit-touch-callout:none] [-webkit-user-select:none] [-webkit-user-drag:none]"
     >
       <StickerRefView sref={sref} size={60} />
     </button>

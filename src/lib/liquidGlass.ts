@@ -91,11 +91,53 @@ export function setLiquidGlassPref(pref: LiquidGlassPref): void {
 }
 
 let initialized = false;
+let specularBound = false;
+
+function bindSpecularTracker(): void {
+  if (specularBound || typeof window === 'undefined') return;
+  if (!window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) return;
+  specularBound = true;
+  let rafId = 0;
+  let lastX = 0;
+  let lastY = 0;
+  let lastTarget: HTMLElement | null = null;
+  const SELECTOR = '.lg-card, .lg-tile, .lg-strip, .lg-pill-btn';
+
+  const flush = () => {
+    rafId = 0;
+    const root = document.documentElement;
+    if (!root.classList.contains('lg-on') || root.classList.contains('perf-lite')) return;
+    const el = lastTarget;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    const mx = Math.max(0, Math.min(100, ((lastX - r.left) / r.width) * 100));
+    const my = Math.max(0, Math.min(100, ((lastY - r.top) / r.height) * 100));
+    el.style.setProperty('--lg-mx', `${mx.toFixed(1)}%`);
+    el.style.setProperty('--lg-my', `${my.toFixed(1)}%`);
+  };
+
+  window.addEventListener(
+    'pointermove',
+    (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse') return;
+      const target = (e.target as HTMLElement | null)?.closest?.(SELECTOR) as HTMLElement | null;
+      if (!target) return;
+      lastTarget = target;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      if (!rafId) rafId = window.requestAnimationFrame(flush);
+    },
+    { passive: true }
+  );
+}
+
 /** Call once at startup (main.tsx), before the first render, to avoid a style flash. */
 export function initLiquidGlass(): void {
   if (initialized || typeof window === 'undefined') return;
   initialized = true;
   applyLiquidGlass();
+  bindSpecularTracker();
   try {
     window.matchMedia?.('(prefers-reduced-motion: reduce)').addEventListener?.('change', () => applyLiquidGlass());
   } catch {

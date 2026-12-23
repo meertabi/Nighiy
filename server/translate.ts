@@ -6,6 +6,7 @@ import multer from 'multer';
 import { GoogleGenAI } from '@google/genai';
 import { DATA_DIR, db } from './db.ts';
 import { jobFetch, jobSleep, raceJobAbort, runWithJobSignal, currentJobSignal } from './jobSignal.ts';
+import { stripTagsPreservingBreaks } from '../shared/translationFormat.ts';
 import {
   appendSetCookie,
   hashSecretSha256,
@@ -3139,10 +3140,7 @@ async function runJsonBatchTranslation(params: {
 
   const makeItemForPtr = (ptr: SegPointer) => {
     const seg = checkpoint.chapters[ptr.chIdx].segments[ptr.segIdx];
-    const sourceText = stripRubyFurigana(seg.plainText || seg.sourceHtml)
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const sourceText = stripTagsPreservingBreaks(stripRubyFurigana(seg.plainText || seg.sourceHtml));
     return {
       ptr,
       seg,

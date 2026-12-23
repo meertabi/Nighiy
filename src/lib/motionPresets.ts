@@ -19,18 +19,32 @@ export const TG_EASE_IN: [number, number, number, number] = [0.4, 0, 1, 1];
 export const TG_PUSH_DURATION_MS = 320;
 export const TG_POP_DURATION_MS = 260;
 
+/** Crisp iOS-style spring for sliding glass thumbs, lenses, and segmented controls. */
+export const IOS_SPRING = {
+  type: 'spring' as const,
+  stiffness: 460,
+  damping: 33,
+  mass: 0.74,
+};
+
 /** Full-screen page pushed in from the right (e.g. Contact info). */
 export const pushFromRight: Preset = {
   initial: { transform: 'translate3d(100%, 0, 0)' },
-  animate: { transform: 'translate3d(0%, 0, 0)', transition: { duration: 0.32, ease: TG_EASE } },
+  animate: {
+    transform: 'translate3d(0%, 0, 0)',
+    transition: { type: 'spring', stiffness: 390, damping: 38, mass: 0.88 },
+  },
   exit: { transform: 'translate3d(100%, 0, 0)', transition: { duration: 0.24, ease: TG_EASE_IN } },
 };
 
-/** Bottom sheet sliding up (e.g. Settings, New chat, More). */
+/** Bottom sheet sliding up (e.g. Settings, New chat, More, Buddy Models). */
 export const sheetFromBottom: Preset = {
   initial: { transform: 'translate3d(0, 100%, 0)' },
-  animate: { transform: 'translate3d(0, 0%, 0)', transition: { duration: 0.32, ease: TG_EASE } },
-  exit: { transform: 'translate3d(0, 100%, 0)', transition: { duration: 0.2, ease: TG_EASE_IN } },
+  animate: {
+    transform: 'translate3d(0, 0%, 0)',
+    transition: { type: 'spring', stiffness: 410, damping: 36, mass: 0.84 },
+  },
+  exit: { transform: 'translate3d(0, 100%, 0)', transition: { duration: 0.22, ease: TG_EASE_IN } },
 };
 
 /**
@@ -50,12 +64,12 @@ export function scrimFade(alpha: number = 0.55): Preset {
   };
 }
 
-/** In-place view switch (tabs, sub-views): instant swap + subtle Telegram slide, never a cross-fade. */
+/** In-place view switch (tabs, sub-views): instant swap + subtle iOS glide, never a cross-fade. */
 export function viewSwap(direction: number = 1): Preset {
   const dir = direction < 0 ? -1 : 1;
   return {
     initial: { opacity: 1, x: 14 * dir },
-    animate: { opacity: 1, x: 0, transition: { duration: 0.2, ease: TG_EASE } },
+    animate: { opacity: 1, x: 0, transition: { duration: 0.22, ease: TG_EASE } },
     exit: { opacity: 0, transition: { duration: 0 } },
   };
 }

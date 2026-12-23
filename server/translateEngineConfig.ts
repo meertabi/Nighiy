@@ -119,7 +119,7 @@ export function getDefaultTranslationPrompt(tier: ConfigurableEngine | string): 
       '   the grammar agree. Female characters must never get masculine forms, and vice versa.',
       '5. Register: teenage dialogue is casual and spoken, not formal or literary. Polite forms only where',
       '   the original is polite. Keep each character\'s speech style consistent: German du/Sie, French tu/vous, Urdu/Hindi tum/aap.',
-      '6. Keep every number, name, URL, quote, and nuance faithfully. No translator notes or commentary.',
+      '6. Keep every number, name, URL, quote, and nuance faithfully. Always preserve line breaks (\\n or <br/>) between speakers, script/chat lines, verses, and list items — keep each "Speaker: dialogue" turn on its own line rather than merging speakers into one block. No translator notes or commentary.',
       '7. Language-specific style:',
       '   Urdu: modern Pakistani Urdu with everyday English words written in Urdu script (see URDU HOUSE STYLE), full stop "۔".',
       '   Hindi: everyday Devanagari Hindi, not overly Sanskritised.',
@@ -151,7 +151,7 @@ export function getDefaultGlossaryPrompt(tier: ConfigurableEngine | string): str
 export function getLockedFormatPreview(tier: ConfigurableEngine | string): string {
   if (tier === 'poop' || tier === 'nova' || tier.startsWith('custom_')) {
     return [
-      '8. Output ONLY the requested JSON object: {"t":[{"id":"...","text":"..."}]}.',
+      '8. Preserve any line breaks (\\n) inside paragraphs (for dialogue speakers, verses, or multi-line items) and keep each "Speaker: text" turn on its own line. Output ONLY the requested JSON object: {"t":[{"id":"...","text":"..."}]}.',
       '',
       'GLOSSARY (source → {{targetLanguage}}; (f)=female, (m)=male):',
       '{{glossary}}',
@@ -162,6 +162,7 @@ export function getLockedFormatPreview(tier: ConfigurableEngine | string): strin
     'FORMATTING RULES:',
     '- Each input paragraph is wrapped as [[N]]...[[/N]].',
     '- Output EVERY paragraph strictly in the same format [[N]]translated text[[/N]], preserving the exact index numbers.',
+    '- Preserve line breaks (<br/> or \\n) between dialogue turns, verses, and list lines; keep each "Speaker: text" turn on its own line instead of merging speakers together.',
     '- Preserve subtle inline emphasis tags (<em>, <strong>, <i>, <b>) naturally where present in the source. Do NOT add markdown, headings, notes, or explanations outside [[N]]...[[/N]] blocks.',
     '- Keep character names, honorifics, and terms strictly consistent with the Book Context & Glossary.',
   ].join('\n\n');

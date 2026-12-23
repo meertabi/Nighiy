@@ -238,17 +238,19 @@ export interface TouchSelectHooks {
 }
 
 const HOLD_MS = 450;
-const SLOP = 10;
+const ANDROID_HOLD_MS = 480;
+const SLOP = 9;
 
 export function attachTouchSelect(doc: Document, hooks: TouchSelectHooks): () => void {
   const androidWv = isAndroidWebView();
-  const holdMs = androidWv ? 380 : HOLD_MS;
+  const holdMs = androidWv ? ANDROID_HOLD_MS : HOLD_MS;
   let timer = 0;
-  let startTime = 0;
   let startX = 0;
   let startY = 0;
   let target: EventTarget | null = null;
   let active = false;
+  let moved = false;
+  let lastScrollAt = 0;
   let anchor: Seg | null = null;
   let focus: Seg | null = null;
   let swallowUntil = 0;
@@ -264,12 +266,15 @@ export function attachTouchSelect(doc: Document, hooks: TouchSelectHooks): () =>
   const reset = () => {
     cancel();
     active = false;
+    moved = false;
     anchor = null;
     focus = null;
   };
 
   const triggerHold = (finalizeNow: boolean) => {
     timer = 0;
+    if (moved) return;
+    if (Date.now() - lastScrollAt < 180) return;
     const pic = pictureAt(target);
     if (pic) {
       swallowUntil = Date.now() + 700;
@@ -295,27 +300,49 @@ export function attachTouchSelect(doc: Document, hooks: TouchSelectHooks): () =>
     }
   };
 
+  const onScrollLike = () => {
+    lastScrollAt = Date.now();
+    if (!active) {
+      moved = true;
+      cancel();
+    }
+  };
+
   const onStart = (e: TouchEvent) => {
     cancel();
     active = false;
+    moved = false;
     swallowUntil = 0; // a new touch: the long-press's own click (if any) has already come
     if (hooks.hasSelection()) clearOnClickUntil = Date.now() + 900;
-    if (e.touches.length !== 1) return;
+    if (e.touches.length !== 1) {
+      moved = true;
+      return;
+    }
     const t = e.touches[0];
-    startTime = Date.now();
     startX = t.clientX;
     startY = t.clientY;
     target = e.target;
-    timer = window.setTimeout(() => triggerHold(false), holdMs);
+    const delay = Date.now() - lastScrollAt < 220 ? holdMs + 140 : holdMs;
+    timer = window.setTimeout(() => triggerHold(false), delay);
   };
 
   const onMove = (e: TouchEvent) => {
-    const t = e.touches[0];
-    if (!t) return;
     if (!active) {
-      if (timer && (Math.abs(t.clientX - startX) > SLOP || Math.abs(t.clientY - startY) > SLOP)) cancel();
+      if (e.touches.length !== 1) {
+        moved = true;
+        cancel();
+        return;
+      }
+      const t = e.touches[0];
+      if (!t) return;
+      if (Math.abs(t.clientX - startX) > SLOP || Math.abs(t.clientY - startY) > SLOP) {
+        moved = true;
+        cancel();
+      }
       return;
     }
+    const t = e.touches[0];
+    if (!t) return;
     // finger still down after the long-press: grow the selection, and don't turn / scroll the page
     e.preventDefault();
     e.stopPropagation();
@@ -330,6 +357,7 @@ export function attachTouchSelect(doc: Document, hooks: TouchSelectHooks): () =>
 
   const onEnd = (e: TouchEvent) => {
     cancel();
+    moved = false;
     if (!active) return;
     active = false;
     // (touchend still reaches foliate so the page snaps back if the finger drifted during the hold)
@@ -357,27 +385,49 @@ export function attachTouchSelect(doc: Document, hooks: TouchSelectHooks): () =>
   };
 
   const onCancel = () => {
-    // Android WebView often intercepts a long-press with touchcancel right around 300–450ms.
-    if (androidWv) {
-      if (active && anchor && focus) {
-        active = false;
-        cancel();
-        swallowUntil = Date.now() + 600;
-        const first = compareSeg(anchor, focus) <= 0 ? anchor : focus;
-        const last = first === anchor ? focus : anchor;
-        hooks.onSelect(doc, segRange(doc, first, last), first, last, true);
-        return;
-      }
-      if (timer && !active && Date.now() - startTime >= 300) {
-        triggerHold(true);
-        return;
-      }
+    // Only finalize if the user ALREADY entered active selection drag before Android WebView cancelled touch.
+    // Never treat a !active touchcancel (which WebView fires whenever scrolling/swiping takes over) as a hold!
+    if (androidWv && active && anchor && focus) {
+      active = false;
+      cancel();
+      swallowUntil = Date.now() + 600;
+      const first = compareSeg(anchor, focus) <= 0 ? anchor : focus;
+      const last = first === anchor ? focus : anchor;
+      hooks.onSelect(doc, segRange(doc, first, last), first, last, true);
+      return;
     }
     reset();
   };
 
   const onMenu = (e: Event) => e.preventDefault();
 
+  // Walk outside the chapter iframe into ContinuousScroller's shadow DOM #container / foliate-view
+  // so native container scrolling immediately cancels any pending hold timer.
+  const scrollTargets: EventTarget[] = [doc];
+  if (doc.defaultView) scrollTargets.push(doc.defaultView);
+  scrollTargets.push(window);
+  try {
+    const frame = doc.defaultView?.frameElement as Node | null;
+    let cur: Node | null = frame?.parentNode || null;
+    let guard = 0;
+    while (cur && guard++ < 12) {
+      if (cur instanceof Element) scrollTargets.push(cur);
+      const next: Node | null = cur.parentNode;
+      if (next) {
+        cur = next;
+      } else {
+        const host = (cur as ShadowRoot).host;
+        cur = host || null;
+      }
+    }
+  } catch {
+    // cross-origin or detached iframe
+  }
+
+  for (const st of scrollTargets) {
+    st.addEventListener('scroll', onScrollLike, { capture: true, passive: true });
+  }
+  doc.addEventListener('wheel', onScrollLike, { capture: true, passive: true });
   doc.addEventListener('touchstart', onStart, { capture: true, passive: true });
   doc.addEventListener('touchmove', onMove, { capture: true, passive: false });
   doc.addEventListener('touchend', onEnd, { capture: true });
@@ -386,6 +436,10 @@ export function attachTouchSelect(doc: Document, hooks: TouchSelectHooks): () =>
   doc.addEventListener('contextmenu', onMenu, { capture: true });
   return () => {
     reset();
+    for (const st of scrollTargets) {
+      st.removeEventListener('scroll', onScrollLike, { capture: true });
+    }
+    doc.removeEventListener('wheel', onScrollLike, { capture: true });
     doc.removeEventListener('touchstart', onStart, { capture: true });
     doc.removeEventListener('touchmove', onMove, { capture: true });
     doc.removeEventListener('touchend', onEnd, { capture: true });

@@ -114,7 +114,16 @@ export type NativeBooksShortcutResult = 'added' | 'requested' | 'exists' | 'unsu
 declare global {
   interface Window {
     /** Set by the Android / Windows app in its own P2P Books window. */
-    P2PBooksShell?: { platform?: string; exit?: () => void };
+    P2PBooksShell?: {
+      platform?: string;
+      exit?: () => void;
+      setImmersiveMode?: (enabled: boolean) => void;
+      setReadingImmersive?: (enabled: boolean) => void;
+      setImmersive?: (enabled: boolean) => void;
+      setSystemBarsHidden?: (hidden: boolean) => void;
+      setNavigationBarHidden?: (hidden: boolean) => void;
+      setFullscreen?: (enabled: boolean) => void;
+    };
     /** Windows app 2.0.3+: adds P2P Books to the desktop and Start menu. */
     p2pDesktopAddBooksShortcut?: () => Promise<string>;
   }

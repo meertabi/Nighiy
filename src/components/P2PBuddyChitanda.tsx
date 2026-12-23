@@ -285,6 +285,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   const [retryTick, setRetryTick] = useState(0);
   const autoRetryCountRef = useRef(0);
   const mateRetryCountRef = useRef(0);
+  const mateRetryTimerRef = useRef(0);
   const webglDisabledRef = useRef(false);
   const prevSelectedUrlRef = useRef(selectedModelUrl);
   useEffect(() => {
@@ -292,11 +293,24 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       prevSelectedUrlRef.current = selectedModelUrl;
       autoRetryCountRef.current = 0;
       mateRetryCountRef.current = 0;
+      if (mateRetryTimerRef.current) {
+        window.clearTimeout(mateRetryTimerRef.current);
+        mateRetryTimerRef.current = 0;
+      }
       setFailedUrls([]);
       setLegacyModelUrl(null);
       setGlbStatus('loading');
     }
   }, [selectedModelUrl]);
+  useEffect(
+    () => () => {
+      if (mateRetryTimerRef.current) {
+        window.clearTimeout(mateRetryTimerRef.current);
+        mateRetryTimerRef.current = 0;
+      }
+    },
+    []
+  );
   const fallbackModel = useMemo(() => {
     if (!failedUrls.includes(selectedModelUrl)) return null;
     if (selectedModelUrl !== DEFAULT_BUDDY_MODEL_URL && !failedUrls.includes(DEFAULT_BUDDY_MODEL_URL)) {
@@ -349,6 +363,10 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
 
   const recoverModelNow = useCallback((resetAutoCount = false) => {
     if (webglDisabledRef.current) return;
+    if (mateRetryTimerRef.current) {
+      window.clearTimeout(mateRetryTimerRef.current);
+      mateRetryTimerRef.current = 0;
+    }
     if (resetAutoCount) autoRetryCountRef.current = 0;
     mateRetryCountRef.current = 0;
     setFailedUrls([]);
@@ -359,6 +377,10 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   }, []);
 
   const handleModelFailure = useCallback(() => {
+    if (mateRetryTimerRef.current) {
+      window.clearTimeout(mateRetryTimerRef.current);
+      mateRetryTimerRef.current = 0;
+    }
     mateRetryCountRef.current = 0;
     const nextFailed = failedUrls.includes(activeModelUrl) ? failedUrls : [...failedUrls, activeModelUrl];
     const hasAlt =
@@ -384,12 +406,16 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         setLegacyModelUrl(activeModelUrl);
         return;
       }
-      // Transient WebGL context loss or parse/network glitch: retry MateBuddy3D cleanly before giving up on the selected model.
+      // Transient WebGL context loss or parse/network glitch: give WebView 300ms to release the old context before retrying once.
       if (mateRetryCountRef.current < 1) {
         mateRetryCountRef.current += 1;
         setLegacyModelUrl(null);
         setGlbStatus('loading');
-        setRetryTick((n) => n + 1);
+        if (mateRetryTimerRef.current) window.clearTimeout(mateRetryTimerRef.current);
+        mateRetryTimerRef.current = window.setTimeout(() => {
+          mateRetryTimerRef.current = 0;
+          setRetryTick((n) => n + 1);
+        }, 300);
         return;
       }
       mateRetryCountRef.current = 0;
@@ -400,12 +426,37 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
 
   const isUsingFallbackModel = activeModelUrl !== selectedModelUrl;
 
+  // Explicit user re-selection retry (from BuddyModelsSheet) even when the same model previously failed.
+  useEffect(() => {
+    if (!isMounted) return;
+    const onManualRetry = () => {
+      webglDisabledRef.current = false;
+      recoverModelNow(true);
+    };
+    window.addEventListener('p2p:buddy-model-retry', onManualRetry);
+    return () => window.removeEventListener('p2p:buddy-model-retry', onManualRetry);
+  }, [isMounted, recoverModelNow]);
+
   useEffect(() => {
     if (!isMounted || webglDisabledRef.current) return;
-    const isDegraded = glbStatus === 'error' || hasFailedAllCandidates || isUsingFallbackModel;
-    if (!isDegraded) return;
+    const hardError = glbStatus === 'error' || hasFailedAllCandidates;
+    if (!hardError && !isUsingFallbackModel) return;
 
-    const retryDelays = isUsingFallbackModel ? [8000, 20000, 45000] : [4000, 12000, 30000];
+    const handleOnlineRecover = () => {
+      if (document.visibilityState === 'visible') {
+        recoverModelNow(true);
+      }
+    };
+    // When fallback Nezuko is already rendering cleanly, do NOT run periodic timers or
+    // visibility/foreground listeners that hide her (opacity-0) and cause vanish/reappear flicker.
+    if (!hardError && isUsingFallbackModel) {
+      window.addEventListener('online', handleOnlineRecover);
+      return () => {
+        window.removeEventListener('online', handleOnlineRecover);
+      };
+    }
+
+    const retryDelays = [4000, 12000, 30000];
     const delay = retryDelays[autoRetryCountRef.current];
     let timer = 0;
     if (delay !== undefined) {
@@ -414,25 +465,20 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
         recoverModelNow(false);
       }, delay);
     }
-    const handleWakeRecover = () => {
-      if (document.visibilityState === 'visible') {
-        recoverModelNow(true);
-      }
-    };
     const handleNativeRecover = (evt: Event) => {
       const detail = (evt as CustomEvent<{ type?: string; action?: string; event?: string } | string>).detail;
       const evType = typeof detail === 'string' ? detail : detail?.type ?? detail?.action ?? detail?.event;
       if (evType === 'foreground' || evType === 'ready') recoverModelNow(true);
     };
-    window.addEventListener('online', handleWakeRecover);
-    window.addEventListener('pageshow', handleWakeRecover);
-    document.addEventListener('visibilitychange', handleWakeRecover);
+    window.addEventListener('online', handleOnlineRecover);
+    window.addEventListener('pageshow', handleOnlineRecover);
+    document.addEventListener('visibilitychange', handleOnlineRecover);
     window.addEventListener('p2p:native', handleNativeRecover);
     return () => {
       if (timer) window.clearTimeout(timer);
-      window.removeEventListener('online', handleWakeRecover);
-      window.removeEventListener('pageshow', handleWakeRecover);
-      document.removeEventListener('visibilitychange', handleWakeRecover);
+      window.removeEventListener('online', handleOnlineRecover);
+      window.removeEventListener('pageshow', handleOnlineRecover);
+      document.removeEventListener('visibilitychange', handleOnlineRecover);
       window.removeEventListener('p2p:native', handleNativeRecover);
     };
   }, [glbStatus, hasFailedAllCandidates, isMounted, isUsingFallbackModel, recoverModelNow]);
