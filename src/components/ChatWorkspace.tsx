@@ -120,6 +120,18 @@ import {
   savePlaintext,
 } from '../lib/plaintextStore.ts';
 import { getCachedTranslation, translateMessage } from '../lib/messageTranslate.ts';
+import {
+  DEFAULT_TRANSLATION_SETTINGS,
+  detectMessageLanguageCached,
+  fetchChatTranslate,
+  fetchTranslationSettings,
+  readCachedChatTranslate,
+  readCachedTranslationSettings,
+  saveChatTranslate,
+  subscribeTranslationSettings,
+  type TranslationSettings,
+} from '../lib/translationPrefs.ts';
+import { getLanguageByCode } from '../../shared/languages.ts';
 import { searchLocalMessages } from '../lib/searchIndex.ts';
 import {
   ensureWebPushSubscribed,
@@ -263,6 +275,7 @@ import {
 import { dispatchBuddyEmotion, type BuddyEmotion } from '../types/buddy.ts';
 import { fetchBuddyModels } from '../lib/buddyModels.ts';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
+import { useRegisterBottomInset } from '../context/LayoutInsetsContext.tsx';
 import {
   GROUP_KEYS_EVENT,
   getGroupInfo,
@@ -582,9 +595,14 @@ export function ChatWorkspace({
   const [cacheVersion, setCacheVersion] = useState(0);
   const [openingSavedChat, setOpeningSavedChat] = useState(false);
   const [translatedMap, setTranslatedMap] = useState<
-    Map<string, { text: string; detected: string; showOriginal?: boolean }>
+    Map<string, { text: string; detected: string; to?: string; showOriginal?: boolean; error?: boolean }>
   >(() => new Map());
   const [translatingIds, setTranslatingIds] = useState<Set<string>>(() => new Set());
+  const [translationSettings, setTranslationSettings] = useState<TranslationSettings>(() =>
+    readCachedTranslationSettings(user?.id)
+  );
+  const [chatTranslateEnabled, setChatTranslateEnabled] = useState(false);
+  const autoTranslatedIdsRef = useRef<Set<string>>(new Set());
   const [localGlobalHits, setLocalGlobalHits] = useState<
     {
       conversationId: string;
@@ -752,6 +770,13 @@ export function ChatWorkspace({
     setConfirmState((s) => ({ ...s, open: false }))
   );
   useBackHandler('cw-sale-calculator', saleCalculatorOpen, () => setSaleCalculatorOpen(false));
+  useBackHandler('cw-export-modal', exportModalOpen, () => {
+    if (!exportingChat) setExportModalOpen(false);
+  });
+  const bottomNavBarRef = useRef<HTMLDivElement | null>(null);
+  const composerBarRef = useRef<HTMLDivElement | null>(null);
+  useRegisterBottomInset('nav', bottomNavBarRef);
+  useRegisterBottomInset('composer', composerBarRef);
   // P2P Books: "Open in P2P Books" (AI Translate Studio) asks the library to open.
   // Reading is fully offline (no socket, no calls), so a book can't be opened during a call.
   const activeCallRef = useRef(false);
@@ -4613,9 +4638,49 @@ export function ChatWorkspace({
   useEffect(() => {
     setTranslatedMap(new Map());
     setTranslatingIds(new Set());
+    autoTranslatedIdsRef.current.clear();
     setLocalGlobalHits([]);
     setLocalChatMatchIds([]);
+    if (!user?.id) {
+      setTranslationSettings({ ...DEFAULT_TRANSLATION_SETTINGS });
+      return;
+    }
+    setTranslationSettings(readCachedTranslationSettings(user.id));
+    const unsub = subscribeTranslationSettings(user.id, (next) => {
+      setTranslationSettings(next);
+    });
+    void fetchTranslationSettings(user.id);
+    return unsub;
   }, [user?.id]);
+
+  useEffect(() => {
+    autoTranslatedIdsRef.current.clear();
+    if (!user?.id || !activeConversationId) {
+      setChatTranslateEnabled(false);
+      return;
+    }
+    setChatTranslateEnabled(readCachedChatTranslate(user.id, activeConversationId));
+    let cancelled = false;
+    void fetchChatTranslate(user.id, activeConversationId).then((enabled) => {
+      if (!cancelled) setChatTranslateEnabled(enabled);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, activeConversationId]);
+
+  const handleToggleChatTranslate = useCallback(async () => {
+    if (!user?.id || !activeConversationId) return;
+    const next = !chatTranslateEnabled;
+    setChatTranslateEnabled(next);
+    try {
+      await saveChatTranslate(user.id, activeConversationId, next);
+      showToast(next ? 'Auto-translating this chat.' : 'Chat auto-translation turned off.', 'info');
+    } catch {
+      setChatTranslateEnabled(!next);
+      showToast('Could not update chat translation setting.', 'error');
+    }
+  }, [user?.id, activeConversationId, chatTranslateEnabled, showToast]);
 
   const handleToggleOriginal = useCallback((messageId: string) => {
     setTranslatedMap((prev) => {
@@ -4635,16 +4700,32 @@ export function ChatWorkspace({
         showToast('Message is too long to translate (max 4000 characters).', 'error');
         return;
       }
+      const targetCode = translationSettings.targetLanguage || 'en';
+      const targetName = getLanguageByCode(targetCode)?.name || 'English';
 
-      const cached = await getCachedTranslation(user.id, text);
+      const cached = await getCachedTranslation(user.id, text, targetName);
       if (cached) {
         setTranslatedMap((prev) => {
           const next = new Map(prev);
-          next.set(msg.id, { text: cached.text, detected: cached.detected, showOriginal: false });
+          next.set(msg.id, {
+            text: cached.text,
+            detected: cached.detected,
+            to: targetCode,
+            showOriginal: false,
+            error: false,
+          });
           return next;
         });
         return;
       }
+
+      // Clear any previous error before retrying
+      setTranslatedMap((prev) => {
+        if (!prev.get(msg.id)?.error) return prev;
+        const next = new Map(prev);
+        next.delete(msg.id);
+        return next;
+      });
 
       setTranslatingIds((prev) => {
         const next = new Set(prev);
@@ -4652,17 +4733,24 @@ export function ChatWorkspace({
         return next;
       });
       try {
-        const result = await translateMessage(user.id, text);
+        const result = await translateMessage(user.id, text, targetName);
         setTranslatedMap((prev) => {
           const next = new Map(prev);
-          next.set(msg.id, { text: result.text, detected: result.detected, showOriginal: false });
+          next.set(msg.id, {
+            text: result.text,
+            detected: result.detected,
+            to: targetCode,
+            showOriginal: false,
+            error: false,
+          });
           return next;
         });
-      } catch (err) {
-        showToast(
-          err instanceof Error ? err.message : 'Could not translate message.',
-          'error'
-        );
+      } catch {
+        setTranslatedMap((prev) => {
+          const next = new Map(prev);
+          next.set(msg.id, { text: '', detected: 'auto', to: targetCode, error: true });
+          return next;
+        });
       } finally {
         setTranslatingIds((prev) => {
           if (!prev.has(msg.id)) return prev;
@@ -4672,8 +4760,44 @@ export function ChatWorkspace({
         });
       }
     },
-    [showToast, user?.id]
+    [showToast, user?.id, translationSettings.targetLanguage]
   );
+
+  // Auto-translate eligible incoming messages when account or per-chat toggle is ON
+  useEffect(() => {
+    const autoOn = translationSettings.translateEntireChats || chatTranslateEnabled;
+    if (!autoOn || !user?.id || messages.length === 0) return;
+    const targetCode = translationSettings.targetLanguage || 'en';
+    const dnt = translationSettings.doNotTranslate;
+    const eligible = messages
+      .filter((m) => {
+        if (m.senderId === user.id || m.deletedForEveryone || m.isDecrypting) return false;
+        if (m.messageType !== 'text') return false;
+        const text = (m.plaintext || '').trim();
+        if (!text || text.length > 4000) return false;
+        if (autoTranslatedIdsRef.current.has(m.id)) return false;
+        if (translatedMap.has(m.id) || translatingIds.has(m.id)) return false;
+        const det = detectMessageLanguageCached(m.id, text);
+        if (det && (det.code === targetCode || dnt.includes(det.code))) return false;
+        return true;
+      })
+      .slice(-8);
+    if (eligible.length === 0) return;
+    for (const m of eligible) {
+      autoTranslatedIdsRef.current.add(m.id);
+      void handleTranslateMessage(m);
+    }
+  }, [
+    messages,
+    translationSettings.translateEntireChats,
+    translationSettings.targetLanguage,
+    translationSettings.doNotTranslate,
+    chatTranslateEnabled,
+    user?.id,
+    translatedMap,
+    translatingIds,
+    handleTranslateMessage,
+  ]);
 
   // COPY ENTIRE CHAT (ChatGPT-style clean transcript export)
   const handleCopyEntireChat = async () => {
@@ -7248,7 +7372,7 @@ export function ChatWorkspace({
             </div>
           </div>
         ) : (
-          <div className="fixed bottom-0 inset-x-0 md:static z-20 pointer-events-none">
+          <div ref={bottomNavBarRef} className="fixed bottom-0 inset-x-0 md:static z-20 pointer-events-none">
             <LiquidGlassDock
               hideTranslate={simpleMode}
               onlyChats={focusMode}
@@ -7268,6 +7392,7 @@ export function ChatWorkspace({
       {/* ==================================================================== */}
       <main
         key="chat-workspace-main"
+        data-local-edge-swipe={activeConversationId ? 'true' : undefined}
         onTouchStart={(e) => {
           if (isDesktopViewport || !activeConversationId || e.touches.length !== 1) return;
           const t = e.touches[0];
@@ -8029,6 +8154,9 @@ export function ChatWorkspace({
                       translating={translatingIds.has(msg.id)}
                       onTranslate={handleTranslateMessage}
                       onToggleOriginal={handleToggleOriginal}
+                      showTranslateButton={translationSettings.showTranslateButton}
+                      translateTargetCode={translationSettings.targetLanguage}
+                      doNotTranslateCodes={translationSettings.doNotTranslate}
                       onDeleteForMe={(m) => {
                         setConfirmState({
                           open: true,
@@ -8141,6 +8269,7 @@ export function ChatWorkspace({
             ) : (
               <>
               <div
+                ref={composerBarRef}
                 data-buddy-composer-bar="true"
                 className={`p2p-float-pass relative bg-transparent p-2.5 sm:p-3 ${
                   emojiOpen && emojiDocked ? 'pb-2' : 'pb-[max(0.625rem,env(safe-area-inset-bottom))]'
@@ -8957,6 +9086,8 @@ export function ChatWorkspace({
           conversationId={activeConversation.id}
           currentUserId={user.id}
           contacts={groupContacts}
+          translateEntireChat={chatTranslateEnabled}
+          onToggleTranslateEntireChat={() => void handleToggleChatTranslate()}
           onClose={() => setGroupInfoOpen(false)}
           onAddMembers={async (ids) => {
             const convId = activeConversation.id;
@@ -9132,6 +9263,8 @@ export function ChatWorkspace({
           }
           setMediaModalOpen(true);
         }}
+        translateEntireChat={chatTranslateEnabled}
+        onToggleTranslateEntireChat={() => void handleToggleChatTranslate()}
         onToggleMute={() => {
           const target = contactInfoConv
             ? conversations.find((c) => c.id === contactInfoConv.id) || contactInfoConv

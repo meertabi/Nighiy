@@ -15,11 +15,27 @@ export interface NavigationSnapshot {
 
 type NavListener = (snapshot: NavigationSnapshot) => void;
 
+export type AppTab = 'chats' | 'books' | 'profile';
+
 const listeners = new Set<NavListener>();
 let initialized = false;
 let currentIdx = 0;
 let navStack: string[] = [];
 let pendingResetTarget: string | null = null;
+
+// Per-tab stacks & scroll offsets (Telegram parity)
+const tabStacks: Record<AppTab, string[]> = {
+  chats: ['/chats'],
+  books: ['/books'],
+  profile: ['/profile'],
+};
+const tabScrollY: Record<AppTab, number> = {
+  chats: 0,
+  books: 0,
+  profile: 0,
+};
+let activeTab: AppTab = 'chats';
+let previousTab: AppTab | null = null;
 
 // Active modal/sheet/sub-view overlays stacked cleanly atop currentPath
 let activeOverlays: string[] = [];
@@ -34,6 +50,52 @@ let rootBackWarningHandler: (() => void) | null = null;
 let lastRootBackAt = 0;
 let trapArmed = false;
 let rearmTrapTimer: number | null = null;
+
+export function resolveTabForPath(rawPath: string): AppTab {
+  const pathname = normalizeAppPath(rawPath).split('?')[0];
+  if (pathname === '/books' || pathname.startsWith('/books/')) return 'books';
+  if (pathname === '/profile' || pathname === '/profile/edit' || pathname.startsWith('/settings/')) {
+    return 'profile';
+  }
+  return 'chats';
+}
+
+/**
+ * Seeds parent stack entries when launching directly on a deep link:
+ *   /chats/:id -> ['/chats', '/chats/:id']
+ *   /user/:id  -> ['/chats', '/user/:id']
+ *   /books/:id -> ['/books', '/books/:id']
+ */
+export function seedDeepLinkStack(rawPath: string): string[] {
+  const normalized = normalizeAppPath(rawPath);
+  const pathname = normalized.split('?')[0];
+  if (pathname.startsWith('/chats/') && pathname.slice('/chats/'.length).trim().length > 0) {
+    return ['/chats', normalized];
+  }
+  if (pathname.startsWith('/user/') && pathname.slice('/user/'.length).trim().length > 0) {
+    return ['/chats', normalized];
+  }
+  if (pathname.startsWith('/books/') && pathname.slice('/books/'.length).trim().length > 0) {
+    return ['/books', normalized];
+  }
+  return [normalized];
+}
+
+export function saveTabScroll(tab: AppTab, scrollTop: number): void {
+  tabScrollY[tab] = Math.max(0, Math.round(scrollTop));
+}
+
+export function getTabScroll(tab: AppTab): number {
+  return tabScrollY[tab] || 0;
+}
+
+export function getActiveTab(): AppTab {
+  return activeTab;
+}
+
+export function getPreviousTab(): AppTab | null {
+  return previousTab;
+}
 
 export function setRootBackWarningHandler(handler: (() => void) | null): void {
   rootBackWarningHandler = handler;
@@ -312,10 +374,19 @@ export function initNavigation(): NavigationSnapshot {
       navStack = existing.stack.slice(0, currentIdx + 1).map(normalizeAppPath);
       writeHistoryState('replace', currentIdx, navStack, initialPath, []);
     } else {
-      currentIdx = 0;
-      navStack = [initialPath];
-      writeHistoryState('replace', 0, navStack, initialPath, []);
+      const seeded = seedDeepLinkStack(initialPath);
+      navStack = seeded;
+      currentIdx = seeded.length - 1;
+      if (seeded.length > 1) {
+        // Push parent slot first, then the deep-linked child so hardware/header back lands on parent.
+        writeHistoryState('replace', 0, [seeded[0]], seeded[0], []);
+        writeHistoryState('push', currentIdx, navStack, initialPath, []);
+      } else {
+        writeHistoryState('replace', 0, navStack, initialPath, []);
+      }
     }
+    activeTab = resolveTabForPath(initialPath);
+    tabStacks[activeTab] = [...navStack];
 
     window.addEventListener('popstate', handlePopState);
     window.addEventListener('pointerdown', armRootBackTrap, { passive: true, capture: true });
@@ -444,6 +515,15 @@ export function navigateTo(
   navStack = [...truncated, nextPath];
   currentIdx = navStack.length - 1;
 
+  // Update per-tab stack tracking
+  const nextTab = resolveTabForPath(nextPath);
+  if (nextTab !== activeTab) {
+    tabStacks[activeTab] = truncated;
+    previousTab = activeTab;
+    activeTab = nextTab;
+  }
+  tabStacks[activeTab] = [...navStack];
+
   // Replace top slot if transitioning directly from an open overlay or armed root trap
   const shouldReplaceSlot = prevOverlayCount === 1 || trapArmed;
   trapArmed = false;
@@ -454,6 +534,59 @@ export function navigateTo(
   }
 }
 
+/**
+ * Switches top-level tabs without pushing duplicate history entries.
+ * Saves current tab's stack and scroll position, restores target tab's saved stack and scroll.
+ */
+export function switchTab(tab: AppTab, defaultPath?: string): void {
+  if (typeof window === 'undefined') return;
+  initNavigation();
+
+  const fallback =
+    defaultPath || (tab === 'books' ? '/books' : tab === 'profile' ? '/profile' : '/chats');
+
+  if (tab === activeTab && activeOverlays.length === 0) {
+    // Re-tapping active tab pops back to its root if nested.
+    if (currentIdx > 0) {
+      navigateTo(fallback, { replace: true });
+    }
+    return;
+  }
+
+  tabScrollY[activeTab] = Math.max(0, window.scrollY || 0);
+  tabStacks[activeTab] = navStack.length > 0 ? navStack.slice(0, currentIdx + 1) : [fallback];
+  previousTab = activeTab;
+  activeTab = tab;
+
+  activeOverlays = [];
+  overlayClosers.clear();
+  pendingOverlayBackSteps = 0;
+  trapArmed = false;
+
+  const savedStack = tabStacks[tab];
+  navStack = savedStack && savedStack.length > 0 ? [...savedStack] : [normalizeAppPath(fallback)];
+  currentIdx = navStack.length - 1;
+  const targetPath = navStack[currentIdx];
+
+  writeHistoryState('replace', currentIdx, navStack, targetPath, []);
+  notifyListeners();
+
+  const restoreY = tabScrollY[tab] || 0;
+  window.requestAnimationFrame(() => {
+    window.scrollTo({ top: restoreY, behavior: 'auto' });
+  });
+}
+
+function tryReturnToPreviousTab(): boolean {
+  if (previousTab && previousTab !== activeTab) {
+    const targetTab = previousTab;
+    previousTab = null;
+    switchTab(targetTab);
+    return true;
+  }
+  return false;
+}
+
 export function goBack(fallbackPath = '/chats'): void {
   if (typeof window === 'undefined') return;
   initNavigation();
@@ -461,6 +594,10 @@ export function goBack(fallbackPath = '/chats'): void {
   if (activeOverlays.length > 0 || currentIdx > 0) {
     trapArmed = false;
     window.history.back();
+    return;
+  }
+
+  if (tryReturnToPreviousTab()) {
     return;
   }
 
@@ -478,6 +615,10 @@ export function handleNativeBack(onExitApp?: () => void): void {
   if (activeOverlays.length > 0 || currentIdx > 0) {
     trapArmed = false;
     window.history.back();
+    return;
+  }
+
+  if (tryReturnToPreviousTab()) {
     return;
   }
 
@@ -520,6 +661,14 @@ export function resetNavigation(rawTargetPath: string): void {
   pendingOverlayBackSteps = 0;
   trapArmed = false;
   lastRootBackAt = 0;
+  previousTab = null;
+  activeTab = resolveTabForPath(targetPath);
+  tabStacks.chats = ['/chats'];
+  tabStacks.books = ['/books'];
+  tabStacks.profile = ['/profile'];
+  tabScrollY.chats = 0;
+  tabScrollY.books = 0;
+  tabScrollY.profile = 0;
 
   if (depth <= 0) {
     pendingResetTarget = null;

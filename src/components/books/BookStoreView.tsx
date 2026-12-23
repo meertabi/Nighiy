@@ -23,12 +23,15 @@ import {
   MoreHorizontal,
   RefreshCw,
   Search,
+  Share2,
   Tag,
   WifiOff,
   X,
 } from 'lucide-react';
 import type { LocalBook } from '../../lib/books/bookStore.ts';
 import { BookImportError } from '../../lib/books/bookSync.ts';
+import { useBackHandler } from '../../hooks/useBackHandler.ts';
+import { useToast } from '../../context/ToastContext.tsx';
 import { isReadingPaused } from '../../lib/books/readingMode.ts';
 import { orderVolumes, seriesKey, volumeMap } from '../../lib/books/volumes.ts';
 import {
@@ -518,8 +521,10 @@ export function StoreDetail({
   onRead: (b: LocalBook) => void;
 }) {
   const drag = useDragControls();
+  const { showToast } = useToast();
   const [expanded, setExpanded] = useState(false);
   const [menu, setMenu] = useState(false);
+  useBackHandler('books-store-detail-menu', menu, () => setMenu(false));
   const [tip, setTip] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const state = store.stateOf(book);
@@ -694,6 +699,32 @@ export function StoreDetail({
                       <button type="button" className="pb-row pb-press justify-between" onClick={toggleWant}>
                         {wanted ? 'Remove from Want to Read' : 'Add to Want to Read'}
                         {wanted ? <X className="w-4 h-4" /> : <CirclePlus className="w-4 h-4" />}
+                      </button>
+                      <button
+                        type="button"
+                        className="pb-row pb-press justify-between"
+                        onClick={() => {
+                          setMenu(false);
+                          const url = `${window.location.origin}/books/${encodeURIComponent(book.id)}`;
+                          const text = book.author ? `${book.title} · ${book.author}` : book.title;
+                          if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+                            void navigator.share({ title: book.title, text, url }).catch(() => {
+                              // User cancelled or share sheet rejected; ignore silently
+                            });
+                            return;
+                          }
+                          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                            void navigator.clipboard
+                              .writeText(url)
+                              .then(() => showToast('Link copied', 'success'))
+                              .catch(() => showToast('Could not copy link', 'error'));
+                          } else {
+                            showToast('Link copied', 'success');
+                          }
+                        }}
+                      >
+                        Share
+                        <Share2 className="w-4 h-4" />
                       </button>
                       {state.kind === 'owned' && (
                         <button type="button" className="pb-row pb-press justify-between" onClick={() => onRead(state.book)}>

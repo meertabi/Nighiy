@@ -10,9 +10,42 @@
 import { readShellCache } from '../shellCache.ts';
 
 const UID_KEY = 'p2p_books_uid';
+const GUEST_ID_KEY = 'p2p_books_guest_device_id_v1';
+
+/** True when userId belongs to a signed-out guest device profile (`guest:<deviceId>`). */
+export function isGuestBooksUserId(uid: string | null | undefined): boolean {
+  return Boolean(uid && uid.startsWith('guest:'));
+}
+
+/** Existing guest library owner id on this device, if any (does not create one). */
+export function peekGuestBooksUserId(): string | null {
+  try {
+    const devId = localStorage.getItem(GUEST_ID_KEY);
+    return devId ? `guest:${devId}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Get or create a persistent `guest:<deviceId>` library owner id for signed-out browsing/reading. */
+export function getOrCreateGuestBooksUserId(): string {
+  const existing = peekGuestBooksUserId();
+  if (existing) return existing;
+  const randomId =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    localStorage.setItem(GUEST_ID_KEY, randomId);
+  } catch {
+    // Fallback to ephemeral in-tab guest id if storage is blocked
+  }
+  return `guest:${randomId}`;
+}
 
 /** Remember which account's library is on this device (used by /books when signed out offline). */
 export function rememberBooksUser(uid: string): void {
+  if (isGuestBooksUserId(uid)) return;
   try {
     localStorage.setItem(UID_KEY, uid);
   } catch {
@@ -31,7 +64,8 @@ export function booksUserId(authUid?: string | null): string | null {
   const cached = readShellCache()?.user?.id;
   if (cached) return cached;
   try {
-    return localStorage.getItem(UID_KEY);
+    const stored = localStorage.getItem(UID_KEY);
+    return stored && !isGuestBooksUserId(stored) ? stored : null;
   } catch {
     return null;
   }

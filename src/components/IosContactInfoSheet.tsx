@@ -14,6 +14,7 @@ import {
   Heart,
   Image as ImageIcon,
   KeyRound,
+  Languages,
   Lock,
   Palette,
   Phone,
@@ -48,6 +49,8 @@ interface IosContactInfoSheetProps {
   onReportUser: () => void;
   onClearChat: () => void;
   onDeleteChat: () => void;
+  translateEntireChat?: boolean;
+  onToggleTranslateEntireChat?: () => void;
   onToast: (message: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -70,6 +73,8 @@ export function IosContactInfoSheet({
   onReportUser,
   onClearChat,
   onDeleteChat,
+  translateEntireChat = false,
+  onToggleTranslateEntireChat,
   onToast,
 }: IosContactInfoSheetProps) {
   const [peerDetail, setPeerDetail] = useState<PeerUser | null>(null);
@@ -400,6 +405,30 @@ export function IosContactInfoSheet({
                     {conversation.isLocked ? 'On' : 'Off'}
                   </span>
                 </button>
+
+                {onToggleTranslateEntireChat && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={translateEntireChat}
+                    onClick={onToggleTranslateEntireChat}
+                    className="w-full px-4 py-3.5 flex items-center justify-between gap-3 hover:bg-black/[0.02] dark:hover:bg-white/[0.04] text-left min-h-[48px]"
+                  >
+                    <span className="flex items-center gap-3 text-[15px]">
+                      <Languages className="w-4 h-4 text-[#21C063]" />
+                      Translate Entire Chat
+                    </span>
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                        translateEntireChat
+                          ? 'bg-[#21C063] text-white'
+                          : 'bg-slate-200 dark:bg-zinc-700 text-slate-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      {translateEntireChat ? 'On' : 'Off'}
+                    </span>
+                  </button>
+                )}
               </div>
 
               {/* Encryption & Fingerprint */}

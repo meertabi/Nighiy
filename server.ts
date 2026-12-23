@@ -15,6 +15,7 @@ import { applyAdminSecretOverrides } from './server/adminSecrets.ts';
 import { serveBuddyModel, serveMateClips } from './server/buddyModelMirror.ts';
 import { serveAppleEmojiFont } from './server/appleEmojiFont.ts';
 import { serveAdminBuddyModel, serveBuddyVoice, serveSharedBuddyClips } from './server/buddyModels.ts';
+import { getPublicBookById } from './server/bookShop.ts';
 import {
   createLimiter,
   extractClientIp,
@@ -193,6 +194,87 @@ async function startServer() {
     req.resume();
     const launch = req.query.from === 'chats' ? 'p2p' : 'books-app';
     res.redirect(303, `/books?source=${launch}&shared=pwa-failed`);
+  });
+
+  // Public share preview page for Store books (OG tags for WhatsApp/Telegram/etc., then redirect to /books/:id)
+  const shareBookLimiter = createLimiter({
+    name: 'share_book',
+    capacity: 60,
+    refillPerSec: 1,
+  });
+  const escapeHtml = (value: string): string =>
+    value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+  app.get('/share/book/:id', async (req, res) => {
+    const ip = extractClientIp(req);
+    const hit = shareBookLimiter.take(`ip:${ip}`, 1);
+    if (!hit.ok) {
+      sendRateLimit429(res, hit.retryAfterSec);
+      return;
+    }
+    const rawId = String(req.params.id || '').trim();
+    const book = await getPublicBookById(rawId).catch(() => null);
+    res.setHeader('Cache-Control', 'public, max-age=120');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (!book) {
+      res
+        .status(404)
+        .type('html')
+        .send(
+          '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Book not found</title></head>' +
+            '<body style="font-family:system-ui,sans-serif;text-align:center;padding:48px 16px;"><h1>Book not found</h1><p><a href="/books">Back to P2P Books Store</a></p></body></html>'
+        );
+      return;
+    }
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim().toLowerCase();
+    const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+    const origin = rawHost && /^[A-Za-z0-9.:-]+$/.test(rawHost) ? `${proto}://${rawHost}` : '';
+    const bookPath = `/books/${encodeURIComponent(book.id)}`;
+    const canonicalUrl = origin ? `${origin}${bookPath}` : bookPath;
+    const descParts = [
+      book.author || '',
+      book.format ? book.format.toUpperCase() : '',
+      book.pages > 0 ? `${book.pages} pages` : '',
+    ].filter(Boolean);
+    const description = descParts.join(' · ') || 'Read on P2P Books';
+    const imagePath = book.coverUrl || `/api/bookstore/cover/${encodeURIComponent(book.id)}`;
+    const imageUrl = origin ? `${origin}${imagePath}` : imagePath;
+
+    const eTitle = escapeHtml(book.title);
+    const eDesc = escapeHtml(description);
+    const eUrl = escapeHtml(canonicalUrl);
+    const eImg = escapeHtml(imageUrl);
+    const ePath = escapeHtml(bookPath);
+    const jsPath = JSON.stringify(bookPath).replace(/</g, '\\u003c');
+
+    res
+      .status(200)
+      .type('html')
+      .send(
+        `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+          `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+          `<title>${eTitle}</title>` +
+          `<meta name="description" content="${eDesc}">` +
+          `<meta property="og:title" content="${eTitle}">` +
+          `<meta property="og:description" content="${eDesc}">` +
+          `<meta property="og:image" content="${eImg}">` +
+          `<meta property="og:url" content="${eUrl}">` +
+          `<meta property="og:type" content="book">` +
+          `<meta name="twitter:card" content="summary_large_image">` +
+          `<meta name="twitter:title" content="${eTitle}">` +
+          `<meta name="twitter:description" content="${eDesc}">` +
+          `<meta name="twitter:image" content="${eImg}">` +
+          `<meta http-equiv="refresh" content="0;url=${ePath}">` +
+          `<script>window.location.replace(${jsPath});</script>` +
+          `</head><body style="font-family:system-ui,sans-serif;text-align:center;padding:48px 16px;">` +
+          `<h1>${eTitle}</h1><p>${eDesc}</p><p><a href="${ePath}">Open in P2P Books</a></p></body></html>`
+      );
   });
 
   app.use(express.json({ limit: '1mb' }));

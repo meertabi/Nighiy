@@ -62,6 +62,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
 import { PWAInstallButton } from '../components/PWAInstallButton.tsx';
 import { isNativeAndroid } from '../lib/nativeAndroid.ts';
 import { LiquidGlassSettingRow } from '../components/LiquidGlassSettingRow.tsx';
+import { TranslationSettingsSection } from '../components/TranslationSettingsSection.tsx';
 
 interface AccountSettingsPageProps {
   onNavigate: (
@@ -573,6 +574,13 @@ export function AccountSettingsPage({
             </div>
           </div>
         </section>
+
+        {user?.id && (
+          <TranslationSettingsSection
+            userId={user.id}
+            onNotice={(msg, kind) => showToast(msg, kind || 'info')}
+          />
+        )}
 
         {/* Personal Encrypted Storage Quota & File Management */}
         {userStorage && (

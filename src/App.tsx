@@ -8,7 +8,9 @@ import { ThemeProvider } from './context/ThemeContext.tsx';
 import { ToastProvider, useToast } from './context/ToastContext.tsx';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { CallProvider, useCalls } from './context/CallContext.tsx';
+import { LayoutInsetsProvider } from './context/LayoutInsetsContext.tsx';
 import { CallOverlay } from './components/CallOverlay.tsx';
+import { useEdgeSwipeBack } from './hooks/useEdgeSwipeBack.ts';
 import {
   dispatchIncomingCallIntent,
   parseCallIntentFromUrl,
@@ -142,9 +144,11 @@ function AppRouter() {
     }
   }, [activeCall?.state, isFullScreenCallActive]);
 
+  useEdgeSwipeBack(!isFullScreenCallActive, () => navGoBack('/chats'));
+
   useEffect(() => {
     setRootBackWarningHandler(() => {
-      showToast('Press back again to exit', 'info');
+      showToast('Tap back again to exit', 'info');
     });
     return () => {
       setRootBackWarningHandler(null);
@@ -311,11 +315,14 @@ function AppRouter() {
     // P2P Books on its own (home-screen icon). Before the sign-in checks on purpose: it must open
     // instantly and offline, even when the server cannot be reached.
     if (pathname === '/books' || pathname.startsWith('/books/')) {
+      const pathBookId = pathname.startsWith('/books/')
+        ? decodeURIComponent(pathname.slice('/books/'.length).split('/')[0] || '').trim() || null
+        : null;
       return (
         <BooksPage
           onNavigate={navigate}
           addToHome={searchParams.get('add') === '1'}
-          openStoreBookId={searchParams.get('store')}
+          openStoreBookId={pathBookId || searchParams.get('store')}
         />
       );
     }
@@ -694,16 +701,18 @@ export default function App() {
 
   return (
     <ThemeProvider>
-      <ToastProvider>
-        <AuthProvider>
-          <CallProvider>
-            <AppRouter />
-            <CallOverlayMount />
-            <BooksAutoSync />
-            <OfflineWarmup />
-          </CallProvider>
-        </AuthProvider>
-      </ToastProvider>
+      <LayoutInsetsProvider>
+        <ToastProvider>
+          <AuthProvider>
+            <CallProvider>
+              <AppRouter />
+              <CallOverlayMount />
+              <BooksAutoSync />
+              <OfflineWarmup />
+            </CallProvider>
+          </AuthProvider>
+        </ToastProvider>
+      </LayoutInsetsProvider>
     </ThemeProvider>
   );
 }

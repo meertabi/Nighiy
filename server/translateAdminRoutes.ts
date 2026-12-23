@@ -118,7 +118,7 @@ export function createEnginesRouter(deps: {
   const BUILTIN_TIERS: Array<{ tier: ConfigurableEngine | 'lite_max'; publicName: string; adminLabel: string }> = [
     { tier: 'pro', publicName: 'Pro', adminLabel: 'Pro (Gemini Hydrogen)' },
     { tier: 'lite_pro', publicName: 'Lite Pro', adminLabel: 'Lite Pro (Gemini Flash-Lite)' },
-    { tier: 'spitze', publicName: 'Spitze', adminLabel: 'Spitze (Groq 2nd Key)' },
+    { tier: 'spitze', publicName: 'Spitze', adminLabel: 'Miko (Groq)' },
     { tier: 'bunny', publicName: 'Bunny', adminLabel: 'Bunny (A2Agent DeepSeek)' },
     { tier: 'nova', publicName: 'Nova', adminLabel: 'Nova (SubQ AI)' },
     { tier: 'poop', publicName: 'Poop💩 (beta)', adminLabel: 'Poop💩 (beta) (Kira)' },
@@ -166,8 +166,8 @@ export function createEnginesRouter(deps: {
       keyConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
       defaultModel = 'gemini-3.1-flash-lite';
     } else if (tier === 'spitze') {
-      keyConfigured = Boolean(process.env.GROQ_TRANSLATE_API_KEY?.trim());
-      defaultModel = 'llama-3.3-70b-versatile';
+      keyConfigured = Boolean(process.env.GROQ_API_KEY?.trim());
+      defaultModel = 'qwen/qwen3.8-27b';
     } else if (tier === 'bunny') {
       keyConfigured = Boolean(process.env.A2AGENT_API_KEY?.trim());
       defaultModel = 'deepseek-chat';
@@ -293,7 +293,7 @@ export function createEnginesRouter(deps: {
           });
           clearTimeout(timer);
         } else if (tier === 'spitze') {
-          const apiKey = process.env.GROQ_TRANSLATE_API_KEY?.trim() || '';
+          const apiKey = process.env.GROQ_API_KEY?.trim() || '';
           const checkRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
             method: 'POST',
             headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
@@ -439,8 +439,8 @@ export function createEnginesRouter(deps: {
       }
 
       if (tier === 'spitze') {
-        const apiKey = process.env.GROQ_TRANSLATE_API_KEY?.trim();
-        if (!apiKey) throw new Error('GROQ_TRANSLATE_API_KEY is not configured.');
+        const apiKey = process.env.GROQ_API_KEY?.trim();
+        if (!apiKey) throw new Error('GROQ_API_KEY is not configured.');
         const r = await fetch('https://api.groq.com/openai/v1/models', {
           headers: { Authorization: `Bearer ${apiKey}` },
         });
@@ -662,7 +662,7 @@ export function createEnginesRouter(deps: {
           draftOverride: draft,
         });
       } else if (tier === 'spitze') {
-        effectiveModelUsed = draft.model || 'llama-3.3-70b-versatile';
+        effectiveModelUsed = draft.model || 'qwen/qwen3.8-27b';
         raw = await deps.callGroqTranslate({
           systemInstruction: systemPromptPreview,
           prompt: taggedUserPrompt,
@@ -698,7 +698,7 @@ export function createEnginesRouter(deps: {
         latencyMs: Date.now() - startMs,
         error: scrubSecretsFromString(msg, [
           process.env.GEMINI_API_KEY || '',
-          process.env.GROQ_TRANSLATE_API_KEY || '',
+          process.env.GROQ_API_KEY || '',
           process.env.A2AGENT_API_KEY || '',
           ...getAllKiraApiKeys(),
           ...getAllNovaApiKeys(),

@@ -7,6 +7,18 @@ import { GoogleGenAI } from '@google/genai';
 import { DATA_DIR, db } from './db.ts';
 import { jobFetch, jobSleep, raceJobAbort, runWithJobSignal, currentJobSignal } from './jobSignal.ts';
 import { stripTagsPreservingBreaks } from '../shared/translationFormat.ts';
+import { detectMessageLanguage } from '../shared/languages.ts';
+import {
+  CHAT_MODEL_PRIORITY,
+  CompanionApiError,
+  LITE_MODEL_PRIORITY,
+  callGroqChatCompletion,
+  getCandidateModels,
+  getGroqApiKey,
+  isGroqRateLimited,
+  isMikoGroqConfigured,
+  parseJsonObject,
+} from './mikoClient.ts';
 import {
   appendSetCookie,
   hashSecretSha256,
@@ -217,7 +229,7 @@ const ADMIN_TIER_LABELS: Record<BuiltInTier, string> = {
   pro: 'Pro (Gemini Hydrogen)',
   lite_pro: 'Lite Pro (Gemini Flash-Lite)',
   lite_max: 'Lite Max (DeepL API)',
-  spitze: 'Spitze (Groq 2nd Key)',
+  spitze: 'Miko (Groq)',
   bunny: 'Bunny (A2Agent DeepSeek)',
   poop: 'Poop💩 (beta) (Kira)',
   nova: 'Nova (SubQ AI)',
@@ -1008,28 +1020,10 @@ async function callGemini(params: {
   throw lastErr instanceof Error ? lastErr : new Error('Translation engine request failed.');
 }
 
-const GROQ_TRANSLATE_CHAT_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const GROQ_TRANSLATE_MODELS_URL = 'https://api.groq.com/openai/v1/models';
 const SPITZE_MODEL_PRIORITY = [
-  'llama-3.3-70b-versatile',
-  'qwen/qwen3.8-27b',
-  'openai/gpt-oss-120b',
-  'openai/gpt-oss-20b',
-  'llama-3.1-8b-instant',
+  ...LITE_MODEL_PRIORITY,
+  ...CHAT_MODEL_PRIORITY.filter((m) => !LITE_MODEL_PRIORITY.includes(m)),
 ];
-const SPITZE_NON_CHAT_RE = /(?:whisper|orpheus|prompt-guard|safeguard|tts|stt|\bguard\b)/i;
-const spitzeModelBlockedUntil = new Map<string, number>();
-let spitzeModelsCache: { models: string[]; expiresAt: number } | null = null;
-
-function isSpitzeModelBlocked(model: string): boolean {
-  const until = spitzeModelBlockedUntil.get(model);
-  if (!until) return false;
-  if (Date.now() >= until) {
-    spitzeModelBlockedUntil.delete(model);
-    return false;
-  }
-  return true;
-}
 
 function parseGroqRetryWaitMs(rawMsg: string, retryAfterHeader: string | null): number {
   if (retryAfterHeader) {
@@ -1047,28 +1041,6 @@ function parseGroqRetryWaitMs(rawMsg: string, retryAfterHeader: string | null): 
   return 15000;
 }
 
-async function discoverSpitzeGroqModels(apiKey: string): Promise<string[]> {
-  if (spitzeModelsCache && spitzeModelsCache.expiresAt > Date.now()) {
-    return spitzeModelsCache.models;
-  }
-  try {
-    const res = await jobFetch(GROQ_TRANSLATE_MODELS_URL, {
-      headers: { Authorization: `Bearer ${apiKey}` },
-    });
-    if (!res.ok) return [];
-    const data = (await res.json()) as { data?: Array<{ id?: string; active?: boolean }> };
-    const models = (data.data || [])
-      .filter((m) => m && m.id && m.active !== false && !SPITZE_NON_CHAT_RE.test(m.id))
-      .map((m) => m.id as string);
-    if (models.length > 0) {
-      spitzeModelsCache = { models, expiresAt: Date.now() + 10 * 60 * 1000 };
-    }
-    return models;
-  } catch {
-    return [];
-  }
-}
-
 async function callGroqTranslate(params: {
   systemInstruction: string;
   prompt: string;
@@ -1076,29 +1048,27 @@ async function callGroqTranslate(params: {
   controller: { paused: boolean; cancelled: boolean };
   draftOverride?: Partial<EngineConfig>;
 }): Promise<string> {
-  const apiKey = process.env.GROQ_TRANSLATE_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error('Spitze engine API credentials (GROQ_TRANSLATE_API_KEY) are not configured on the server.');
-  }
+  // Throws clear CompanionApiError when GROQ_API_KEY is missing.
+  getGroqApiKey();
 
   const savedCfg = getEngineConfig('spitze');
   const cfg = params.draftOverride ? { ...savedCfg, ...params.draftOverride } : savedCfg;
-  const userFallback = cfg.fallbackModels && cfg.fallbackModels.length > 0 ? cfg.fallbackModels : SPITZE_MODEL_PRIORITY;
-  const discovered = cfg.allowAutoDiscovery !== false ? await discoverSpitzeGroqModels(apiKey) : [];
-
+  const userFallback =
+    cfg.fallbackModels && cfg.fallbackModels.length > 0 ? cfg.fallbackModels : SPITZE_MODEL_PRIORITY;
   const baseList = cfg.model ? [cfg.model, ...userFallback] : userFallback;
-  const ordered: string[] = [];
-  for (const m of baseList) {
-    if (!ordered.includes(m)) ordered.push(m);
-  }
-  if (cfg.allowAutoDiscovery !== false) {
-    for (const m of discovered) {
-      if (!ordered.includes(m)) ordered.push(m);
-    }
-  }
+
+  const rateLimited = isGroqRateLimited();
+  const candidates = await getCandidateModels('lite', {
+    preferredModels: baseList,
+    allowAutoDiscovery: cfg.allowAutoDiscovery !== false && !rateLimited,
+    fetchImpl: jobFetch,
+  });
 
   const wantJson = params.responseMimeType === 'application/json';
-  const maxPasses = 4;
+  // Degrade to a single short-timeout attempt while chat is hitting Groq 429s
+  const maxPasses = rateLimited ? 1 : 4;
+  const timeoutMs = rateLimited ? 6000 : 20000;
+  const modelsPerPass = rateLimited ? candidates.slice(0, 1) : candidates;
 
   let lastErr: unknown;
   for (let pass = 0; pass < maxPasses; pass += 1) {
@@ -1106,108 +1076,48 @@ async function callGroqTranslate(params: {
       throw new Error(params.controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
     }
 
-    const candidates = ordered.filter((m) => !isSpitzeModelBlocked(m));
-    const modelsToTry =
-      candidates.length > 0
-        ? candidates
-        : [...ordered].sort((a, b) => (spitzeModelBlockedUntil.get(a) ?? 0) - (spitzeModelBlockedUntil.get(b) ?? 0));
-
     let minWaitMs = 4000;
 
-    for (const model of modelsToTry) {
+    for (const model of modelsPerPass) {
       if (params.controller.paused || params.controller.cancelled) {
         throw new Error(params.controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
       }
 
-      const executeRequest = async (useJsonMode: boolean, useReasoningLow: boolean): Promise<string> => {
-        const body: Record<string, unknown> = {
+      try {
+        const rawContent = await callGroqChatCompletion({
           model,
           messages: [
             { role: 'system', content: params.systemInstruction },
             { role: 'user', content: params.prompt },
           ],
           temperature: cfg.temperature ?? 0.35,
-          max_completion_tokens: model.includes('qwen3') ? 750 : 2048,
-        };
-        if (useJsonMode) {
-          body.response_format = { type: 'json_object' };
-        }
-        if (useReasoningLow && model.startsWith('openai/gpt-oss')) {
-          body.reasoning_effort = 'low';
-        }
-
-        const res = await jobFetch(GROQ_TRANSLATE_CHAT_URL, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-            'User-Agent': 'aistudio-build',
-          },
-          body: JSON.stringify(body),
+          maxCompletionTokens: model.includes('qwen3') ? 750 : 2048,
+          useJsonMode: wantJson,
+          reasoningEffort: 'low',
+          timeoutMs,
+          fetchImpl: jobFetch,
+          userAgent: 'aistudio-build',
         });
 
-        const retryHdr = res.headers.get('retry-after');
-        const rawText = await res.text();
-        if (!res.ok) {
-          const lower = rawText.toLowerCase();
-          if (res.status === 400 && useReasoningLow && lower.includes('reasoning_effort')) {
-            return executeRequest(useJsonMode, false);
-          }
-          if (
-            res.status === 400 &&
-            useJsonMode &&
-            (lower.includes('json_validate_failed') || lower.includes('response_format'))
-          ) {
-            return executeRequest(false, useReasoningLow);
-          }
-          const err = new Error(rawText || `HTTP ${res.status}`) as Error & {
-            httpStatus?: number;
-            retryWaitMs?: number;
-          };
-          err.httpStatus = res.status;
-          err.retryWaitMs = parseGroqRetryWaitMs(rawText, retryHdr);
-          throw err;
-        }
-
-        const parsed = JSON.parse(rawText) as {
-          choices?: Array<{ message?: { content?: string | null } }>;
-        };
-        const content = (parsed.choices?.[0]?.message?.content || '')
-          .replace(/<think>[\s\S]*?<\/think>/gi, '')
-          .trim();
+        const content = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
         if (!content) {
           throw new Error('Empty response returned by translation engine.');
         }
         return content;
-      };
-
-      try {
-        return await executeRequest(wantJson, model.startsWith('openai/gpt-oss'));
       } catch (err) {
         lastErr = err;
-        const status = (err as { httpStatus?: number })?.httpStatus;
-        const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
-
-        if (status === 401 || status === 403 || lower.includes('invalid_api_key')) {
-          throw new Error('Spitze engine API key (GROQ_TRANSLATE_API_KEY) is invalid or unauthorized.');
+        if (err instanceof CompanionApiError) {
+          if (err.status === 403) {
+            throw new Error('Miko (Groq) API key (GROQ_API_KEY) is invalid or unauthorized.');
+          }
+          if (err.status === 429) {
+            minWaitMs = Math.min(minWaitMs, (err.retryAfterSeconds ?? 15) * 1000);
+            if (rateLimited) throw err;
+            continue;
+          }
         }
-        if (
-          status === 404 ||
-          lower.includes('model_not_found') ||
-          lower.includes('does not exist') ||
-          lower.includes('do not have access')
-        ) {
-          spitzeModelBlockedUntil.set(model, Date.now() + 10 * 60 * 1000);
-          spitzeModelsCache = null;
-          continue;
-        }
-        if (status === 429 || lower.includes('rate_limit') || lower.includes('rate limit')) {
-          const waitMs = (err as { retryWaitMs?: number })?.retryWaitMs ?? 15000;
-          spitzeModelBlockedUntil.set(model, Date.now() + waitMs);
-          minWaitMs = Math.min(minWaitMs, waitMs);
-          continue;
-        }
-        // Transient/empty error: try next model
+        if (rateLimited) throw err;
+        // Transient/empty/model-unavailable error: try next model
         continue;
       }
     }
@@ -1217,7 +1127,7 @@ async function callGroqTranslate(params: {
     }
   }
 
-  throw lastErr instanceof Error ? lastErr : new Error('Spitze translation engine request failed.');
+  throw lastErr instanceof Error ? lastErr : new Error('Miko (Groq) translation request failed.');
 }
 
 const A2AGENT_CHAT_URL = 'https://api.a2agent.me/v1/chat/completions';
@@ -6576,7 +6486,7 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
       engineStatus: {
         geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
         deeplConfigured: Boolean(process.env.DEEPL_API_KEY?.trim()),
-        groqTranslateConfigured: Boolean(process.env.GROQ_TRANSLATE_API_KEY?.trim()),
+        groqTranslateConfigured: isMikoGroqConfigured(),
         a2agentConfigured: Boolean(process.env.A2AGENT_API_KEY?.trim()),
         kiraConfigured: Boolean(
           getFirstKiraApiKey() &&
@@ -6743,43 +6653,75 @@ export async function translateShortChatMessage(params: {
     throw new Error('Text exceeds 4000 characters.');
   }
 
-  const ai = getGeminiClient();
-  const cfg = getEngineConfig('lite_pro');
-  const model = cfg.model || TIER_TO_MODEL.lite_pro;
+  getGroqApiKey();
+  const localDetected = detectMessageLanguage(cleanText);
+  const rateLimited = isGroqRateLimited();
+  const candidates = await getCandidateModels('lite', {
+    preferredModels: SPITZE_MODEL_PRIORITY,
+    allowAutoDiscovery: !rateLimited,
+  });
+  const modelsToTry = rateLimited ? candidates.slice(0, 1) : candidates.slice(0, 3);
+  const timeoutMs = rateLimited ? 5000 : 12000;
+
   const systemInstruction = [
     'You are a concise, accurate chat message translator.',
     `Translate the user message into ${targetLang}.`,
+    'Recognize Roman Urdu (Urdu written in Latin script like "kya haal hai") as Urdu, not English.',
     'Preserve line breaks, tone, names, links, and emoji.',
     'Respond ONLY with valid JSON: {"text":"<translated message>","detected":"<source language name in English>"}.',
   ].join(' ');
 
-  const response = await ai.models.generateContent({
-    model,
-    contents: cleanText,
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-    },
-  });
+  let lastErr: unknown;
+  for (const model of modelsToTry) {
+    try {
+      const raw = (
+        await callGroqChatCompletion({
+          model,
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: cleanText },
+          ],
+          temperature: 0.25,
+          maxCompletionTokens: model.includes('qwen3') ? 750 : 1200,
+          useJsonMode: true,
+          reasoningEffort: 'low',
+          timeoutMs,
+        })
+      )
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .trim();
 
-  const raw = (response.text || '').trim();
-  if (!raw) {
-    throw new Error('Empty response returned by translation engine.');
-  }
+      if (!raw) {
+        lastErr = new Error('Empty response returned by translation engine.');
+        continue;
+      }
 
-  try {
-    const parsed = JSON.parse(raw) as { text?: unknown; detected?: unknown };
-    const translated = typeof parsed.text === 'string' ? parsed.text.trim() : '';
-    const detected =
-      typeof parsed.detected === 'string' && parsed.detected.trim()
-        ? parsed.detected.trim().slice(0, 48)
-        : 'auto';
-    if (!translated) {
-      throw new Error('Empty translation field.');
+      try {
+        const parsed = parseJsonObject<{ text?: unknown; detected?: unknown }>(raw);
+        const translated = typeof parsed.text === 'string' ? parsed.text.trim() : '';
+        let detected =
+          typeof parsed.detected === 'string' && parsed.detected.trim()
+            ? parsed.detected.trim().slice(0, 48)
+            : localDetected?.name || 'auto';
+        if (localDetected?.isRomanUrdu && detected.toLowerCase() === 'english') {
+          detected = 'Urdu';
+        }
+        if (!translated) {
+          throw new Error('Empty translation field.');
+        }
+        return { text: translated, detected };
+      } catch {
+        return { text: raw, detected: localDetected?.name || 'auto' };
+      }
+    } catch (err) {
+      lastErr = err;
+      if (err instanceof CompanionApiError && err.status === 403) {
+        throw err;
+      }
+      if (rateLimited) break;
     }
-    return { text: translated, detected };
-  } catch {
-    return { text: raw, detected: 'auto' };
   }
+
+  throw lastErr instanceof Error ? lastErr : new Error('Translation failed. Please try again.');
 }
 

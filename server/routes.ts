@@ -8,6 +8,7 @@ import multer from 'multer';
 import { AVATARS_DIR, UPLOADS_DIR, db } from './db.ts';
 import { isKnownNotoSticker, notoLottieCdnUrl } from '../src/lib/stickerCatalog.ts';
 import { getPackStickerFile, isValidPackId, resolvePack, StickerPackError, toPublicMeta, warmPackSticker } from './stickerPacks.ts';
+import { VALID_LANGUAGE_CODES } from '../shared/languages.ts';
 
 // Round 39: in-memory cache for the built-in sticker animations (allow-listed ids only)
 const notoStickerCache = new Map<string, string>();
@@ -8954,6 +8955,106 @@ export function createApiRouter(): express.Router {
           error: unavailable ? 'Translation service is not configured right now.' : msg,
         });
       }
+    }
+  );
+
+  // Per-user translation settings (Settings -> Language & Translation)
+  const sanitizeTranslationPrefs = (raw: unknown) => {
+    const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    const target =
+      typeof obj.targetLanguage === 'string' && VALID_LANGUAGE_CODES.has(obj.targetLanguage.trim().toLowerCase())
+        ? obj.targetLanguage.trim().toLowerCase()
+        : 'en';
+    const dnt = Array.isArray(obj.doNotTranslate)
+      ? Array.from(
+          new Set(
+            obj.doNotTranslate
+              .filter((x): x is string => typeof x === 'string')
+              .map((x) => x.trim().toLowerCase())
+              .filter((x) => VALID_LANGUAGE_CODES.has(x))
+          )
+        ).slice(0, 30)
+      : [];
+    return {
+      showTranslateButton: typeof obj.showTranslateButton === 'boolean' ? obj.showTranslateButton : true,
+      translateEntireChats: typeof obj.translateEntireChats === 'boolean' ? obj.translateEntireChats : false,
+      doNotTranslate: dnt,
+      targetLanguage: target,
+    };
+  };
+
+  router.get('/settings/translation', requireAuth, (req: AuthedRequest, res) => {
+    const key = `user_translation_prefs:${req.userId!}`;
+    const row = db
+      .prepare('SELECT value FROM platform_settings WHERE key = ?')
+      .get(key) as { value?: string } | undefined;
+    let parsed: unknown = {};
+    if (row?.value) {
+      try {
+        parsed = JSON.parse(row.value);
+      } catch {
+        parsed = {};
+      }
+    }
+    res.json({ settings: sanitizeTranslationPrefs(parsed) });
+  });
+
+  router.put(
+    '/settings/translation',
+    requireAuth,
+    verifyCookieCsrf,
+    rateLimit('msg-translate-prefs', 60, 60_000),
+    (req: AuthedRequest, res) => {
+      const settings = sanitizeTranslationPrefs(req.body);
+      const key = `user_translation_prefs:${req.userId!}`;
+      db.prepare(
+        `INSERT INTO platform_settings (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      ).run(key, JSON.stringify(settings), new Date().toISOString());
+      res.json({ settings });
+    }
+  );
+
+  // Per-chat "Translate Entire Chat" toggle
+  router.get('/conversations/:id/translate', requireAuth, (req: AuthedRequest, res) => {
+    const convId = String(req.params.id || '').trim();
+    const member = db
+      .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?')
+      .get(convId, req.userId!);
+    if (!member) {
+      res.status(403).json({ error: 'Not a participant in this conversation.' });
+      return;
+    }
+    const key = `conv_translate_prefs:${req.userId!}:${convId}`;
+    const row = db
+      .prepare('SELECT value FROM platform_settings WHERE key = ?')
+      .get(key) as { value?: string } | undefined;
+    res.json({ enabled: row?.value === '1' });
+  });
+
+  router.put(
+    '/conversations/:id/translate',
+    requireAuth,
+    verifyCookieCsrf,
+    rateLimit('conv-translate-pref', 60, 60_000),
+    (req: AuthedRequest, res) => {
+      const convId = String(req.params.id || '').trim();
+      const member = db
+        .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?')
+        .get(convId, req.userId!);
+      if (!member) {
+        res.status(403).json({ error: 'Not a participant in this conversation.' });
+        return;
+      }
+      const enabled = Boolean((req.body as { enabled?: unknown } | undefined)?.enabled);
+      const key = `conv_translate_prefs:${req.userId!}:${convId}`;
+      db.prepare(
+        `INSERT INTO platform_settings (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      ).run(key, enabled ? '1' : '0', new Date().toISOString());
+      res.json({ enabled });
     }
   );
 

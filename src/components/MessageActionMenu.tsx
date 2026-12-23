@@ -14,6 +14,7 @@ import { createPortal } from 'react-dom';
 import { motion } from 'motion/react';
 import { ChevronLeft, ChevronRight, Plus } from 'lucide-react';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
+import { useLayoutInsets } from '../context/LayoutInsetsContext.tsx';
 import { isExclusiveShortcode } from '../lib/exclusiveEmojis.ts';
 import { EmojiPicker } from './EmojiPicker.tsx';
 import { ExclusiveEmojiImg } from './RichEmojiText.tsx';
@@ -122,6 +123,27 @@ const GAP = 8;
 const BAR_H = 52;
 const MENU_W = 236;
 const CONTEXT_W = 260;
+
+interface ViewportRect {
+  vw: number;
+  vh: number;
+  top: number;
+  left: number;
+}
+
+function readVisualViewport(): ViewportRect {
+  if (typeof window === 'undefined') return { vw: 390, vh: 844, top: 0, left: 0 };
+  const vv = window.visualViewport;
+  if (vv) {
+    return {
+      vw: Math.round(vv.width),
+      vh: Math.round(vv.height),
+      top: Math.round(vv.offsetTop),
+      left: Math.round(vv.offsetLeft),
+    };
+  }
+  return { vw: window.innerWidth, vh: window.innerHeight, top: 0, left: 0 };
+}
 
 function renderEmoji(emoji: string, cls = 'text-[22px] leading-none') {
   return isExclusiveShortcode(emoji) ? <ExclusiveEmojiImg shortcode={emoji} size="sm" /> : <span className={cls}>{emoji}</span>;
@@ -433,26 +455,68 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
     onReact,
     onClose,
   } = props;
+  const { bottomInset, safeAreaTop } = useLayoutInsets();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [vp, setVp] = useState<ViewportRect>(() => readVisualViewport());
   const [geom, setGeom] = useState<{
     rect: DOMRect;
     scale: number;
     shift: number;
     vw: number;
     vh: number;
+    bandTop: number;
+    bandBottom: number;
   } | null>(null);
-  const [contextPos, setContextPos] = useState<{ left: number; top: number } | null>(null);
+  const [contextPos, setContextPos] = useState<{
+    left: number;
+    top: number;
+    maxHeight: number;
+    originY: 'top' | 'bottom';
+    originX: 'left' | 'right';
+  } | null>(null);
   const previewHostRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   // Desktop: the full emoji picker opens where the menu card was (no jump to the screen centre).
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const [pickerAnchor, setPickerAnchor] = useState<{ x: number; y: number } | null>(null);
-  const [pickerPos, setPickerPos] = useState<{ left: number; top: number } | null>(null);
+  const [pickerPos, setPickerPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const initialWidthRef = useRef<number>(typeof window !== 'undefined' ? window.innerWidth : 0);
+
+  // Capture trigger/focused element on mount so Escape/close restores focus cleanly.
+  useEffect(() => {
+    prevFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    return () => {
+      const target = prevFocusRef.current || anchorEl;
+      if (target && target.isConnected && typeof target.focus === 'function') {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          // Ignore focus errors on non-focusable elements
+        }
+      }
+    };
+  }, [anchorEl]);
+
+  const handleClose = useCallback(() => {
+    onClose();
+    const target = prevFocusRef.current || anchorEl;
+    if (target && target.isConnected && typeof target.focus === 'function') {
+      window.setTimeout(() => {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          // ignore
+        }
+      }, 0);
+    }
+  }, [onClose, anchorEl]);
 
   useBackHandler('msg-action-menu', true, () => {
     if (pickerOpen) setPickerOpen(false);
-    else onClose();
+    else handleClose();
   });
 
   useEffect(() => {
@@ -460,35 +524,65 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
       if (e.key === 'Escape') {
         e.stopPropagation();
         if (pickerOpen) setPickerOpen(false);
-        else onClose();
+        else handleClose();
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose, pickerOpen]);
+  }, [handleClose, pickerOpen]);
 
-  // Close when the window resizes / rotates (positions would be stale).
+  // Re-clamp on visualViewport changes (mobile keyboard open/close, Safari toolbar collapse).
+  // Only close if the layout width shifts drastically (rotation / desktop resize).
   useEffect(() => {
-    const onResize = () => onClose();
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [onClose]);
+    const syncVp = () => setVp(readVisualViewport());
+    const onWindowResize = () => {
+      const w = window.innerWidth;
+      if (Math.abs(w - initialWidthRef.current) > 80) {
+        handleClose();
+        return;
+      }
+      syncVp();
+    };
+    const vv = window.visualViewport;
+    window.addEventListener('resize', onWindowResize);
+    vv?.addEventListener('resize', syncVp);
+    vv?.addEventListener('scroll', syncVp);
+    return () => {
+      window.removeEventListener('resize', onWindowResize);
+      vv?.removeEventListener('resize', syncVp);
+      vv?.removeEventListener('scroll', syncVp);
+    };
+  }, [handleClose]);
+
+  const bandTop = vp.top + safeAreaTop + PAD;
+  // When keyboard is open (visualViewport is significantly shorter than innerHeight), the bottom
+  // chrome sits below the visible area, so only apply the full bottomInset when chrome is visible.
+  const keyboardOpen = typeof window !== 'undefined' && window.innerHeight - vp.vh > 140;
+  const effectiveBottomInset = keyboardOpen ? Math.max(PAD, Math.min(bottomInset, 24)) : bottomInset;
+  const bandBottom = Math.max(bandTop + 140, vp.top + vp.vh - effectiveBottomInset - PAD);
 
   /* ---------------- sheet: lift a copy of the bubble ---------------- */
   useLayoutEffect(() => {
     if (mode !== 'sheet' || !anchorEl) return;
     const rect = anchorEl.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const maxPreviewH = Math.max(120, vh * 0.42);
+    const availableH = Math.max(120, bandBottom - bandTop);
+    const maxPreviewH = Math.max(100, Math.min(vp.vh * 0.38, availableH * 0.45));
     const scale = rect.height > maxPreviewH ? maxPreviewH / rect.height : 1;
-    setGeom({ rect, scale, shift: 0, vw, vh });
+    setGeom({
+      rect,
+      scale,
+      shift: 0,
+      vw: vp.vw,
+      vh: vp.vh,
+      bandTop,
+      bandBottom,
+    });
     const prevOpacity = anchorEl.style.opacity;
     anchorEl.style.opacity = '0';
     return () => {
       anchorEl.style.opacity = prevOpacity;
     };
-  }, [mode, anchorEl]);
+  }, [mode, anchorEl, vp.vw, vp.vh, bandTop, bandBottom]);
 
   // Put a clone of the bubble into the lifted preview (pure visual copy, not interactive).
   useLayoutEffect(() => {
@@ -518,7 +612,7 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
     };
   }, [mode, anchorEl, geom]);
 
-  // After the menu is measured, slide the preview so bar + preview + menu fit on screen.
+  // After the menu is measured, slide the preview so bar + preview + menu fit strictly in [bandTop, bandBottom].
   useLayoutEffect(() => {
     if (mode !== 'sheet' || !geom || !menuRef.current) return;
     // scrollHeight = the menu's natural height (offsetHeight is already clamped by maxHeight).
@@ -527,29 +621,47 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
     const barSpace = canReact ? BAR_H + GAP : 0;
     let top = geom.rect.top;
     const stackBottom = top + prevH + GAP + menuH;
-    if (stackBottom > geom.vh - PAD) top -= stackBottom - (geom.vh - PAD);
-    if (top - barSpace < PAD) top = PAD + barSpace; // reactions must stay visible; the menu scrolls instead
+    if (stackBottom > geom.bandBottom) top -= stackBottom - geom.bandBottom;
+    // Reaction strip must stay glued and visible inside the safe band; the action list scrolls instead.
+    if (top - barSpace < geom.bandTop) top = geom.bandTop + barSpace;
     const shift = Math.round(top - geom.rect.top);
     if (shift !== geom.shift) setGeom({ ...geom, shift });
   }, [mode, geom, canReact, actions.length, reactions.length]);
 
-  /* ---------------- context: menu at the cursor ---------------- */
+  /* ---------------- context: menu at the cursor / bubble ---------------- */
   useLayoutEffect(() => {
     if (mode !== 'context' || !cardRef.current) return;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const h = cardRef.current.offsetHeight;
+    const naturalH = cardRef.current.scrollHeight || cardRef.current.offsetHeight;
+    const bandH = Math.max(120, bandBottom - bandTop);
+    const h = Math.min(naturalH, bandH);
     let x = point?.x;
     let y = point?.y;
+    const anchorRect = anchorEl?.getBoundingClientRect();
     if (x === undefined || y === undefined) {
-      const r = anchorEl?.getBoundingClientRect();
-      x = r ? (isMine ? r.right - CONTEXT_W : r.left) : vw / 2 - CONTEXT_W / 2;
-      y = r ? r.bottom + 4 : vh / 2 - h / 2;
+      x = anchorRect ? (isMine ? anchorRect.right - CONTEXT_W : anchorRect.left) : vp.left + vp.vw / 2 - CONTEXT_W / 2;
+      y = anchorRect ? anchorRect.bottom + 4 : bandTop + (bandH - h) / 2;
     }
-    const left = Math.max(PAD, Math.min(x, vw - PAD - CONTEXT_W));
-    const top = y + h > vh - PAD ? Math.max(PAD, y - h) : y;
-    setContextPos({ left, top });
-  }, [mode, point, anchorEl, isMine, actions.length, reactions.length]);
+    const left = Math.max(vp.left + PAD, Math.min(x, vp.left + vp.vw - PAD - CONTEXT_W));
+    let top = y;
+    let originY: 'top' | 'bottom' = 'top';
+    if (y + h > bandBottom) {
+      const aboveY = anchorRect && !point ? anchorRect.top - 4 - h : y - h;
+      if (aboveY >= bandTop) {
+        top = aboveY;
+      } else {
+        top = Math.max(bandTop, bandBottom - h);
+      }
+      originY = 'bottom';
+    }
+    top = Math.max(bandTop, Math.min(top, Math.max(bandTop, bandBottom - h)));
+    setContextPos({
+      left,
+      top,
+      maxHeight: bandH,
+      originY,
+      originX: isMine ? 'right' : 'left',
+    });
+  }, [mode, point, anchorEl, isMine, actions.length, reactions.length, vp.left, vp.vw, bandTop, bandBottom]);
 
   useLayoutEffect(() => {
     if (mode !== 'context' || !pickerOpen) {
@@ -558,17 +670,17 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
     }
     const el = pickerRef.current;
     if (!el) return;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
     const w = el.offsetWidth;
-    const h = el.offsetHeight;
-    const ax = pickerAnchor?.x ?? vw / 2 - w / 2;
-    const ay = pickerAnchor?.y ?? vh / 2 - h / 2;
+    const bandH = Math.max(160, bandBottom - bandTop);
+    const h = Math.min(el.offsetHeight, bandH);
+    const ax = pickerAnchor?.x ?? vp.left + vp.vw / 2 - w / 2;
+    const ay = pickerAnchor?.y ?? bandTop + (bandH - h) / 2;
     setPickerPos({
-      left: Math.round(Math.max(PAD, Math.min(ax, vw - PAD - w))),
-      top: Math.round(Math.max(PAD, Math.min(ay, vh - PAD - h))),
+      left: Math.round(Math.max(vp.left + PAD, Math.min(ax, vp.left + vp.vw - PAD - w))),
+      top: Math.round(Math.max(bandTop, Math.min(ay, Math.max(bandTop, bandBottom - h)))),
+      maxHeight: bandH,
     });
-  }, [mode, pickerOpen, pickerAnchor]);
+  }, [mode, pickerOpen, pickerAnchor, vp.left, vp.vw, bandTop, bandBottom]);
 
   const openContextPicker = () => {
     const r = cardRef.current?.getBoundingClientRect();
@@ -600,7 +712,7 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
 
   const body =
     mode === 'sheet' ? (
-      <div className="fixed inset-0 z-[70]" style={{ touchAction: 'none' }} data-message-action-menu="true" {...isolate}>
+      <div className="fixed inset-0 z-[110]" style={{ touchAction: 'none' }} data-message-action-menu="true" {...isolate}>
         {/* R44: the blur layer (not on Android) is static; only the dim layer fades - animating the
             opacity of a backdrop-filter element forces the blur to be redrawn on every frame. */}
         {!CHEAP_FX && (
@@ -611,10 +723,10 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           transition={{ duration: 0.16 }}
-          onClick={onClose}
+          onClick={handleClose}
           onContextMenu={(e) => {
             e.preventDefault();
-            onClose();
+            handleClose();
           }}
         />
         {geom && (
@@ -653,7 +765,13 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
                     PAD,
                     Math.min(isMine ? geom.rect.right - barW : geom.rect.left, geom.vw - PAD - barW)
                   );
-                  return { left, width: barW, top: geom.rect.top + geom.shift - BAR_H - GAP };
+                  const barTop = Math.max(geom.bandTop, geom.rect.top + geom.shift - BAR_H - GAP);
+                  return {
+                    left,
+                    width: barW,
+                    top: barTop,
+                    transformOrigin: isMine ? 'bottom right' : 'bottom left',
+                  };
                 })()}
                 initial={{ opacity: 0, y: 10, scale: 0.92 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -666,7 +784,7 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
             {!pickerOpen && (
               <motion.div
                 ref={menuRef}
-                className="absolute rounded-2xl bg-white dark:bg-[#1f2c33] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_12px_36px_rgba(0,0,0,0.22)] overflow-hidden"
+                className="absolute rounded-2xl bg-white dark:bg-[#1f2c33] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_12px_36px_rgba(0,0,0,0.22)] overflow-y-auto overscroll-contain"
                 style={(() => {
                   const w = Math.min(MENU_W, geom.vw - PAD * 2);
                   const left = Math.max(
@@ -674,7 +792,14 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
                     Math.min(isMine ? geom.rect.right - w : geom.rect.left, geom.vw - PAD - w)
                   );
                   const top = geom.rect.top + geom.shift + geom.rect.height * geom.scale + GAP;
-                  return { left, width: w, top, maxHeight: Math.max(160, geom.vh - top - PAD), overflowY: 'auto' };
+                  const maxHeight = Math.max(120, geom.bandBottom - top);
+                  return {
+                    left,
+                    width: w,
+                    top,
+                    maxHeight,
+                    transformOrigin: isMine ? 'top right' : 'top left',
+                  };
                 })()}
                 initial={{ opacity: 0, y: -8, scale: 0.94 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -687,15 +812,19 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
                   resolveUserName={resolveUserName}
                   onRemoveMine={pick}
                 />
-                <ActionList actions={actions} onClose={onClose} />
+                <ActionList actions={actions} onClose={handleClose} />
               </motion.div>
             )}
           </>
         )}
         {pickerOpen && (
-          <div className="absolute inset-0 flex items-end sm:items-center justify-center sm:p-3" onClick={() => setPickerOpen(false)}>
+          <div
+            className="absolute inset-0 flex items-end sm:items-center justify-center sm:p-3"
+            style={{ paddingBottom: keyboardOpen ? 0 : `${effectiveBottomInset}px` }}
+            onClick={() => setPickerOpen(false)}
+          >
             <motion.div
-              className="w-full sm:w-auto"
+              className="w-full sm:w-auto max-h-full overflow-y-auto"
               onClick={(e) => e.stopPropagation()}
               initial={{ y: 48, opacity: 0.7 }}
               animate={{ y: 0, opacity: 1 }}
@@ -708,26 +837,27 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
         )}
       </div>
     ) : (
-      <div className="fixed inset-0 z-[70]" data-message-action-menu="true" {...isolate}>
+      <div className="fixed inset-0 z-[110]" data-message-action-menu="true" {...isolate}>
         <div
           className="absolute inset-0"
-          onMouseDown={onClose}
-          onTouchStart={onClose}
-          onWheel={onClose}
+          onMouseDown={handleClose}
+          onTouchStart={handleClose}
+          onWheel={handleClose}
           onContextMenu={(e) => {
             e.preventDefault();
-            onClose();
+            handleClose();
           }}
         />
         {!pickerOpen ? (
           <motion.div
             ref={cardRef}
-            className="absolute rounded-2xl bg-white dark:bg-[#1f2c33] border border-black/[0.07] dark:border-white/[0.09] shadow-[0_14px_40px_rgba(0,0,0,0.24)] overflow-hidden"
+            className="absolute rounded-2xl bg-white dark:bg-[#1f2c33] border border-black/[0.07] dark:border-white/[0.09] shadow-[0_14px_40px_rgba(0,0,0,0.24)] flex flex-col overflow-hidden"
             style={{
               width: CONTEXT_W,
               left: contextPos?.left ?? -9999,
               top: contextPos?.top ?? -9999,
-              transformOrigin: 'top left',
+              maxHeight: contextPos?.maxHeight ?? Math.max(160, bandBottom - bandTop),
+              transformOrigin: `${contextPos?.originY ?? 'top'} ${contextPos?.originX ?? (isMine ? 'right' : 'left')}`,
             }}
             initial={{ opacity: 0, scale: 0.94 }}
             animate={{ opacity: contextPos ? 1 : 0, scale: contextPos ? 1 : 0.94 }}
@@ -735,18 +865,20 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
             onContextMenu={(e) => e.preventDefault()}
           >
             {canReact && (
-              <div className="p-1.5 border-b border-black/[0.06] dark:border-white/[0.08]">
+              <div className="p-1.5 border-b border-black/[0.06] dark:border-white/[0.08] shrink-0">
                 <ReactionStrip compact myReaction={myReaction} onPick={pick} onMore={openContextPicker} />
               </div>
             )}
-            {statusLine}
-            <ReactionSummary
-              reactions={reactions}
-              currentUserId={currentUserId}
-              resolveUserName={resolveUserName}
-              onRemoveMine={pick}
-            />
-            <ActionList actions={actions} onClose={onClose} dense />
+            <div className="overflow-y-auto overscroll-contain min-h-0 flex-1">
+              {statusLine}
+              <ReactionSummary
+                reactions={reactions}
+                currentUserId={currentUserId}
+                resolveUserName={resolveUserName}
+                onRemoveMine={pick}
+              />
+              <ActionList actions={actions} onClose={handleClose} dense />
+            </div>
           </motion.div>
         ) : (
           <>
@@ -760,10 +892,11 @@ export function MessageActionMenu(props: MessageActionMenuProps) {
             />
             <motion.div
               ref={pickerRef}
-              className="absolute"
+              className="absolute overflow-y-auto overscroll-contain rounded-2xl"
               style={{
                 left: pickerPos?.left ?? 0,
                 top: pickerPos?.top ?? 0,
+                maxHeight: pickerPos?.maxHeight ?? Math.max(160, bandBottom - bandTop),
                 visibility: pickerPos ? 'visible' : 'hidden',
                 transformOrigin: 'top left',
               }}

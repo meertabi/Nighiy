@@ -38,6 +38,8 @@ import {
 import { computeMediaBox, formatMediaDuration, readMediaInfo } from '../lib/mediaLayout.ts';
 import { MessageActionMenu, type MessageMenuAction } from './MessageActionMenu.tsx';
 import { MediaAlbum } from './MediaAlbum.tsx';
+import { detectMessageLanguageCached } from '../lib/translationPrefs.ts';
+import { isRtlLanguage } from '../../shared/languages.ts';
 import {
   cacheEncryptedMediaBuffer,
   getCachedEncryptedMediaBuffer,
@@ -254,10 +256,13 @@ interface MessageBubbleProps {
   albumMessages?: EncryptedMessage[];
   /** Round 37: names for "who reacted" (group members / the other person). */
   resolveUserName?: (userId: string) => string;
-  translated?: { text: string; detected: string; showOriginal?: boolean } | null;
+  translated?: { text: string; detected: string; to?: string; showOriginal?: boolean; error?: boolean } | null;
   translating?: boolean;
   onTranslate?: (message: EncryptedMessage) => void;
   onToggleOriginal?: (messageId: string) => void;
+  showTranslateButton?: boolean;
+  translateTargetCode?: string;
+  doNotTranslateCodes?: string[];
 }
 
 function renderHighlightedText(text: string, query?: string): React.ReactNode {
@@ -329,6 +334,9 @@ function MessageBubbleView({
   translating = false,
   onTranslate,
   onToggleOriginal,
+  showTranslateButton = true,
+  translateTargetCode = 'en',
+  doNotTranslateCodes,
 }: MessageBubbleProps) {
   // Round 37: one Telegram-style action menu (long-press sheet on touch, context menu on mouse).
   const [actionMenu, setActionMenu] = useState<{
@@ -1368,13 +1376,49 @@ function MessageBubbleView({
         : text;
       if (payload) {
         list.push({ key: 'copy', label: 'Copy', icon: <Copy className={iconCls} />, onSelect: () => onCopy(payload) });
-        if (onTranslate && payload.trim().length > 0 && payload.length <= 4000) {
+      }
+      // Translate row (after Copy, before delete rows)
+      const isNonTranslatableMedia =
+        tSticker ||
+        /^audio\//i.test(tMeta?.mimeType || '') ||
+        (Boolean(t.attachment) && !tVisual && !t.plaintext?.trim()) ||
+        (tCat === 'image' && /gif/i.test(tMeta?.mimeType || '') && isAutoCaption(text));
+      const translatableText =
+        !isNonTranslatableMedia &&
+        !isAutoCaption(text) &&
+        (t.messageType === 'text' || Boolean(text.trim()))
+          ? text.trim()
+          : '';
+      if (
+        onTranslate &&
+        showTranslateButton &&
+        translatableText.length > 0 &&
+        translatableText.length <= 4000
+      ) {
+        const msgTranslation = t.id === message.id ? translated : null;
+        const showingTranslation = Boolean(msgTranslation && !msgTranslation.showOriginal && !msgTranslation.error);
+        if (showingTranslation && onToggleOriginal) {
           list.push({
-            key: 'translate',
-            label: 'Translate',
+            key: 'translate-hide',
+            label: 'Hide Translation',
             icon: <Languages className={iconCls} />,
-            onSelect: () => onTranslate(t),
+            onSelect: () => onToggleOriginal(t.id),
           });
+        } else {
+          const detected = detectMessageLanguageCached(t.id, translatableText);
+          const sameAsTarget = detected !== null && detected.code === translateTargetCode;
+          const excluded =
+            detected !== null &&
+            Array.isArray(doNotTranslateCodes) &&
+            doNotTranslateCodes.includes(detected.code);
+          if (!sameAsTarget && !excluded) {
+            list.push({
+              key: 'translate',
+              label: 'Translate',
+              icon: <Languages className={iconCls} />,
+              onSelect: () => onTranslate(t),
+            });
+          }
         }
       }
     }
@@ -2057,47 +2101,73 @@ function MessageBubbleView({
                     }`}
                   >
                     <RichEmojiText
-                      text={
-                        translated && !translated.showOriginal ? translated.text : bodyText
-                      }
+                      text={bodyText}
                       highlightQuery={highlightQuery}
                       size="msg"
                       mentions={mentionCtx}
                     />
                   </p>
                   {translating && (
-                    <p
-                      className={`mt-1 flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 ${
-                        isVisualMedia ? 'px-2' : ''
-                      }`}
-                    >
-                      <Loader2 className="w-3 h-3 animate-spin text-[#00A884] shrink-0" />
-                      <span>Translating...</span>
-                    </p>
-                  )}
-                  {!translating && translated && (
                     <div
-                      className={`mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400 ${
-                        isVisualMedia ? 'px-2' : ''
+                      className={`mt-2 pt-2 border-t border-black/10 dark:border-white/10 space-y-1.5 ${
+                        isVisualMedia ? 'px-2 pb-1' : ''
+                      }`}
+                      aria-live="polite"
+                      aria-label="Translating message"
+                    >
+                      <div className="h-3 w-4/5 rounded bg-black/10 dark:bg-white/15 animate-pulse" />
+                      <div className="h-3 w-2/5 rounded bg-black/10 dark:bg-white/10 animate-pulse" />
+                    </div>
+                  )}
+                  {!translating && translated?.error && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTranslate?.(message);
+                      }}
+                      className={`mt-2 pt-2 border-t border-black/10 dark:border-white/10 w-full text-left text-[12px] text-rose-600 dark:text-rose-400 hover:underline ${
+                        isVisualMedia ? 'px-2 pb-1' : ''
                       }`}
                     >
-                      <span>
-                        {translated.showOriginal
-                          ? 'Original message'
-                          : `Translated from ${translated.detected}`}
-                      </span>
-                      {onToggleOriginal && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onToggleOriginal(message.id);
-                          }}
-                          className="font-semibold text-[#00A884] dark:text-[#25D366] hover:underline"
-                        >
-                          {translated.showOriginal ? 'Show translation' : 'Show original'}
-                        </button>
-                      )}
+                      Translation failed. Tap to retry.
+                    </button>
+                  )}
+                  {!translating && translated && !translated.error && !translated.showOriginal && (
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleOriginal?.(message.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onToggleOriginal?.(message.id);
+                        }
+                      }}
+                      title="Tap to hide translation"
+                      className={`mt-2 pt-2 border-t border-black/10 dark:border-white/10 cursor-pointer select-text ${
+                        isVisualMedia ? 'px-2 pb-1' : ''
+                      }`}
+                    >
+                      <p
+                        dir={isRtlLanguage(translated.to || translateTargetCode) ? 'rtl' : 'ltr'}
+                        className="text-[14.5px] leading-relaxed whitespace-pre-wrap break-words"
+                      >
+                        <RichEmojiText
+                          text={translated.text}
+                          highlightQuery={highlightQuery}
+                          size="msg"
+                          mentions={mentionCtx}
+                        />
+                      </p>
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                        <Languages className="w-3 h-3 text-[#00A884] shrink-0" />
+                        <span>Translated from {translated.detected}</span>
+                      </p>
                     </div>
                   )}
                 </>

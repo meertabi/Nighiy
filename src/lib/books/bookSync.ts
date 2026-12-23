@@ -151,6 +151,7 @@ let syncing: Promise<boolean> | null = null;
  * stay on the device, marked as not yet saved, and are sent on a later try).
  */
 export function syncLibrary(uid: string): Promise<boolean> {
+  if (!uid || uid.startsWith('guest:')) return Promise.resolve(false);
   if (isReadingPaused()) return Promise.resolve(false);
   if (!navigator.onLine) {
     notifyFailed();
@@ -205,6 +206,7 @@ export function syncLibrary(uid: string): Promise<boolean> {
 
 /** Unsaved changes on this device (positions, highlights, notes, bookmarks, settings)? */
 export async function hasUnsyncedChanges(uid: string): Promise<boolean> {
+  if (!uid || uid.startsWith('guest:')) return false;
   if (prefsDirty()) return true;
   try {
     return (await listAllBookRecords(uid)).some((b) => b.dirty);
@@ -213,7 +215,57 @@ export async function hasUnsyncedChanges(uid: string): Promise<boolean> {
   }
 }
 
+/** Merge guest local reading progress into a signed-in user library (newest updatedAt wins per book). */
+export async function mergeGuestBooksIntoUser(guestUid: string, userUid: string): Promise<number> {
+  if (!guestUid.startsWith('guest:') || !userUid || userUid.startsWith('guest:')) return 0;
+  const guestBooks = await listAllBookRecords(guestUid);
+  let mergedCount = 0;
+  for (const gb of guestBooks) {
+    if (gb.deletedAt) continue;
+    const existing = await getBook(userUid, gb.hash);
+    if (!existing) {
+      await putBook({
+        ...gb,
+        key: bookKey(userUid, gb.hash),
+        uid: userUid,
+        hasFile: false, // file remains stored under guest key unless re-downloaded
+        dirty: true,
+      });
+      mergedCount += 1;
+      continue;
+    }
+    const guestIsNewer = (gb.updatedAt || 0) > (existing.updatedAt || 0);
+    const mergedHighlights = mergeById(existing.highlights || [], gb.highlights || []);
+    const mergedBookmarks = mergeById(existing.bookmarks || [], gb.bookmarks || []);
+    if (guestIsNewer || mergedHighlights.length > (existing.highlights?.length || 0) || mergedBookmarks.length > (existing.bookmarks?.length || 0)) {
+      await putBook({
+        ...existing,
+        ...(guestIsNewer
+          ? {
+              location: gb.location,
+              progress: gb.progress,
+              chapter: gb.chapter,
+              status: gb.status,
+              openedAt: Math.max(existing.openedAt || 0, gb.openedAt || 0),
+              updatedAt: gb.updatedAt,
+            }
+          : {}),
+        highlights: mergedHighlights,
+        bookmarks: mergedBookmarks,
+        dirty: true,
+      });
+      mergedCount += 1;
+    }
+  }
+  if (mergedCount > 0) {
+    notifyChanged();
+    void pushDirty(userUid).catch(() => undefined);
+  }
+  return mergedCount;
+}
+
 export async function pushDirty(uid: string, records?: LocalBook[]): Promise<void> {
+  if (!uid || uid.startsWith('guest:')) return;
   if (isReadingPaused()) return;
   const all = records ?? (await listAllBookRecords(uid));
   const dirty = all.filter((b) => b.dirty);

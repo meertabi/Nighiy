@@ -49,6 +49,7 @@ import {
   type PendingOpen,
   importBookFile,
   lookupOpenedKey,
+  mergeGuestBooksIntoUser,
   pushDirty,
   rememberOpenedKey,
   syncLibrary,
@@ -59,9 +60,11 @@ import { navigateTo } from '../../lib/navigation.ts';
 import {
   addNativeBooksShortcut,
   isBooksAppLaunch,
+  isGuestBooksUserId,
   isRunningAsInstalledApp,
   nativeBooksShortcut,
   nativeBooksShortcutMessage,
+  peekGuestBooksUserId,
   rememberBooksUser,
 } from '../../lib/books/booksStandalone.ts';
 import { fontPlanFor } from '../../lib/books/bookLang.ts';
@@ -81,8 +84,10 @@ interface Props {
   standalone?: boolean;
   /** open the "Add to Home Screen" sheet right away */
   startWithAddToHome?: boolean;
-  /** open a specific Store book directly (e.g. from Miko's /book link) */
+  /** open a specific Store book directly (e.g. from Miko's /book link or /books/:id) */
   initialStoreBookId?: string | null;
+  /** navigate to sign in when a guest taps "Sign in to sync your library" */
+  onRequestSignIn?: () => void;
 }
 
 type Tab = 'home' | 'library' | 'store';
@@ -127,10 +132,14 @@ export default function P2PBooks({
   standalone = false,
   startWithAddToHome = false,
   initialStoreBookId = null,
+  onRequestSignIn,
 }: Props) {
+  const isGuest = isGuestBooksUserId(userId);
   const [books, setBooks] = useState<LocalBook[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const [tab, setTab] = useState<Tab>(() => (initialStoreBookId ? 'store' : 'home'));
+  const [tab, setTab] = useState<Tab>(() => (initialStoreBookId || isGuest ? 'store' : 'home'));
+  const [bookNotFoundId, setBookNotFoundId] = useState<string | null>(null);
+  const [mergePromptCount, setMergePromptCount] = useState<number>(0);
   const [filter, setFilter] = useState<Filter>('all');
   const [sort, setSort] = useState<Sort>('recent');
   const [grid, setGrid] = useState<boolean>(() => {
@@ -268,15 +277,37 @@ export default function P2PBooks({
     [reload, showToast, userId]
   );
 
-  // First load + sync + "Open in P2P Books" requests
+  // First load + sync (skipped in guest mode) + "Open in P2P Books" requests
   useEffect(() => {
     rememberBooksUser(userId);
     void reload();
-    setSyncing(true);
-    void syncLibrary(userId).finally(() => {
+    if (!isGuest) {
+      setSyncing(true);
+      void syncLibrary(userId).finally(() => {
+        setSyncing(false);
+        void reload();
+      });
+      // One-time merge prompt if guest reading progress exists on this device
+      const guestUid = peekGuestBooksUserId();
+      if (guestUid) {
+        const promptKey = `p2p_books_guest_merge_dismissed:${guestUid}:${userId}`;
+        let dismissed = false;
+        try {
+          dismissed = localStorage.getItem(promptKey) === '1';
+        } catch {
+          dismissed = false;
+        }
+        if (!dismissed) {
+          void listBooks(guestUid)
+            .then((gb) => {
+              if (gb.length > 0) setMergePromptCount(gb.length);
+            })
+            .catch(() => undefined);
+        }
+      }
+    } else {
       setSyncing(false);
-      void reload();
-    });
+    }
     const onChanged = () => void reload();
     const openRemote = async (p: PendingOpen) => {
       // Added before (same translation): open the saved copy instantly, no download.
@@ -378,6 +409,7 @@ export default function P2PBooks({
   useEffect(() => {
     if (!initialStoreBookId) {
       openedStoreIdRef.current = null;
+      setBookNotFoundId(null);
       return;
     }
     if (openedStoreIdRef.current === initialStoreBookId) return;
@@ -387,15 +419,16 @@ export default function P2PBooks({
       const match = list.find((b) => b.id === initialStoreBookId);
       if (match) {
         openedStoreIdRef.current = initialStoreBookId;
+        setBookNotFoundId(null);
         setStoreBook(match);
         return;
       }
     }
     if (store.status === 'ready') {
       openedStoreIdRef.current = initialStoreBookId;
-      showToast('That book is not currently available in the Store.', 'info');
+      setBookNotFoundId(initialStoreBookId);
     }
-  }, [initialStoreBookId, showToast, store.catalog, store.status, tab]);
+  }, [initialStoreBookId, store.catalog, store.status, tab]);
   const readStoreBook = useCallback((b: LocalBook) => {
     // Reading starts → BookReader turns reading mode on → the app is offline at once
     // (storeClient aborts every Store request still running).
@@ -624,7 +657,17 @@ export default function P2PBooks({
           </button>
         )}
         <div className="flex items-center gap-2">
-          {showAddHome && !syncing && !importing && (
+          {isGuest && (
+            <button
+              type="button"
+              onClick={() => (onRequestSignIn ? onRequestSignIn() : navigateTo('/login?next=/books'))}
+              className="pb-glass pb-pill pb-press h-9 px-3 flex items-center gap-1.5 text-[12px] font-semibold"
+              style={{ color: 'var(--pb-fg)' }}
+            >
+              Sign in to sync your library
+            </button>
+          )}
+          {!isGuest && showAddHome && !syncing && !importing && (
             <button
               type="button"
               onClick={openAddHome}
@@ -635,7 +678,7 @@ export default function P2PBooks({
               <SquarePlus className="w-[18px] h-[18px]" />
             </button>
           )}
-          {(syncing || importing) && (
+          {((!isGuest && syncing) || importing) && (
             <span className="pb-glass pb-pill h-9 px-3 flex items-center gap-1.5 text-[12px] font-semibold max-w-[46vw]">
               <Loader2 className="w-3.5 h-3.5 pb-spin shrink-0" />
               <span className="truncate">
@@ -708,42 +751,44 @@ export default function P2PBooks({
                       </section>
                     )}
 
-                    <section className="grid grid-cols-2 gap-3">
-                      <div className="pb-glass rounded-[24px] p-4 flex items-center gap-3">
-                        <svg width="54" height="54" viewBox="0 0 54 54" className="shrink-0 -rotate-90">
-                          <circle cx="27" cy="27" r="22" fill="none" stroke="rgba(127,127,127,.22)" strokeWidth="7" />
-                          <circle
-                            cx="27"
-                            cy="27"
-                            r="22"
-                            fill="none"
-                            stroke="#0a84ff"
-                            strokeWidth="7"
-                            strokeLinecap="round"
-                            strokeDasharray={`${Math.min(1, minutesToday / DAILY_GOAL_MIN) * 138.2} 138.2`}
-                          />
-                        </svg>
-                        <div className="min-w-0">
+                    {!isGuest && (
+                      <section className="grid grid-cols-2 gap-3">
+                        <div className="pb-glass rounded-[24px] p-4 flex items-center gap-3">
+                          <svg width="54" height="54" viewBox="0 0 54 54" className="shrink-0 -rotate-90">
+                            <circle cx="27" cy="27" r="22" fill="none" stroke="rgba(127,127,127,.22)" strokeWidth="7" />
+                            <circle
+                              cx="27"
+                              cy="27"
+                              r="22"
+                              fill="none"
+                              stroke="#0a84ff"
+                              strokeWidth="7"
+                              strokeLinecap="round"
+                              strokeDasharray={`${Math.min(1, minutesToday / DAILY_GOAL_MIN) * 138.2} 138.2`}
+                            />
+                          </svg>
+                          <div className="min-w-0">
+                            <p className="text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--pb-fg-2)' }}>
+                              Today
+                            </p>
+                            <p className="text-[17px] font-bold tabular-nums">
+                              {minutesToday} <span className="text-[13px] font-semibold">/ {DAILY_GOAL_MIN} min</span>
+                            </p>
+                          </div>
+                        </div>
+                        <div className="pb-glass rounded-[24px] p-4">
                           <p className="text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--pb-fg-2)' }}>
-                            Today
+                            This year
                           </p>
-                          <p className="text-[17px] font-bold tabular-nums">
-                            {minutesToday} <span className="text-[13px] font-semibold">/ {DAILY_GOAL_MIN} min</span>
+                          <p className="text-[17px] font-bold">
+                            {finishedThisYear} {finishedThisYear === 1 ? 'book' : 'books'} read
+                          </p>
+                          <p className="text-[12px] font-semibold" style={{ color: 'var(--pb-fg-2)' }}>
+                            {streak > 0 ? `${streak}-day streak` : 'Read today to start a streak'}
                           </p>
                         </div>
-                      </div>
-                      <div className="pb-glass rounded-[24px] p-4">
-                        <p className="text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--pb-fg-2)' }}>
-                          This year
-                        </p>
-                        <p className="text-[17px] font-bold">
-                          {finishedThisYear} {finishedThisYear === 1 ? 'book' : 'books'} read
-                        </p>
-                        <p className="text-[12px] font-semibold" style={{ color: 'var(--pb-fg-2)' }}>
-                          {streak > 0 ? `${streak}-day streak` : 'Read today to start a streak'}
-                        </p>
-                      </div>
-                    </section>
+                      </section>
+                    )}
 
                     <section>
                       <div className="flex items-center justify-between mb-3">
@@ -765,7 +810,27 @@ export default function P2PBooks({
               </motion.div>
             ) : tab === 'store' ? (
               <motion.div key="store" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.22 }}>
-                <StoreHome store={store} onOpen={setStoreBook} />
+                {bookNotFoundId ? (
+                  <div className="pb-glass rounded-[28px] p-8 text-center my-8 max-w-md mx-auto">
+                    <BookOpen className="w-10 h-10 mx-auto mb-3 opacity-60" />
+                    <h2 className="text-[22px] font-bold">Book not found</h2>
+                    <p className="text-[14px] mt-1.5" style={{ color: 'var(--pb-fg-2)' }}>
+                      This book link is invalid or the book is no longer in the Store.
+                    </p>
+                    <button
+                      type="button"
+                      className="pb-store-primary pb-press mt-5"
+                      onClick={() => {
+                        setBookNotFoundId(null);
+                        navigateTo('/books', { replace: true });
+                      }}
+                    >
+                      Back to Store
+                    </button>
+                  </div>
+                ) : (
+                  <StoreHome store={store} onOpen={setStoreBook} />
+                )}
               </motion.div>
             ) : (
               <motion.div key="library" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.22 }}>
@@ -819,7 +884,7 @@ export default function P2PBooks({
           {(
             [
               ['home', 'Home', <House key="h" className="w-[22px] h-[22px]" />],
-              ['library', 'Library', <Library key="l" className="w-[22px] h-[22px]" />],
+              ...(!isGuest ? [['library', 'Library', <Library key="l" className="w-[22px] h-[22px]" />]] : []),
               ['store', 'Store', <ShoppingBag key="s" className="w-[22px] h-[22px]" />],
             ] as [Tab, string, React.ReactNode][]
           ).map(([id, label, icon]) => (
@@ -834,6 +899,57 @@ export default function P2PBooks({
           <Plus className="w-7 h-7" strokeWidth={2.4} />
         </button>
       </div>
+
+      {/* ---------- one-time guest progress merge prompt ---------- */}
+      {!isGuest && mergePromptCount > 0 && (
+        <div className="absolute inset-0 z-40 flex items-end sm:items-center justify-center p-4 bg-black/45 backdrop-blur-xs">
+          <div className="pb-glass pb-glass-strong w-full max-w-sm rounded-[26px] p-5 text-center">
+            <h3 className="text-[19px] font-bold">Merge guest reading progress?</h3>
+            <p className="text-[14px] mt-1.5" style={{ color: 'var(--pb-fg-2)' }}>
+              You have {mergePromptCount} {mergePromptCount === 1 ? 'book' : 'books'} saved on this device before signing in. Newest progress wins per book.
+            </p>
+            <div className="mt-4 flex gap-2.5">
+              <button
+                type="button"
+                className="flex-1 h-10 rounded-full pb-store-secondary pb-press font-semibold"
+                onClick={() => {
+                  const guestUid = peekGuestBooksUserId();
+                  if (guestUid) {
+                    try {
+                      localStorage.setItem(`p2p_books_guest_merge_dismissed:${guestUid}:${userId}`, '1');
+                    } catch {
+                      // ignore
+                    }
+                  }
+                  setMergePromptCount(0);
+                }}
+              >
+                Not now
+              </button>
+              <button
+                type="button"
+                className="flex-1 h-10 rounded-full bg-[#0a84ff] text-white font-semibold pb-press"
+                onClick={() => {
+                  const guestUid = peekGuestBooksUserId();
+                  setMergePromptCount(0);
+                  if (!guestUid) return;
+                  try {
+                    localStorage.setItem(`p2p_books_guest_merge_dismissed:${guestUid}:${userId}`, '1');
+                  } catch {
+                    // ignore
+                  }
+                  void mergeGuestBooksIntoUser(guestUid, userId).then((n) => {
+                    void reload();
+                    showToast(n > 0 ? `Merged ${n} ${n === 1 ? 'book' : 'books'}.` : 'Library is already up to date.', 'success');
+                  });
+                }}
+              >
+                Merge
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ---------- sort / view menu ---------- */}
       <AnimatePresence>

@@ -25,7 +25,7 @@ import { DATA_DIR, db } from './db.ts';
 import { pgDb } from '../src/db/index.ts';
 import { platformSettings } from '../src/db/schema.ts';
 import { decryptServerEnvelope, encryptServerEnvelope, requireAdmin, requireAuth, type AuthedRequest } from './auth.ts';
-import { createLimiter } from './security.ts';
+import { createLimiter, extractClientIp, getSessionUserIdFast } from './security.ts';
 import {
   cancelB2LargeFile,
   deleteFileVersionFromB2,
@@ -436,6 +436,22 @@ export async function listPublicBooksForBot(): Promise<PublicShopBook[]> {
     .map(toPublic);
 }
 
+/** Read-only single public book lookup for /share/book/:id Open Graph preview page. */
+export async function getPublicBookById(id: string): Promise<PublicShopBook | null> {
+  const cleanId = String(id || '').trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(cleanId)) return null;
+  const { books } = await loadCatalog();
+  let b = books.get(cleanId);
+  if (!b) b = (await loadCatalog(true)).books.get(cleanId);
+  if (!b || b.hidden) return null;
+  return toPublic(b);
+}
+
+function isRestrictedShopBook(b: ShopBook): boolean {
+  const ext = b as ShopBook & { paid?: unknown; price?: unknown; isPrivate?: unknown };
+  return ext.paid === true || ext.isPrivate === true || (typeof ext.price === 'number' && ext.price > 0);
+}
+
 function adminView(b: ShopBook) {
   return {
     ...toPublic(b),
@@ -619,15 +635,18 @@ export function createBookShopRouter(): express.Router {
   const downloadLimiter = createLimiter({ name: 'bookstore_download', capacity: 40, refillPerSec: 40 / 600 });
   const catalogLimiter = createLimiter({ name: 'bookstore_catalog', capacity: 60, refillPerSec: 1 });
 
-  // ----------------------------- users -----------------------------------
-  router.get('/bookstore/catalog', requireAuth, async (req: AuthedRequest, res) => {
-    if (!catalogLimiter.take(req.userId || req.ip || 'x').ok) {
+  // ----------------------------- users (and guests) ----------------------
+  // Public catalog: contains no user-scoped fields (owned/progress/wanted).
+  router.get('/bookstore/catalog', async (req: AuthedRequest, res) => {
+    const ip = extractClientIp(req);
+    const uid = getSessionUserIdFast(req);
+    if (!catalogLimiter.take(uid ? `u:${uid}` : `ip:${ip}`).ok) {
       res.status(429).json({ error: 'Too many requests. Try again in a moment.' });
       return;
     }
     try {
       const { etag, body } = await publicCatalog();
-      res.setHeader('Cache-Control', 'private, no-cache');
+      res.setHeader('Cache-Control', 'public, max-age=30, must-revalidate');
       res.setHeader('ETag', etag);
       if (req.headers['if-none-match'] === etag) {
         res.status(304).end();
@@ -674,8 +693,10 @@ export function createBookShopRouter(): express.Router {
     }
   });
 
-  router.get('/bookstore/file/:id', requireAuth, async (req: AuthedRequest, res) => {
-    if (!downloadLimiter.take(req.userId || 'x').ok) {
+  router.get('/bookstore/file/:id', async (req: AuthedRequest, res) => {
+    const ip = extractClientIp(req);
+    const uid = getSessionUserIdFast(req);
+    if (!downloadLimiter.take(uid ? `u:${uid}` : `ip:${ip}`).ok) {
       res.status(429).json({ error: 'Too many downloads. Please wait a few minutes.' });
       return;
     }
@@ -684,6 +705,11 @@ export function createBookShopRouter(): express.Router {
     if (!b) b = (await loadCatalog(true)).books.get(String(req.params.id || ''));
     if (!b || b.hidden) {
       res.status(404).json({ error: 'This book is no longer in the Store.' });
+      return;
+    }
+    if (isRestrictedShopBook(b) && !uid) {
+      // No book detail leakage to unauthenticated callers
+      res.status(401).json({ error: 'Authentication required.' });
       return;
     }
     const range =

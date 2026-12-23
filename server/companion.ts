@@ -26,6 +26,20 @@ import { onlineUserIds, sendToUser } from './ws.ts';
 import { recallUserMemory, rememberFromTurn } from './gbrain.ts';
 import { handleStickerCommand, isStickerCommand } from './stickerPacks.ts';
 import { handleBookCommand, isBookCommand } from './bookBot.ts';
+import {
+  CompanionApiError,
+  callGroqChatCompletion,
+  classifyGroqError,
+  clearDiscoveredModelsCache,
+  getCandidateModels,
+  getGroqApiKey,
+  markGroqRateLimited,
+  markModelBlocked,
+  parseJsonObject,
+  type GroqMessage,
+} from './mikoClient.ts';
+
+export { CompanionApiError };
 
 export const COMPANION_USER_ID = 'companion-miko-001';
 export const COMPANION_USERNAME = 'miko';
@@ -33,191 +47,15 @@ export const COMPANION_DISPLAY_NAME = 'Miko';
 export const COMPANION_USER_CODE = 'P2P-000111-MIKO';
 export const COMPANION_AVATAR_URL = '/buddy/avatar.jpg';
 
-const GROQ_CHAT_COMPLETIONS_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const GROQ_MODELS_URL = 'https://api.groq.com/openai/v1/models';
-
-const CHAT_MODEL_PRIORITY = [
-  'qwen/qwen3.8-27b',
-  'llama-3.3-70b-versatile',
-  'openai/gpt-oss-120b',
-  'openai/gpt-oss-20b',
-  'llama-3.1-8b-instant',
-];
-
-const LITE_MODEL_PRIORITY = [
-  'qwen/qwen3.8-27b',
-  'llama-3.1-8b-instant',
-  'openai/gpt-oss-20b',
-  'openai/gpt-oss-120b',
-];
-
-const NON_CHAT_MODEL_RE = /(?:whisper|orpheus|prompt-guard|safeguard|tts|stt|\bguard\b)/i;
 const HKDF_INFO = Buffer.from('p2p-chats-e2ee-v1', 'utf8');
 const HKDF_ZERO_SALT = Buffer.alloc(32, 0);
 
-export class CompanionApiError extends Error {
-  status: number;
-  retryAfterSeconds?: number;
-  modelUnavailable?: boolean;
-  constructor(message: string, status = 503, retryAfterSeconds?: number, modelUnavailable = false) {
-    super(message);
-    this.name = 'CompanionApiError';
-    this.status = status;
-    this.retryAfterSeconds = retryAfterSeconds;
-    this.modelUnavailable = modelUnavailable;
-  }
-}
-
-const modelBlockedUntil = new Map<string, number>();
-let discoveredChatModelsCache: { models: string[]; expiresAt: number } | null = null;
 const reactionCache = new Map<
   string,
   { line: string; emotion: CompanionEmotion; expiresAt: number }
 >();
 
-function parseRetryDelaySeconds(rawMsg: string, retryAfterHeader?: string | null): number | undefined {
-  if (retryAfterHeader) {
-    const hdrNum = Number(retryAfterHeader);
-    if (Number.isFinite(hdrNum) && hdrNum > 0) {
-      return Math.max(5, Math.ceil(hdrNum));
-    }
-  }
-  const secMatch = rawMsg.match(/retryDelay["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)s/i);
-  if (secMatch) {
-    return Math.max(5, Math.ceil(Number(secMatch[1])));
-  }
-  const pleaseMatch = rawMsg.match(/(?:retry|try again)\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s/i);
-  if (pleaseMatch) {
-    const hrs = Number(pleaseMatch[1] || 0);
-    const mins = Number(pleaseMatch[2] || 0);
-    const secs = Number(pleaseMatch[3] || 0);
-    return Math.max(5, Math.ceil(hrs * 3600 + mins * 60 + secs));
-  }
-  return undefined;
-}
 
-function classifyGroqError(err: unknown, httpStatus?: number, retryAfterHeader?: string | null): CompanionApiError {
-  const rawMsg = err instanceof Error ? err.message : String(err || '');
-  const lower = rawMsg.toLowerCase();
-
-  if (
-    httpStatus === 429 ||
-    lower.includes('429') ||
-    lower.includes('rate_limit') ||
-    lower.includes('rate limit') ||
-    lower.includes('quota') ||
-    lower.includes('too many requests')
-  ) {
-    const retryAfterSeconds = parseRetryDelaySeconds(rawMsg, retryAfterHeader) ?? 30;
-    return new CompanionApiError(
-      'Miko is resting for a moment because the Groq rate limit was reached. Please retry shortly.',
-      429,
-      retryAfterSeconds
-    );
-  }
-
-  if (
-    httpStatus === 404 ||
-    lower.includes('model_not_found') ||
-    lower.includes('model_decommissioned') ||
-    lower.includes('does not exist') ||
-    lower.includes('do not have access')
-  ) {
-    return new CompanionApiError(
-      'Selected Miko model is currently unavailable on this Groq project. Trying another model.',
-      503,
-      undefined,
-      true
-    );
-  }
-
-  if (
-    httpStatus === 401 ||
-    httpStatus === 403 ||
-    lower.includes('invalid_api_key') ||
-    lower.includes('invalid api key') ||
-    lower.includes('authentication') ||
-    lower.includes('api key')
-  ) {
-    return new CompanionApiError(
-      'Groq API key is missing or invalid. Please check GROQ_API_KEY from console.groq.com in Settings > Secrets.',
-      403
-    );
-  }
-
-  return new CompanionApiError('Unable to reach Miko right now. Please try again in a moment.', 503);
-}
-
-function isModelBlocked(model: string): boolean {
-  const until = modelBlockedUntil.get(model);
-  if (!until) return false;
-  if (Date.now() >= until) {
-    modelBlockedUntil.delete(model);
-    return false;
-  }
-  return true;
-}
-
-function markModelBlocked(model: string, retryAfterSeconds?: number): void {
-  const waitSecs = Math.min(Math.max(retryAfterSeconds ?? 45, 15), 3600);
-  modelBlockedUntil.set(model, Date.now() + waitSecs * 1000);
-}
-
-async function discoverGroqChatModels(): Promise<string[]> {
-  if (discoveredChatModelsCache && discoveredChatModelsCache.expiresAt > Date.now()) {
-    return discoveredChatModelsCache.models;
-  }
-
-  try {
-    const apiKey = getGroqApiKey();
-    const res = await fetch(GROQ_MODELS_URL, {
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-      },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) {
-      return [];
-    }
-    const payload = (await res.json()) as {
-      data?: Array<{ id?: string; active?: boolean }>;
-    };
-    const models = (payload.data || [])
-      .filter((item) => item && item.id && item.active !== false && !NON_CHAT_MODEL_RE.test(item.id))
-      .map((item) => item.id as string);
-
-    if (models.length > 0) {
-      discoveredChatModelsCache = {
-        models,
-        expiresAt: Date.now() + 10 * 60 * 1000,
-      };
-    }
-    return models;
-  } catch {
-    return [];
-  }
-}
-
-async function getCandidateModels(mode: 'chat' | 'lite'): Promise<string[]> {
-  const priority = mode === 'chat' ? CHAT_MODEL_PRIORITY : LITE_MODEL_PRIORITY;
-  const discovered = await discoverGroqChatModels();
-
-  const ordered =
-    discovered.length > 0
-      ? [
-          ...priority.filter((m) => discovered.includes(m)),
-          ...discovered.filter((m) => !priority.includes(m)),
-        ]
-      : [...priority];
-
-  const unblocked = ordered.filter((m) => !isModelBlocked(m));
-  if (unblocked.length > 0) {
-    return unblocked;
-  }
-
-  // All discovered models are temporarily rate-limited; try soonest-expiring first
-  return [...ordered].sort((a, b) => (modelBlockedUntil.get(a) ?? 0) - (modelBlockedUntil.get(b) ?? 0));
-}
 
 export type CompanionEmotion =
   | 'love'
@@ -546,107 +384,7 @@ export async function ensureCompanionConversationForUser(userId: string): Promis
   return conv.id;
 }
 
-function getGroqApiKey(): string {
-  const apiKey = process.env.GROQ_API_KEY;
-  if (!apiKey || !apiKey.trim()) {
-    throw new CompanionApiError(
-      'Groq API key is not configured yet. Please add GROQ_API_KEY from console.groq.com in Settings > Secrets.',
-      503
-    );
-  }
-  return apiKey.trim();
-}
 
-type GroqMessage = {
-  role: 'system' | 'user' | 'assistant';
-  content: string;
-};
-
-function parseJsonObject<T>(raw: string): T {
-  const stripped = raw
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .trim();
-  const unfenced = stripped
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-  try {
-    return JSON.parse(unfenced) as T;
-  } catch {
-    const start = unfenced.indexOf('{');
-    const end = unfenced.lastIndexOf('}');
-    if (start !== -1 && end > start) {
-      return JSON.parse(unfenced.slice(start, end + 1)) as T;
-    }
-    throw new Error('Malformed JSON response from Groq');
-  }
-}
-
-async function callGroqChatCompletion(params: {
-  model: string;
-  messages: GroqMessage[];
-  temperature?: number;
-  maxCompletionTokens?: number;
-  useJsonMode?: boolean;
-  includeReasoningEffort?: boolean;
-  reasoningEffort?: 'low' | 'medium';
-}): Promise<string> {
-  const apiKey = getGroqApiKey();
-  const useReasoningEffort =
-    params.includeReasoningEffort !== false && params.model.startsWith('openai/gpt-oss');
-
-  // qwen/qwen3.8-27b enforces a strict 1000 OTPM cap on Groq free/on-demand tier
-  const requestedMax = params.maxCompletionTokens ?? 750;
-  const effectiveMax = params.model.includes('qwen3') ? Math.min(requestedMax, 750) : requestedMax;
-
-  const body: Record<string, unknown> = {
-    model: params.model,
-    messages: params.messages,
-    temperature: params.temperature ?? 0.72,
-    max_completion_tokens: effectiveMax,
-  };
-  if (params.useJsonMode !== false) {
-    body.response_format = { type: 'json_object' };
-  }
-  if (useReasoningEffort) {
-    body.reasoning_effort = params.reasoningEffort ?? 'medium';
-  }
-
-  const res = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(20000),
-  });
-
-  const retryAfterHeader = res.headers.get('retry-after');
-  const rawBody = await res.text();
-
-  if (!res.ok) {
-    const lowerErr = rawBody.toLowerCase();
-    // If reasoning_effort isn't accepted by this model, retry once without it
-    if (res.status === 400 && useReasoningEffort && lowerErr.includes('reasoning_effort')) {
-      return callGroqChatCompletion({ ...params, includeReasoningEffort: false });
-    }
-    // If Groq rejects strict json_object validation or response_format, retry once without response_format
-    if (
-      res.status === 400 &&
-      params.useJsonMode !== false &&
-      (lowerErr.includes('json_validate_failed') || lowerErr.includes('response_format'))
-    ) {
-      return callGroqChatCompletion({ ...params, useJsonMode: false });
-    }
-    throw classifyGroqError(new Error(rawBody || `HTTP ${res.status}`), res.status, retryAfterHeader);
-  }
-
-  const data = JSON.parse(rawBody) as {
-    choices?: Array<{ message?: { content?: string | null } }>;
-  };
-  return (data.choices?.[0]?.message?.content || '').trim();
-}
 
 function buildPersonaSystemInstruction(userDisplayName: string, timeOfDay: string, languageRule?: string): string {
   return [
@@ -1194,12 +932,13 @@ export async function handleCompanionChatReply(params: {
           lastError = classified;
           if (classified.status === 429) {
             markModelBlocked(modelName, classified.retryAfterSeconds);
+            markGroqRateLimited(classified.retryAfterSeconds);
             console.warn(`[companion] ${modelName} rate-limited (${classified.retryAfterSeconds ?? 30}s), trying next available model.`);
             continue;
           }
           if (classified.modelUnavailable) {
             markModelBlocked(modelName, 600);
-            discoveredChatModelsCache = null;
+            clearDiscoveredModelsCache();
             console.warn(`[companion] ${modelName} unavailable on this Groq project, trying next available model.`);
             continue;
           }
@@ -1424,11 +1163,12 @@ export async function generateBuddyReaction(params: {
       lastError = classified;
       if (classified.status === 429) {
         markModelBlocked(modelName, classified.retryAfterSeconds);
+        markGroqRateLimited(classified.retryAfterSeconds);
         continue;
       }
       if (classified.modelUnavailable) {
         markModelBlocked(modelName, 600);
-        discoveredChatModelsCache = null;
+        clearDiscoveredModelsCache();
         continue;
       }
       if (classified.status === 403) {

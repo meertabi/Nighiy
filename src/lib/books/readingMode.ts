@@ -48,13 +48,17 @@ function installGate(): void {
 
 /** Direct request that bypasses the gate (only used for the reading on/off signal itself). */
 function signalServer(on: boolean): Promise<void> {
+  const token = getAuthToken();
+  if (!token) {
+    // Guest / signed-out reader: never call /api/books/reading.
+    return Promise.resolve();
+  }
   installGate();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
+    Authorization: `Bearer ${token}`,
   };
-  const token = getAuthToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
   const req = nativeFetch!('/api/books/reading', {
     method: 'POST',
     credentials: 'include',

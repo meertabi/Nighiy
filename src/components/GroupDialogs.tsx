@@ -10,6 +10,7 @@ import {
   Check,
   Copy,
   Crown,
+  Languages,
   Link2,
   Link2Off,
   Loader2,
@@ -407,6 +408,8 @@ export function GroupInfoSheet({
   onDeclineRequest,
   onNotice,
   onSaveWelcome,
+  translateEntireChat = false,
+  onToggleTranslateEntireChat,
 }: {
   open: boolean;
   group: GroupInfo | null;
@@ -428,6 +431,8 @@ export function GroupInfoSheet({
   onNotice?: (text: string) => void;
   /** Round 43: admins save the welcome message ('' = off). */
   onSaveWelcome?: (text: string) => Promise<void>;
+  translateEntireChat?: boolean;
+  onToggleTranslateEntireChat?: () => void;
 }) {
   const [mode, setMode] = useState<'info' | 'add'>('info');
   const [welcomeDraft, setWelcomeDraft] = useState<string | null>(null);
@@ -616,6 +621,31 @@ export function GroupInfoSheet({
               {error && <p className="px-4 pb-2 text-xs text-red-500 text-center">{error}</p>}
 
               <div className="px-2">
+                {onToggleTranslateEntireChat && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={translateEntireChat}
+                    onClick={onToggleTranslateEntireChat}
+                    className="w-full flex items-center justify-between gap-3 px-2.5 py-2.5 mb-1 rounded-2xl text-left hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                  >
+                    <span className="flex items-center gap-3 min-w-0">
+                      <span className="w-9 h-9 rounded-full bg-[#00A884]/15 text-[#00A884] flex items-center justify-center shrink-0">
+                        <Languages className="w-4 h-4" />
+                      </span>
+                      <span className="text-sm font-semibold">Translate Entire Chat</span>
+                    </span>
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-xs font-semibold shrink-0 ${
+                        translateEntireChat
+                          ? 'bg-[#21C063] text-white'
+                          : 'bg-slate-200 dark:bg-zinc-700 text-slate-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      {translateEntireChat ? 'On' : 'Off'}
+                    </span>
+                  </button>
+                )}
                 {isAdmin && roomLeft > 0 && (
                   <button
                     type="button"
