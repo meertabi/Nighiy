@@ -423,11 +423,24 @@ async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> 
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  const res = await fetch(url, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  const ownController = options.signal ? null : new AbortController();
+  const timeoutId = ownController ? window.setTimeout(() => ownController.abort(), 30_000) : null;
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      headers,
+      credentials: 'include',
+      signal: options.signal ?? ownController?.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Request timed out. Please try again.');
+    }
+    throw err;
+  } finally {
+    if (timeoutId !== null) window.clearTimeout(timeoutId);
+  }
   if (!res.ok) {
     const retryAfterSec =
       res.status === 429 ? parseRetryAfterHeader(res.headers.get('Retry-After')) : null;

@@ -6,6 +6,36 @@ const DB_VERSION = 1;
 const STORE_NAME = 'items';
 const MAX_TRANSLATION_CHARS = 4000;
 const MAX_ROWS_PER_USER = 2000;
+const IDB_TIMEOUT_MS = 1500;
+const TRANSLATE_REQUEST_TIMEOUT_MS = 36000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, ms);
+    promise.then(
+      (value) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        }
+      },
+      () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallback);
+        }
+      }
+    );
+  });
+}
 
 export interface CachedTranslation {
   text: string;
@@ -98,13 +128,18 @@ export async function getCachedTranslation(
   if (mem) return mem;
   if (!hasIndexedDb()) return null;
   try {
-    const db = await openDb();
-    const row = await new Promise<StoredTranslationRow | undefined>((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(key);
-      req.onsuccess = () => resolve(req.result as StoredTranslationRow | undefined);
-      req.onerror = () => resolve(undefined);
-    });
+    const db = await withTimeout(openDb(), IDB_TIMEOUT_MS, null);
+    if (!db) return null;
+    const row = await withTimeout<StoredTranslationRow | undefined>(
+      new Promise<StoredTranslationRow | undefined>((resolve) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).get(key);
+        req.onsuccess = () => resolve(req.result as StoredTranslationRow | undefined);
+        req.onerror = () => resolve(undefined);
+      }),
+      IDB_TIMEOUT_MS,
+      undefined
+    );
     if (!row || typeof row.text !== 'string') return null;
     const hit: CachedTranslation = {
       text: row.text,
@@ -127,33 +162,38 @@ async function saveCachedTranslation(
   memoryCache.set(key, value);
   if (!hasIndexedDb()) return;
   try {
-    const db = await openDb();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.put({ key, userId, ...value } satisfies StoredTranslationRow);
+    const db = await withTimeout(openDb(), IDB_TIMEOUT_MS, null);
+    if (!db) return;
+    await withTimeout<void>(
+      new Promise<void>((resolve) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        store.put({ key, userId, ...value } satisfies StoredTranslationRow);
 
-      // Trim oldest rows per user to keep device storage bounded
-      const idx = store.index('by_user_saved');
-      const range = IDBKeyRange.bound([userId, -Infinity], [userId, Infinity]);
-      const countReq = idx.count(range);
-      countReq.onsuccess = () => {
-        let extra = countReq.result - MAX_ROWS_PER_USER;
-        if (extra <= 0) return;
-        const cursorReq = idx.openKeyCursor(range);
-        cursorReq.onsuccess = () => {
-          const cursor = cursorReq.result;
-          if (!cursor || extra <= 0) return;
-          store.delete(cursor.primaryKey);
-          extra -= 1;
-          cursor.continue();
+        // Trim oldest rows per user to keep device storage bounded
+        const idx = store.index('by_user_saved');
+        const range = IDBKeyRange.bound([userId, -Infinity], [userId, Infinity]);
+        const countReq = idx.count(range);
+        countReq.onsuccess = () => {
+          let extra = countReq.result - MAX_ROWS_PER_USER;
+          if (extra <= 0) return;
+          const cursorReq = idx.openKeyCursor(range);
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor || extra <= 0) return;
+            store.delete(cursor.primaryKey);
+            extra -= 1;
+            cursor.continue();
+          };
         };
-      };
 
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      }),
+      IDB_TIMEOUT_MS,
+      undefined
+    );
   } catch {
     // Cache failure is non-fatal
   }
@@ -175,10 +215,23 @@ export async function translateMessage(
   const cached = await getCachedTranslation(userId, clean, targetLang);
   if (cached) return cached;
 
-  const res = await apiRequest<{ text: string; detected?: string }>('/translate', {
-    method: 'POST',
-    body: JSON.stringify({ text: clean, to: targetLang }),
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), TRANSLATE_REQUEST_TIMEOUT_MS);
+  let res: { text: string; detected?: string };
+  try {
+    res = await apiRequest<{ text: string; detected?: string }>('/translate', {
+      method: 'POST',
+      body: JSON.stringify({ text: clean, to: targetLang }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Translation timed out. Please try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 
   if (!res || typeof res.text !== 'string' || !res.text.trim()) {
     throw new Error('Translation returned empty text.');
@@ -193,7 +246,7 @@ export async function translateMessage(
 
   if (userId) {
     const key = await makeCacheKey(userId, clean, targetLang);
-    await saveCachedTranslation(userId, key, entry);
+    void saveCachedTranslation(userId, key, entry);
   }
   return entry;
 }

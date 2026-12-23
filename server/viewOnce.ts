@@ -3,7 +3,7 @@ import path from 'node:path';
 import express from 'express';
 import { deleteFileVersionFromB2, isB2Configured } from './b2.ts';
 import { UPLOADS_DIR, db } from './db.ts';
-import { type AuthedRequest, rateLimit, requireAuth, verifyCookieCsrf } from './auth.ts';
+import { type AuthedRequest, rateLimit, requireAuth } from './auth.ts';
 
 async function purgeAttachmentMedia(messageId: string): Promise<void> {
   const atts = db
@@ -47,7 +47,6 @@ export function createViewOnceRouter() {
   router.post(
     '/messages/:messageId/view-once/open',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('view_once_open', 60, 60_000),
     (req: AuthedRequest, res) => {
       const msgId = String(req.params.messageId || '').trim();
@@ -105,7 +104,6 @@ export function createViewOnceRouter() {
   router.post(
     '/messages/:messageId/view-once/close',
     requireAuth,
-    verifyCookieCsrf,
     async (req: AuthedRequest, res) => {
       const msgId = String(req.params.messageId || '').trim();
       const userId = req.userId!;

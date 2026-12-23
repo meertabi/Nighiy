@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import { db } from './db.ts';
-import { type AuthedRequest, rateLimit, requireAuth, verifyCookieCsrf } from './auth.ts';
+import { type AuthedRequest, rateLimit, requireAuth } from './auth.ts';
 import {
   callGroqChatCompletion,
   getCandidateModels,
@@ -40,7 +40,6 @@ export function createBookVocabRouter() {
   router.post(
     '/books/vocabulary',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('book_vocab_save', 120, 60_000),
     (req: AuthedRequest, res) => {
       const b = (req.body || {}) as Record<string, unknown>;
@@ -87,7 +86,6 @@ export function createBookVocabRouter() {
   router.delete(
     '/books/vocabulary/:id',
     requireAuth,
-    verifyCookieCsrf,
     (req: AuthedRequest, res) => {
       const id = String(req.params.id || '').trim();
       db.prepare('DELETE FROM book_vocabulary WHERE id = ? AND user_id = ?').run(id, req.userId!);

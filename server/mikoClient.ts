@@ -189,19 +189,25 @@ export function markModelBlocked(model: string, retryAfterSeconds?: number): voi
 
 export async function discoverGroqChatModels(
   fetchImpl: typeof fetch = fetch,
-  allowCache = true
+  allowCache = true,
+  timeoutMs = 8000,
+  apiKeyOverride?: string
 ): Promise<string[]> {
-  if (allowCache && discoveredChatModelsCache && discoveredChatModelsCache.expiresAt > Date.now()) {
+  const defaultKey = process.env.GROQ_API_KEY?.trim() || '';
+  const overrideTrimmed = apiKeyOverride?.trim() || '';
+  const isOverride = Boolean(overrideTrimmed && overrideTrimmed !== defaultKey);
+
+  if (!isOverride && allowCache && discoveredChatModelsCache && discoveredChatModelsCache.expiresAt > Date.now()) {
     return discoveredChatModelsCache.models;
   }
 
   try {
-    const apiKey = getGroqApiKey();
+    const apiKey = overrideTrimmed || getGroqApiKey();
     const res = await fetchImpl(GROQ_MODELS_URL, {
       headers: {
         Authorization: `Bearer ${apiKey}`,
       },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(Math.max(1500, timeoutMs)),
     });
     if (!res.ok) {
       return [];
@@ -213,7 +219,7 @@ export async function discoverGroqChatModels(
       .filter((item) => item && item.id && item.active !== false && !NON_CHAT_MODEL_RE.test(item.id))
       .map((item) => item.id as string);
 
-    if (models.length > 0) {
+    if (!isOverride && models.length > 0) {
       discoveredChatModelsCache = {
         models,
         expiresAt: Date.now() + 10 * 60 * 1000,
@@ -231,6 +237,8 @@ export async function getCandidateModels(
     preferredModels?: string[];
     allowAutoDiscovery?: boolean;
     fetchImpl?: typeof fetch;
+    discoveryTimeoutMs?: number;
+    apiKeyOverride?: string;
   }
 ): Promise<string[]> {
   const basePriority =
@@ -240,15 +248,19 @@ export async function getCandidateModels(
         ? CHAT_MODEL_PRIORITY
         : LITE_MODEL_PRIORITY;
   const allowAuto = options?.allowAutoDiscovery !== false;
-  const discovered = allowAuto ? await discoverGroqChatModels(options?.fetchImpl ?? fetch) : [];
+  const discovered = allowAuto
+    ? await discoverGroqChatModels(
+        options?.fetchImpl ?? fetch,
+        true,
+        options?.discoveryTimeoutMs ?? 8000,
+        options?.apiKeyOverride
+      )
+    : [];
 
   const ordered: string[] = [];
   if (discovered.length > 0) {
     for (const m of basePriority) {
       if (discovered.includes(m) && !ordered.includes(m)) ordered.push(m);
-    }
-    for (const m of basePriority) {
-      if (!ordered.includes(m)) ordered.push(m);
     }
     for (const m of discovered) {
       if (!ordered.includes(m)) ordered.push(m);
@@ -257,6 +269,13 @@ export async function getCandidateModels(
     for (const m of basePriority) {
       if (!ordered.includes(m)) ordered.push(m);
     }
+  }
+
+  const defaultKey = process.env.GROQ_API_KEY?.trim() || '';
+  const overrideTrimmed = options?.apiKeyOverride?.trim() || '';
+  const isOverride = Boolean(overrideTrimmed && overrideTrimmed !== defaultKey);
+  if (isOverride) {
+    return ordered;
   }
 
   const unblocked = ordered.filter((m) => !isModelBlocked(m));
@@ -297,13 +316,25 @@ export async function callGroqChatCompletion(params: {
   includeReasoningEffort?: boolean;
   reasoningEffort?: 'low' | 'medium';
   timeoutMs?: number;
+  deadlineAt?: number;
   fetchImpl?: typeof fetch;
   userAgent?: string;
+  apiKeyOverride?: string;
 }): Promise<string> {
-  const apiKey = getGroqApiKey();
+  const defaultKey = process.env.GROQ_API_KEY?.trim() || '';
+  const overrideTrimmed = params.apiKeyOverride?.trim() || '';
+  const isOverride = Boolean(overrideTrimmed && overrideTrimmed !== defaultKey);
+  const apiKey = overrideTrimmed || getGroqApiKey();
   const fetchFn = params.fetchImpl ?? fetch;
   const useReasoningEffort =
     params.includeReasoningEffort !== false && params.model.startsWith('openai/gpt-oss');
+
+  const deadlineAt = params.deadlineAt ?? Date.now() + (params.timeoutMs ?? 20000);
+  const remainingMs = deadlineAt - Date.now();
+  if (remainingMs <= 500) {
+    throw new CompanionApiError('Translation request timed out. Please try again.', 504);
+  }
+  const effectiveTimeoutMs = Math.max(1500, Math.min(params.timeoutMs ?? 20000, remainingMs));
 
   // qwen/qwen3.8-27b enforces a strict 1000 OTPM cap on Groq free/on-demand tier
   const requestedMax = params.maxCompletionTokens ?? 750;
@@ -330,37 +361,49 @@ export async function callGroqChatCompletion(params: {
     headers['User-Agent'] = params.userAgent;
   }
 
-  const res = await fetchFn(GROQ_CHAT_COMPLETIONS_URL, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(params.timeoutMs ?? 20000),
-  });
+  let res: Response;
+  try {
+    res = await fetchFn(GROQ_CHAT_COMPLETIONS_URL, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
+    });
+  } catch (err) {
+    const isTimeout =
+      err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    if (isTimeout) {
+      throw new CompanionApiError('Request timed out waiting for Groq. Trying again.', 504);
+    }
+    throw err;
+  }
 
   const retryAfterHeader = res.headers.get('retry-after');
   const rawBody = await res.text();
 
   if (!res.ok) {
     const lowerErr = rawBody.toLowerCase();
-    // If reasoning_effort isn't accepted by this model, retry once without it
+    // If reasoning_effort isn't accepted by this model, retry once without it within the same deadline
     if (res.status === 400 && useReasoningEffort && lowerErr.includes('reasoning_effort')) {
-      return callGroqChatCompletion({ ...params, includeReasoningEffort: false });
+      return callGroqChatCompletion({ ...params, deadlineAt, includeReasoningEffort: false });
     }
-    // If Groq rejects strict json_object validation or response_format, retry once without response_format
+    // If Groq rejects strict json_object validation or response_format, retry once without response_format within the same deadline
     if (
       res.status === 400 &&
       params.useJsonMode !== false &&
       (lowerErr.includes('json_validate_failed') || lowerErr.includes('response_format'))
     ) {
-      return callGroqChatCompletion({ ...params, useJsonMode: false });
+      return callGroqChatCompletion({ ...params, deadlineAt, useJsonMode: false });
     }
     const classified = classifyGroqError(new Error(rawBody || `HTTP ${res.status}`), res.status, retryAfterHeader);
-    if (classified.status === 429) {
-      markModelBlocked(params.model, classified.retryAfterSeconds);
-      markGroqRateLimited(classified.retryAfterSeconds);
-    } else if (classified.modelUnavailable) {
-      markModelBlocked(params.model, 600);
-      clearDiscoveredModelsCache();
+    if (!isOverride) {
+      if (classified.status === 429) {
+        markModelBlocked(params.model, classified.retryAfterSeconds);
+        markGroqRateLimited(classified.retryAfterSeconds);
+      } else if (classified.modelUnavailable) {
+        markModelBlocked(params.model, 600);
+        clearDiscoveredModelsCache();
+      }
     }
     throw classified;
   }

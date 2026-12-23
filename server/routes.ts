@@ -8986,7 +8986,6 @@ export function createApiRouter(): express.Router {
   router.post(
     '/translate',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('msg-translate', 30, 60_000),
     async (req: AuthedRequest, res) => {
       const body = (req.body || {}) as Record<string, unknown>;
@@ -9057,7 +9056,6 @@ export function createApiRouter(): express.Router {
   router.put(
     '/settings/translation',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('msg-translate-prefs', 60, 60_000),
     (req: AuthedRequest, res) => {
       const settings = sanitizeTranslationPrefs(req.body);
@@ -9091,7 +9089,6 @@ export function createApiRouter(): express.Router {
   router.put(
     '/conversations/:id/translate',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('conv-translate-pref', 60, 60_000),
     (req: AuthedRequest, res) => {
       const convId = String(req.params.id || '').trim();

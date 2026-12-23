@@ -396,7 +396,7 @@ export function ChatWorkspace({
   } = useCalls();
 
   const buddyPrefs = useBuddyPrefs();
-  const buddyFeatureEnabled = platformStatus?.p2pBuddyEnabled !== false;
+  const buddyFeatureEnabled = platformStatus?.p2pBuddyEnabled === true;
 
   const [conversations, setConversations] = useState<ConversationSummary[]>(() =>
     readCachedConversationsList(user?.id)
@@ -4831,7 +4831,7 @@ export function ChatWorkspace({
       const targetCode = translationSettings.targetLanguage || 'en';
       const targetName = getLanguageByCode(targetCode)?.name || 'English';
 
-      const cached = await getCachedTranslation(user.id, text, targetName);
+      const cached = await getCachedTranslation(user.id, text, targetName).catch(() => null);
       if (cached) {
         setTranslatedMap((prev) => {
           const next = new Map(prev);
@@ -9690,7 +9690,7 @@ export function ChatWorkspace({
         </React.Suspense>
       )}
 
-      {!activeCall && (
+      {!activeCall && buddyFeatureEnabled && buddyPrefs.enabled && !buddyPrefs.hidden && (
         <P2PBuddyChitanda
           adminEnabled={buddyFeatureEnabled}
           suspended={Boolean(

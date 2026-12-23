@@ -1,6 +1,6 @@
 import express from 'express';
 import { db } from './db.ts';
-import { type AuthedRequest, rateLimit, requireAuth, verifyCookieCsrf } from './auth.ts';
+import { type AuthedRequest, rateLimit, requireAuth } from './auth.ts';
 
 function isoWeekKey(date: Date): string {
   const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
@@ -94,7 +94,6 @@ export function createReadingGoalRouter() {
   router.put(
     '/books/goal',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('book_goal_put', 60, 60_000),
     (req: AuthedRequest, res) => {
       const userId = req.userId!;
@@ -144,7 +143,6 @@ export function createReadingGoalRouter() {
   router.post(
     '/books/goal/repair',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('book_goal_repair', 10, 60_000),
     (req: AuthedRequest, res) => {
       const userId = req.userId!;

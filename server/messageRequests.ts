@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import { db } from './db.ts';
-import { type AuthedRequest, isBlockedBetween, rateLimit, requireAuth, verifyCookieCsrf } from './auth.ts';
+import { type AuthedRequest, isBlockedBetween, rateLimit, requireAuth } from './auth.ts';
+import { isGroupPairKey } from './groups.ts';
 
 export type MessageRequestState = 'accepted' | 'request' | 'declined' | 'blocked';
 
@@ -11,14 +12,14 @@ export function checkMessageRequestSendGate(
   options: { isAttachment?: boolean; isCall?: boolean } = {}
 ): { allowed: boolean; status?: number; error?: string; requestState: MessageRequestState } {
   const conv = db
-    .prepare('SELECT is_group, request_state, requested_by FROM conversations WHERE id = ?')
+    .prepare('SELECT participant_pair_key, request_state, requested_by FROM conversations WHERE id = ?')
     .get(conversationId) as
-    | { is_group?: number; request_state?: string; requested_by?: string | null }
+    | { participant_pair_key?: string | null; request_state?: string; requested_by?: string | null }
     | undefined;
   if (!conv) {
     return { allowed: false, status: 404, error: 'Conversation not found.', requestState: 'blocked' };
   }
-  if (conv.is_group) {
+  if (isGroupPairKey(conv.participant_pair_key)) {
     return { allowed: true, requestState: 'accepted' };
   }
 
@@ -145,7 +146,6 @@ export function createMessageRequestsRouter() {
   router.post(
     '/conversations/:id/request/accept',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('req_accept', 60, 60_000),
     (req: AuthedRequest, res) => {
       const convId = String(req.params.id || '').trim();
@@ -179,7 +179,6 @@ export function createMessageRequestsRouter() {
   router.post(
     '/conversations/:id/request/decline',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('req_decline', 60, 60_000),
     (req: AuthedRequest, res) => {
       const convId = String(req.params.id || '').trim();

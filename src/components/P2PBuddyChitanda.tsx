@@ -507,7 +507,29 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
   useEffect(() => {
     if (!prefs.voiceEnabled || !prefs.enabled || prefs.hidden) stopBuddyVoice();
   }, [prefs.voiceEnabled, prefs.enabled, prefs.hidden]);
-  useEffect(() => () => stopBuddyVoice(), []);
+  useEffect(() => {
+    if (!isVisible) {
+      setWheel(null);
+      const d = dragRef.current;
+      d.active = false;
+      d.wheelOpened = false;
+      if (d.longPressTimer !== null) {
+        window.clearTimeout(d.longPressTimer);
+        d.longPressTimer = null;
+      }
+    }
+  }, [isVisible]);
+  useEffect(
+    () => () => {
+      stopBuddyVoice();
+      if (dragRef.current.longPressTimer !== null) {
+        window.clearTimeout(dragRef.current.longPressTimer);
+        dragRef.current.longPressTimer = null;
+      }
+      dragRef.current.active = false;
+    },
+    []
+  );
   const miniGameRef = useRef(miniGame);
   miniGameRef.current = miniGame;
 
@@ -2263,7 +2285,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       aria-hidden={suspended}
       aria-live="off"
     >
-      {wheel && (
+      {isVisible && wheel && (
         <BuddyEmoteWheel
           ref={wheelRef}
           items={wheel.items}
@@ -2384,31 +2406,33 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
           </div>
         )}
 
-        {/* Direct interaction hitbox — triggers natural affectionate reactions & dragging only (zero popup menu) */}
-        <div
-          role="button"
-          data-no-tab-swipe="true"
-          tabIndex={0}
-          aria-label="Buddy — tap, pet, drag around, or long-press (triple-click on PC) for animations"
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMoveOnBuddy}
-          onPointerUp={finishPointerInteraction}
-          onPointerCancel={finishPointerInteraction}
-          onContextMenu={(e) => e.preventDefault()}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              simRef.current.winkUntil = Date.now() + 450;
-              setBehaviorState('wave', 2000);
-              speak(VOICE_TAP_KEY, false);
-              void triggerSmartCompanionReaction('tap');
-            }
-          }}
-          style={{ touchAction: 'none' }}
-          className={`pointer-events-auto absolute top-0 left-0 right-0 ${
-            isLedgeSitting ? 'h-[68%]' : 'h-full'
-          } cursor-grab active:cursor-grabbing focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00A884] rounded-2xl`}
-        />
+        {/* Direct interaction hitbox — only mounted while visibly rendered so no invisible cursor-grab box can linger */}
+        {isVisible && glbStatus !== 'loading' && (
+          <div
+            role="button"
+            data-no-tab-swipe="true"
+            tabIndex={0}
+            aria-label="Buddy — tap, pet, drag around, or long-press (triple-click on PC) for animations"
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMoveOnBuddy}
+            onPointerUp={finishPointerInteraction}
+            onPointerCancel={finishPointerInteraction}
+            onContextMenu={(e) => e.preventDefault()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                simRef.current.winkUntil = Date.now() + 450;
+                setBehaviorState('wave', 2000);
+                speak(VOICE_TAP_KEY, false);
+                void triggerSmartCompanionReaction('tap');
+              }
+            }}
+            style={{ touchAction: 'none' }}
+            className={`pointer-events-auto absolute top-0 left-0 right-0 ${
+              isLedgeSitting ? 'h-[68%]' : 'h-full'
+            } cursor-grab active:cursor-grabbing focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00A884] rounded-2xl`}
+          />
+        )}
       </div>
     </div>
   );

@@ -10,7 +10,7 @@ import {
   startB2LargeFile,
 } from './b2.ts';
 import { db } from './db.ts';
-import { type AuthedRequest, rateLimit, requireAuth, verifyCookieCsrf } from './auth.ts';
+import { type AuthedRequest, rateLimit, requireAuth } from './auth.ts';
 
 const DEFAULT_THRESHOLD_MB = 30;
 const DEFAULT_MAX_MB = 500;
@@ -300,7 +300,6 @@ export function createLargeFilesRouter() {
   router.post(
     '/attachments/large/start',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('large_upload_start', 20, 60_000),
     async (req: AuthedRequest, res) => {
       if (!isB2Configured()) {
@@ -466,7 +465,6 @@ export function createLargeFilesRouter() {
   router.post(
     '/attachments/large/:uploadId/parts',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('large_upload_parts', 120, 60_000),
     async (req: AuthedRequest, res) => {
       const uploadId = String(req.params.uploadId || '').trim();
@@ -544,7 +542,6 @@ export function createLargeFilesRouter() {
   router.post(
     '/attachments/large/:uploadId/part-ack',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('large_upload_ack', 300, 60_000),
     (req: AuthedRequest, res) => {
       const uploadId = String(req.params.uploadId || '').trim();
@@ -589,7 +586,6 @@ export function createLargeFilesRouter() {
   router.post(
     '/attachments/large/:uploadId/complete',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('large_upload_complete', 30, 60_000),
     async (req: AuthedRequest, res) => {
       const uploadId = String(req.params.uploadId || '').trim();
@@ -781,7 +777,6 @@ export function createLargeFilesRouter() {
   router.delete(
     '/attachments/large/:uploadId',
     requireAuth,
-    verifyCookieCsrf,
     async (req: AuthedRequest, res) => {
       const uploadId = String(req.params.uploadId || '').trim();
       const row = db

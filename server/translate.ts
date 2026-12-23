@@ -134,6 +134,7 @@ import {
   resetCustomEngineStats,
   getEngineTombstoneName,
   ENGINE_PRESETS,
+  decryptApiKey,
   scrubSecretsFromString,
   type CustomEngine,
 } from './customEngines.ts';
@@ -1066,9 +1067,9 @@ async function callGroqTranslate(params: {
 
   const wantJson = params.responseMimeType === 'application/json';
   // Degrade to a single short-timeout attempt while chat is hitting Groq 429s
-  const maxPasses = rateLimited ? 1 : 4;
-  const timeoutMs = rateLimited ? 6000 : 20000;
-  const modelsPerPass = rateLimited ? candidates.slice(0, 1) : candidates;
+  const maxPasses = rateLimited ? 1 : 2;
+  const timeoutMs = rateLimited ? 6000 : 18000;
+  const modelsPerPass = rateLimited ? candidates.slice(0, 1) : candidates.slice(0, 4);
 
   let lastErr: unknown;
   for (let pass = 0; pass < maxPasses; pass += 1) {
@@ -6640,6 +6641,323 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
   return router;
 }
 
+const FAST_CHAT_TRANSLATE_MODELS = [
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant',
+  'openai/gpt-oss-20b',
+  'openai/gpt-oss-120b',
+  'qwen/qwen3.8-27b',
+];
+
+const SHORT_TRANSLATE_GEMINI_MODELS: Array<{
+  model: string;
+  thinkingLevel: 'minimal' | 'low';
+}> = [
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal' },
+  { model: 'gemini-helium', thinkingLevel: 'low' },
+];
+
+const SHORT_TRANSLATE_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    text: { type: 'string', description: 'The translated message text.' },
+    detected: { type: 'string', description: 'The detected source language name in English.' },
+  },
+  required: ['text', 'detected'],
+};
+
+const SHORT_TRANSLATE_DEEPL_TARGETS: Record<string, string> = {
+  en: 'EN-US',
+  english: 'EN-US',
+  'en-us': 'EN-US',
+  'en-gb': 'EN-GB',
+  de: 'DE',
+  german: 'DE',
+  fr: 'FR',
+  french: 'FR',
+  ja: 'JA',
+  japanese: 'JA',
+  zh: 'ZH-HANS',
+  chinese: 'ZH-HANS',
+  'zh-cn': 'ZH-HANS',
+  'zh-hans': 'ZH-HANS',
+  'zh-tw': 'ZH-HANT',
+  'zh-hant': 'ZH-HANT',
+  es: 'ES',
+  spanish: 'ES',
+  it: 'IT',
+  italian: 'IT',
+  pt: 'PT-PT',
+  portuguese: 'PT-PT',
+  'pt-br': 'PT-BR',
+  nl: 'NL',
+  dutch: 'NL',
+  pl: 'PL',
+  polish: 'PL',
+  ru: 'RU',
+  russian: 'RU',
+  ko: 'KO',
+  korean: 'KO',
+  tr: 'TR',
+  turkish: 'TR',
+  ar: 'AR',
+  arabic: 'AR',
+  id: 'ID',
+  indonesian: 'ID',
+  uk: 'UK',
+  ukrainian: 'UK',
+  sv: 'SV',
+  swedish: 'SV',
+  ur: 'UR',
+  urdu: 'UR',
+  hi: 'HI',
+  hindi: 'HI',
+};
+
+function mapChatTargetToDeepL(targetLang: string): string | null {
+  const key = targetLang.trim().toLowerCase();
+  return SHORT_TRANSLATE_DEEPL_TARGETS[key] || null;
+}
+
+function summarizeProviderError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err || 'unknown error');
+  return msg.replace(/\s+/g, ' ').trim().slice(0, 140);
+}
+
+function stripThinking(raw: string): string {
+  return raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .trim();
+}
+
+function parseShortTranslationOutput(
+  raw: string,
+  localDetected: { name?: string; isRomanUrdu?: boolean } | null | undefined
+): { text: string; detected: string } | null {
+  const cleaned = stripThinking(raw);
+  if (!cleaned) return null;
+
+  try {
+    const parsed = parseJsonObject<{ text?: unknown; detected?: unknown }>(cleaned);
+    const translated = typeof parsed.text === 'string' ? parsed.text.trim() : '';
+    let detected =
+      typeof parsed.detected === 'string' && parsed.detected.trim()
+        ? parsed.detected.trim().slice(0, 48)
+        : localDetected?.name || 'auto';
+    if (localDetected?.isRomanUrdu && detected.toLowerCase() === 'english') {
+      detected = 'Urdu';
+    }
+    if (!translated) return null;
+    return { text: translated, detected };
+  } catch {
+    return { text: cleaned, detected: localDetected?.name || 'auto' };
+  }
+}
+
+async function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  const clamped = Math.max(1200, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), clamped);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function callOpenAiCompatibleShortTranslate(params: {
+  endpointUrl: string;
+  apiKey: string;
+  model: string;
+  systemInstruction: string;
+  text: string;
+  timeoutMs: number;
+  extraHeaders?: Record<string, string>;
+  extraBody?: Record<string, unknown>;
+  allowJsonMode?: boolean;
+  temperature?: number | null;
+  maxTokens?: number;
+  reasoningEffort?: 'low' | 'medium' | 'high' | null;
+}): Promise<string> {
+  const buildBody = (useJsonMode: boolean, includeTemp: boolean, includeReasoning: boolean) => {
+    const body: Record<string, unknown> = {
+      ...(params.extraBody || {}),
+      model: params.model,
+      messages: [
+        { role: 'system', content: params.systemInstruction },
+        { role: 'user', content: params.text },
+      ],
+      stream: false,
+      max_tokens: params.maxTokens ?? 1024,
+    };
+    const isReasoner = /reasoner/i.test(params.model);
+    if (includeTemp && !isReasoner && params.temperature !== null) {
+      body.temperature = params.temperature ?? 0.2;
+    }
+    if (useJsonMode && !isReasoner) {
+      body.response_format = { type: 'json_object' };
+    }
+    if (includeReasoning && params.reasoningEffort && !isReasoner) {
+      body.reasoning_effort = params.reasoningEffort;
+    }
+    return body;
+  };
+
+  const deadlineAt = Date.now() + Math.max(1500, params.timeoutMs);
+  let useJsonMode = params.allowJsonMode !== false;
+  let includeTemp = true;
+  let includeReasoning = Boolean(params.reasoningEffort);
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs < 900) {
+      throw new Error('Request timed out');
+    }
+    const res = await fetch(params.endpointUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.apiKey}`,
+        'Content-Type': 'application/json',
+        'User-Agent': 'aistudio-build',
+        ...(params.extraHeaders || {}),
+      },
+      body: JSON.stringify(buildBody(useJsonMode, includeTemp, includeReasoning)),
+      signal: AbortSignal.timeout(Math.max(1200, remainingMs)),
+    });
+    const rawBody = await res.text();
+    if (!res.ok) {
+      const lower = rawBody.toLowerCase();
+      if (res.status === 400 && attempt === 0) {
+        let adjusted = false;
+        if (useJsonMode && (lower.includes('response_format') || lower.includes('json_object') || lower.includes('json_validate'))) {
+          useJsonMode = false;
+          adjusted = true;
+        }
+        if (includeReasoning && lower.includes('reasoning_effort')) {
+          includeReasoning = false;
+          adjusted = true;
+        }
+        if (includeTemp && lower.includes('temperature')) {
+          includeTemp = false;
+          adjusted = true;
+        }
+        if (adjusted) continue;
+      }
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = JSON.parse(rawBody) as {
+      choices?: Array<{ message?: { content?: string | Array<{ text?: string }> | null } }>;
+    };
+    const content = data.choices?.[0]?.message?.content;
+    if (typeof content === 'string') return content.trim();
+    if (Array.isArray(content)) {
+      return content
+        .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
+        .join('')
+        .trim();
+    }
+    return '';
+  }
+
+  throw new Error('Request failed');
+}
+
+async function callAnthropicShortTranslate(params: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  systemInstruction: string;
+  text: string;
+  timeoutMs: number;
+  extraHeaders?: Record<string, string>;
+}): Promise<string> {
+  let endpoint = params.baseUrl.trim().replace(/\/+$/, '');
+  if (!endpoint.endsWith('/v1/messages')) {
+    endpoint = endpoint.endsWith('/v1') ? `${endpoint}/messages` : `${endpoint}/v1/messages`;
+  }
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'x-api-key': params.apiKey,
+      'anthropic-version': '2023-06-01',
+      'Content-Type': 'application/json',
+      'User-Agent': 'aistudio-build',
+      ...(params.extraHeaders || {}),
+    },
+    body: JSON.stringify({
+      model: params.model,
+      max_tokens: 1024,
+      system: params.systemInstruction,
+      messages: [{ role: 'user', content: params.text }],
+    }),
+    signal: AbortSignal.timeout(Math.max(1200, params.timeoutMs)),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as {
+    content?: Array<{ type?: string; text?: string }>;
+  };
+  return (data.content || [])
+    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text as string)
+    .join('')
+    .trim();
+}
+
+async function callCustomGeminiShortTranslate(params: {
+  apiKey: string;
+  model: string;
+  systemInstruction: string;
+  text: string;
+  timeoutMs: number;
+}): Promise<string> {
+  const ai = new GoogleGenAI({
+    apiKey: params.apiKey,
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+      timeout: Math.max(1500, params.timeoutMs),
+    },
+  });
+  const interaction = await runWithTimeout(
+    ai.interactions.create({
+      model: params.model,
+      input: params.text,
+      system_instruction: params.systemInstruction,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: SHORT_TRANSLATE_JSON_SCHEMA,
+      },
+    }),
+    params.timeoutMs,
+    `custom-gemini:${params.model}`
+  );
+  return (interaction.output_text || '').trim();
+}
+
+function normalizeCustomOpenAiUrl(rawBaseUrl: string): string {
+  const parsed = new URL(rawBaseUrl.trim());
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  if (cleanPath.endsWith('/chat/completions') || cleanPath.endsWith('/completions')) {
+    return parsed.toString();
+  }
+  if (cleanPath === '') {
+    parsed.pathname = '/v1/chat/completions';
+    return parsed.toString();
+  }
+  if (cleanPath.endsWith('/v1')) {
+    parsed.pathname = `${cleanPath}/chat/completions`;
+    return parsed.toString();
+  }
+  parsed.pathname = `${cleanPath}/chat/completions`;
+  return parsed.toString();
+}
+
 export async function translateShortChatMessage(params: {
   text: string;
   to: string;
@@ -6653,16 +6971,8 @@ export async function translateShortChatMessage(params: {
     throw new Error('Text exceeds 4000 characters.');
   }
 
-  getGroqApiKey();
+  const deadlineAt = Date.now() + 32000;
   const localDetected = detectMessageLanguage(cleanText);
-  const rateLimited = isGroqRateLimited();
-  const candidates = await getCandidateModels('lite', {
-    preferredModels: SPITZE_MODEL_PRIORITY,
-    allowAutoDiscovery: !rateLimited,
-  });
-  const modelsToTry = rateLimited ? candidates.slice(0, 1) : candidates.slice(0, 3);
-  const timeoutMs = rateLimited ? 5000 : 12000;
-
   const systemInstruction = [
     'You are a concise, accurate chat message translator.',
     `Translate the user message into ${targetLang}.`,
@@ -6671,57 +6981,351 @@ export async function translateShortChatMessage(params: {
     'Respond ONLY with valid JSON: {"text":"<translated message>","detected":"<source language name in English>"}.',
   ].join(' ');
 
-  let lastErr: unknown;
-  for (const model of modelsToTry) {
-    try {
-      const raw = (
-        await callGroqChatCompletion({
+  const failures: string[] = [];
+  let attempted = 0;
+
+  const remaining = () => deadlineAt - Date.now();
+  const hasBudget = (minMs = 1500) => remaining() >= minMs;
+
+  // 1 & 2. Gemini default (gemini-3.5-flash-lite) -> Gemini Flash latest (gemini-helium) via Interactions API
+  const geminiKey = process.env.GEMINI_API_KEY?.trim() || '';
+  if (geminiKey) {
+    for (const entry of SHORT_TRANSLATE_GEMINI_MODELS) {
+      if (!hasBudget()) break;
+      attempted += 1;
+      const attemptTimeout = Math.min(7500, remaining());
+      try {
+        const ai = new GoogleGenAI({
+          apiKey: geminiKey,
+          httpOptions: {
+            headers: { 'User-Agent': 'aistudio-build' },
+            timeout: Math.max(1500, attemptTimeout),
+          },
+        });
+        const interaction = await runWithTimeout(
+          ai.interactions.create({
+            model: entry.model,
+            input: cleanText,
+            system_instruction: systemInstruction,
+            store: false,
+            generation_config: { thinking_level: entry.thinkingLevel },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: SHORT_TRANSLATE_JSON_SCHEMA,
+            },
+          }),
+          attemptTimeout,
+          entry.model
+        );
+        const parsed = parseShortTranslationOutput(interaction.output_text || '', localDetected);
+        if (parsed) return parsed;
+        failures.push(`${entry.model}: empty response`);
+      } catch (err) {
+        failures.push(`${entry.model}: ${summarizeProviderError(err)}`);
+      }
+    }
+  }
+
+  // 3 & 4. Groq keys (GROQ_TRANSLATE_API_KEY, then GROQ_API_KEY if distinct)
+  const groqKeys: Array<{ label: string; key: string; isDefault: boolean }> = [];
+  const groqTranslateKey = process.env.GROQ_TRANSLATE_API_KEY?.trim() || '';
+  const groqDefaultKey = process.env.GROQ_API_KEY?.trim() || '';
+  if (groqTranslateKey) {
+    groqKeys.push({
+      label: 'GROQ_TRANSLATE_API_KEY',
+      key: groqTranslateKey,
+      isDefault: groqTranslateKey === groqDefaultKey,
+    });
+  }
+  if (groqDefaultKey && groqDefaultKey !== groqTranslateKey) {
+    groqKeys.push({
+      label: 'GROQ_API_KEY',
+      key: groqDefaultKey,
+      isDefault: true,
+    });
+  }
+
+  for (const groqEntry of groqKeys) {
+    if (!hasBudget()) break;
+    const rateLimited = groqEntry.isDefault && isGroqRateLimited();
+    let modelsToTry = FAST_CHAT_TRANSLATE_MODELS.slice(0, rateLimited ? 1 : 2);
+    if (!rateLimited) {
+      try {
+        const candidates = await getCandidateModels('lite', {
+          preferredModels: FAST_CHAT_TRANSLATE_MODELS,
+          allowAutoDiscovery: true,
+          discoveryTimeoutMs: Math.min(2500, remaining()),
+          apiKeyOverride: groqEntry.key,
+        });
+        if (candidates.length > 0) {
+          modelsToTry = candidates.slice(0, 2);
+        }
+      } catch {
+        // Keep static priority list
+      }
+    }
+
+    for (const model of modelsToTry) {
+      if (!hasBudget()) break;
+      attempted += 1;
+      const perModelTimeout = Math.min(rateLimited ? 4000 : 6000, remaining());
+      const isQwen3 = model.includes('qwen3');
+      try {
+        const raw = await callGroqChatCompletion({
           model,
           messages: [
             { role: 'system', content: systemInstruction },
             { role: 'user', content: cleanText },
           ],
           temperature: 0.25,
-          maxCompletionTokens: model.includes('qwen3') ? 750 : 1200,
-          useJsonMode: true,
+          maxCompletionTokens: isQwen3 ? 750 : 1024,
+          useJsonMode: !isQwen3,
           reasoningEffort: 'low',
-          timeoutMs,
-        })
-      )
-        .replace(/<think>[\s\S]*?<\/think>/gi, '')
-        .trim();
-
-      if (!raw) {
-        lastErr = new Error('Empty response returned by translation engine.');
-        continue;
-      }
-
-      try {
-        const parsed = parseJsonObject<{ text?: unknown; detected?: unknown }>(raw);
-        const translated = typeof parsed.text === 'string' ? parsed.text.trim() : '';
-        let detected =
-          typeof parsed.detected === 'string' && parsed.detected.trim()
-            ? parsed.detected.trim().slice(0, 48)
-            : localDetected?.name || 'auto';
-        if (localDetected?.isRomanUrdu && detected.toLowerCase() === 'english') {
-          detected = 'Urdu';
+          timeoutMs: perModelTimeout,
+          deadlineAt,
+          apiKeyOverride: groqEntry.key,
+        });
+        const parsed = parseShortTranslationOutput(raw, localDetected);
+        if (parsed) return parsed;
+        failures.push(`${groqEntry.label}/${model}: empty response`);
+      } catch (err) {
+        failures.push(`${groqEntry.label}/${model}: ${summarizeProviderError(err)}`);
+        if (err instanceof CompanionApiError && (err.status === 401 || err.status === 403)) {
+          break;
         }
-        if (!translated) {
-          throw new Error('Empty translation field.');
-        }
-        return { text: translated, detected };
-      } catch {
-        return { text: raw, detected: localDetected?.name || 'auto' };
+        if (rateLimited) break;
       }
-    } catch (err) {
-      lastErr = err;
-      if (err instanceof CompanionApiError && err.status === 403) {
-        throw err;
-      }
-      if (rateLimited) break;
     }
   }
 
-  throw lastErr instanceof Error ? lastErr : new Error('Translation failed. Please try again.');
+  // 5. DeepL (DEEPL_API_KEY) when target language is supported and input is not Roman Urdu
+  const deeplKey = process.env.DEEPL_API_KEY?.trim() || '';
+  const deeplTarget = !localDetected?.isRomanUrdu ? mapChatTargetToDeepL(targetLang) : null;
+  if (deeplKey && deeplTarget && hasBudget()) {
+    attempted += 1;
+    try {
+      const endpoint = deeplKey.endsWith(':fx')
+        ? 'https://api-free.deepl.com/v2/translate'
+        : 'https://api.deepl.com/v2/translate';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `DeepL-Auth-Key ${deeplKey}`,
+          'Content-Type': 'application/json',
+          'User-Agent': 'aistudio-build',
+        },
+        body: JSON.stringify({
+          text: [cleanText],
+          target_lang: deeplTarget,
+          preserve_formatting: true,
+        }),
+        signal: AbortSignal.timeout(Math.min(6000, remaining())),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as {
+        translations?: Array<{ text?: string; detected_source_language?: string }>;
+      };
+      const hit = data.translations?.[0];
+      const translated = typeof hit?.text === 'string' ? hit.text.trim() : '';
+      if (translated) {
+        const detected =
+          typeof hit?.detected_source_language === 'string' && hit.detected_source_language.trim()
+            ? hit.detected_source_language.trim().toUpperCase()
+            : localDetected?.name || 'auto';
+        return { text: translated, detected };
+      }
+      failures.push('DEEPL_API_KEY: empty response');
+    } catch (err) {
+      failures.push(`DEEPL_API_KEY: ${summarizeProviderError(err)}`);
+    }
+  }
+
+  // 6. A2Agent / Bunny / DeepSeek (A2AGENT_API_KEY)
+  const a2Key = process.env.A2AGENT_API_KEY?.trim() || '';
+  if (a2Key && hasBudget()) {
+    const bunnyCfg = getEngineConfig('bunny');
+    const bunnyModels = Array.from(
+      new Set(
+        [
+          bunnyCfg.model,
+          ...(bunnyCfg.fallbackModels && bunnyCfg.fallbackModels.length > 0
+            ? bunnyCfg.fallbackModels
+            : ['deepseek-chat', 'deepseek-v3']),
+        ]
+          .map((m) => String(m || '').trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 2);
+
+    for (const model of bunnyModels) {
+      if (!hasBudget()) break;
+      attempted += 1;
+      try {
+        const raw = await callOpenAiCompatibleShortTranslate({
+          endpointUrl: A2AGENT_CHAT_URL,
+          apiKey: a2Key,
+          model,
+          systemInstruction,
+          text: cleanText,
+          timeoutMs: Math.min(6000, remaining()),
+          temperature: 0.2,
+          allowJsonMode: !/reasoner/i.test(model),
+        });
+        const parsed = parseShortTranslationOutput(raw, localDetected);
+        if (parsed) return parsed;
+        failures.push(`A2AGENT/${model}: empty response`);
+      } catch (err) {
+        failures.push(`A2AGENT/${model}: ${summarizeProviderError(err)}`);
+        if (/HTTP (401|403)\b/.test(summarizeProviderError(err))) break;
+      }
+    }
+  }
+
+  // 7. Poop / Kira key pool (KIRA_API_KEY, KIRA_API_KEY_2..50)
+  const kiraKeys = getAllKiraApiKeys();
+  if (kiraKeys.length > 0 && hasBudget()) {
+    let kiraEndpoint = '';
+    try {
+      kiraEndpoint = resolveKiraEndpointUrl();
+    } catch (err) {
+      failures.push(`KIRA: ${summarizeProviderError(err)}`);
+    }
+    if (kiraEndpoint) {
+      const kiraModel = getKiraModelId();
+      const kiraReasoning = getKiraReasoningEffort();
+      for (let i = 0; i < kiraKeys.length; i += 1) {
+        if (!hasBudget()) break;
+        attempted += 1;
+        try {
+          const raw = await callOpenAiCompatibleShortTranslate({
+            endpointUrl: kiraEndpoint,
+            apiKey: kiraKeys[i],
+            model: kiraModel,
+            systemInstruction,
+            text: cleanText,
+            timeoutMs: Math.min(5500, remaining()),
+            temperature: 0.2,
+            reasoningEffort: kiraReasoning === 'high' ? 'low' : kiraReasoning,
+          });
+          const parsed = parseShortTranslationOutput(raw, localDetected);
+          if (parsed) return parsed;
+          failures.push(`KIRA#${i + 1}: empty response`);
+        } catch (err) {
+          failures.push(`KIRA#${i + 1}: ${summarizeProviderError(err)}`);
+        }
+      }
+    }
+  }
+
+  // 8. Nova key pool (NOVA_API_KEY, NOVA_API_KEY_2..50)
+  const novaKeys = getAllNovaApiKeys();
+  if (novaKeys.length > 0 && hasBudget()) {
+    let novaEndpoint = '';
+    try {
+      novaEndpoint = resolveNovaEndpointUrl();
+    } catch (err) {
+      failures.push(`NOVA: ${summarizeProviderError(err)}`);
+    }
+    if (novaEndpoint) {
+      const novaModel = getNovaModelId();
+      const novaReasoning = getNovaReasoningEffort();
+      for (let i = 0; i < novaKeys.length; i += 1) {
+        if (!hasBudget()) break;
+        attempted += 1;
+        try {
+          const raw = await callOpenAiCompatibleShortTranslate({
+            endpointUrl: novaEndpoint,
+            apiKey: novaKeys[i],
+            model: novaModel,
+            systemInstruction,
+            text: cleanText,
+            timeoutMs: Math.min(5500, remaining()),
+            temperature: 0.2,
+            reasoningEffort: novaReasoning === 'high' ? 'low' : novaReasoning,
+          });
+          const parsed = parseShortTranslationOutput(raw, localDetected);
+          if (parsed) return parsed;
+          failures.push(`NOVA#${i + 1}: empty response`);
+        } catch (err) {
+          failures.push(`NOVA#${i + 1}: ${summarizeProviderError(err)}`);
+        }
+      }
+    }
+  }
+
+  // 9. Enabled Admin Custom Engines (openai_compatible, anthropic, gemini)
+  const customEngines = listCustomEngines().filter(
+    (eng) => eng && eng.status !== 'disabled' && eng.model && eng.keys.some((k) => k.enabled)
+  );
+  for (const engine of customEngines) {
+    if (!hasBudget()) break;
+    const enabledKeys = engine.keys.filter((k) => k.enabled);
+    for (let i = 0; i < enabledKeys.length; i += 1) {
+      if (!hasBudget()) break;
+      let plainKey = '';
+      try {
+        plainKey = decryptApiKey(enabledKeys[i].encrypted).trim();
+      } catch {
+        failures.push(`${engine.id}#${i + 1}: key decrypt failed`);
+        continue;
+      }
+      if (!plainKey) continue;
+
+      attempted += 1;
+      const attemptTimeout = Math.min(5500, remaining());
+      try {
+        let raw = '';
+        if (engine.provider === 'anthropic') {
+          raw = await callAnthropicShortTranslate({
+            baseUrl: engine.baseUrl,
+            apiKey: plainKey,
+            model: engine.model,
+            systemInstruction,
+            text: cleanText,
+            timeoutMs: attemptTimeout,
+            extraHeaders: engine.extraHeaders,
+          });
+        } else if (engine.provider === 'gemini') {
+          raw = await callCustomGeminiShortTranslate({
+            apiKey: plainKey,
+            model: engine.model,
+            systemInstruction,
+            text: cleanText,
+            timeoutMs: attemptTimeout,
+          });
+        } else {
+          const endpointUrl = normalizeCustomOpenAiUrl(engine.baseUrl);
+          raw = await callOpenAiCompatibleShortTranslate({
+            endpointUrl,
+            apiKey: plainKey,
+            model: engine.model,
+            systemInstruction,
+            text: cleanText,
+            timeoutMs: attemptTimeout,
+            extraHeaders: engine.extraHeaders,
+            extraBody: engine.extraBody,
+            allowJsonMode: engine.jsonMode !== false,
+            temperature: engine.temperature ?? 0.2,
+            reasoningEffort: engine.reasoningEffort,
+          });
+        }
+        const parsed = parseShortTranslationOutput(raw, localDetected);
+        if (parsed) return parsed;
+        failures.push(`${engine.id}#${i + 1}: empty response`);
+      } catch (err) {
+        failures.push(`${engine.id}#${i + 1}: ${summarizeProviderError(err)}`);
+      }
+    }
+  }
+
+  if (attempted === 0) {
+    throw new Error('Translation service is not configured right now.');
+  }
+
+  console.warn('[translate] All configured providers failed:', failures.slice(0, 12).join(' | '));
+  throw new Error('All configured translation providers failed. Please try again in a moment.');
 }
 

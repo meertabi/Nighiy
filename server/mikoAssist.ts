@@ -7,7 +7,7 @@ import {
   markGroqRateLimited,
   parseJsonObject,
 } from './mikoClient.ts';
-import { type AuthedRequest, rateLimit, requireAuth, verifyCookieCsrf } from './auth.ts';
+import { type AuthedRequest, rateLimit, requireAuth } from './auth.ts';
 import { detectMessageLanguage } from '../shared/languages.ts';
 
 interface RecapMessageInput {
@@ -24,7 +24,6 @@ export function createMikoAssistRouter() {
   router.post(
     '/ai/recap',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('ai_recap', 12, 60_000),
     async (req: AuthedRequest, res) => {
       if (!isMikoGroqConfigured()) {
@@ -149,7 +148,6 @@ export function createMikoAssistRouter() {
   router.post(
     '/ai/coach',
     requireAuth,
-    verifyCookieCsrf,
     rateLimit('ai_coach', 30, 60_000),
     async (req: AuthedRequest, res) => {
       if (!isMikoGroqConfigured()) {
