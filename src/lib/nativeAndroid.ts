@@ -23,6 +23,8 @@ export interface P2PNativeBridge {
   setSystemBarsHidden?: (hidden: boolean) => void;
   setNavigationBarHidden?: (hidden: boolean) => void;
   setFullscreen?: (enabled: boolean) => void;
+  /** Optional native haptic tick ('light' | 'medium') for touch feedback. */
+  haptic?: (style: 'light' | 'medium') => void;
 }
 
 export interface NativeAndroidEventDetail {
@@ -49,6 +51,25 @@ export function isNativeAndroid(): boolean {
     return window.P2PNative?.isNativeApp?.() === 'true';
   } catch {
     return false;
+  }
+}
+
+export function haptic(style: 'light' | 'medium' = 'light'): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (typeof window.P2PNative?.haptic === 'function') {
+      window.P2PNative.haptic(style);
+      return;
+    }
+  } catch {
+    // Fall back to Vibration API
+  }
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(style === 'medium' ? 18 : 10);
+    }
+  } catch {
+    // Ignore unsupported haptics
   }
 }
 

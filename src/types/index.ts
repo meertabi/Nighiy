@@ -220,6 +220,10 @@ export interface OfflineCachePreferences {
   autoCacheVideos: boolean;
   autoCacheAttachments: boolean;
   offlineAccessEnabled: boolean;
+  /** Cache every built-in sticker pack so the sticker panel works offline. */
+  prefetchStickers: boolean;
+  /** Download the videos of the open chat in the background (Wi-Fi only, size-capped). */
+  prefetchVideos: boolean;
 }
 
 export interface OfflineStorageBreakdown {

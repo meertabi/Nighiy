@@ -16,6 +16,8 @@ import {
   registerOutgoingHandlers,
   setOutgoingView,
 } from '../lib/outgoingMedia.ts';
+import { getOfflineCachePrefs } from '../lib/offlineStore.ts';
+import { prefetchChatVideos } from '../lib/offlinePrefetch.ts';
 import { buildMediaInfo, readMediaInfo, type MediaInfo } from '../lib/mediaLayout.ts';
 import { MediaViewerHost } from './MediaViewerHost.tsx';
 import {
@@ -37,6 +39,7 @@ import {
   ClipboardCopy,
   Copy,
   Crown,
+  Download,
   Edit3,
   Droplets,
   LayoutGrid,
@@ -111,6 +114,13 @@ import {
   purgeDecryptedMessageCache,
   setCachedDecryptedMessage,
 } from '../lib/crypto.ts';
+import {
+  loadPlaintextBatch,
+  purgePlaintextMessage,
+  savePlaintext,
+} from '../lib/plaintextStore.ts';
+import { getCachedTranslation, translateMessage } from '../lib/messageTranslate.ts';
+import { searchLocalMessages } from '../lib/searchIndex.ts';
 import {
   ensureWebPushSubscribed,
   getNotificationPermission,
@@ -238,7 +248,10 @@ import { OPEN_BOOKS_EVENT, takePendingImport } from '../lib/books/bookSync.ts';
 
 const P2PBooks = React.lazy(() => import('./books/P2PBooks.tsx'));
 const MediaEditorModal = React.lazy(() => import('./MediaEditorModal.tsx'));
-import { SwipeableChatRow, type ChatRowSwipeSide } from './SwipeableChatRow.tsx';
+import { ConversationRow } from './ConversationRow.tsx';
+import { type ChatRowSwipeSide } from './SwipeableChatRow.tsx';
+import { exportChat, type ExportChatProgress, type ExportFormat } from '../lib/exportChat.ts';
+import { haptic } from '../lib/nativeAndroid.ts';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
 import {
   setBuddyAnimationFrequency,
@@ -568,6 +581,29 @@ export function ChatWorkspace({
   const [jumpTargetMsgId, setJumpTargetMsgId] = useState<string | null>(null);
   const [cacheVersion, setCacheVersion] = useState(0);
   const [openingSavedChat, setOpeningSavedChat] = useState(false);
+  const [translatedMap, setTranslatedMap] = useState<
+    Map<string, { text: string; detected: string; showOriginal?: boolean }>
+  >(() => new Map());
+  const [translatingIds, setTranslatingIds] = useState<Set<string>>(() => new Set());
+  const [localGlobalHits, setLocalGlobalHits] = useState<
+    {
+      conversationId: string;
+      messageId: string;
+      title: string;
+      isSelfChat: boolean;
+      snippet: string;
+      createdAt: string;
+    }[]
+  >([]);
+  const [localChatMatchIds, setLocalChatMatchIds] = useState<string[]>([]);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<ExportFormat>('text');
+  const [exportIncludeMedia, setExportIncludeMedia] = useState(false);
+  const [exportingChat, setExportingChat] = useState(false);
+  const [exportProgress, setExportProgress] = useState<ExportChatProgress | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const [visibleConvCount, setVisibleConvCount] = useState(30);
+  const convSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const [composerText, setComposerText] = useState('');
   const composerTextRef = useRef('');
@@ -987,10 +1023,33 @@ export function ChatWorkspace({
     };
   }, [conversations]);
 
+  /**
+   * Cold starts used to re-run an RSA unwrap for every visible message. The device-encrypted
+   * plaintext cache turns that into one IndexedDB read plus a fast AES pass, so history paints
+   * straight away; anything missing still decrypts the normal way.
+   */
+  const hydratePersistedPlaintext = useCallback(
+    async (rawList: EncryptedMessage[]) => {
+      const uid = user?.id;
+      if (!uid || rawList.length === 0) return;
+      const keys: string[] = [];
+      for (const m of rawList) {
+        if (!m.ciphertext || m.deletedForEveryone) continue;
+        const k = buildMessageDecryptCacheKey(m.id, m.editedAt, m.ciphertext, m.iv);
+        if (!getCachedDecryptedMessage(k)) keys.push(k);
+      }
+      if (keys.length === 0) return;
+      const found = await loadPlaintextBatch(uid, keys);
+      for (const [k, value] of found) setCachedDecryptedMessage(k, value);
+    },
+    [user?.id]
+  );
+
   // Synchronous cache lookup for instant message rendering (never blocks UI)
   const applyCachedDecryptionSync = useCallback((raw: EncryptedMessage): EncryptedMessage => {
     if (raw.deletedForEveryone) {
       purgeDecryptedMessageCache(raw.id);
+      void purgePlaintextMessage(user?.id || '', raw.id);
       return {
         ...raw,
         deletedForEveryone: true,
@@ -1024,7 +1083,7 @@ export function ChatWorkspace({
       ...raw,
       isDecrypting: Boolean(identityKeys),
     };
-  }, [identityKeys]);
+  }, [identityKeys, user?.id]);
 
   const collectCandidatePubKeys = useCallback(
     (...keys: Array<JsonWebKey | null | undefined>): JsonWebKey[] => {
@@ -1053,6 +1112,7 @@ export function ChatWorkspace({
       withForwardInfo(await (async (): Promise<EncryptedMessage> => {
       if (raw.deletedForEveryone) {
         purgeDecryptedMessageCache(raw.id);
+        void purgePlaintextMessage(user?.id || '', raw.id);
         return {
           ...raw,
           deletedForEveryone: true,
@@ -1100,6 +1160,23 @@ export function ChatWorkspace({
 
       const tryDecryptAttachmentMeta = async (): Promise<EncryptedAttachmentMeta | undefined> => {
         if (!raw.attachment) return undefined;
+        // The sender's own key is right almost every time; trying it first turns the usual case
+        // into a single ECDH operation instead of privateKeys x publicKeys.
+        const likelyPriv = isGroupMsg ? groupPair?.priv : identityKeys.privateKeyJwk;
+        const likelyPub = raw.senderId === user?.id ? peerPubKey || raw.senderPublicKey : raw.senderPublicKey;
+        if (likelyPriv && likelyPub) {
+          try {
+            const metaStr = await decryptTextFromPeer(
+              raw.attachment.encryptedMeta,
+              raw.attachment.encryptedMetaIv,
+              likelyPriv,
+              likelyPub
+            );
+            return JSON.parse(metaStr) as EncryptedAttachmentMeta;
+          } catch {
+            // Fall through to the full candidate search.
+          }
+        }
         for (const priv of privateKeyCandidates) {
           for (const pub of candidateKeys) {
             try {
@@ -1188,6 +1265,13 @@ export function ChatWorkspace({
           plaintext: decryptedPlaintext,
           attachmentMeta,
         });
+        void savePlaintext(
+          user?.id || '',
+          cacheKey,
+          raw.id,
+          { plaintext: decryptedPlaintext, attachmentMeta },
+          { conversationId: raw.conversationId, senderId: raw.senderId, createdAt: raw.createdAt }
+        );
         return {
           ...raw,
           plaintext: decryptedPlaintext,
@@ -1202,6 +1286,13 @@ export function ChatWorkspace({
           plaintext: raw.recoveredPlaintext,
           attachmentMeta,
         });
+        void savePlaintext(
+          user?.id || '',
+          cacheKey,
+          raw.id,
+          { plaintext: raw.recoveredPlaintext, attachmentMeta },
+          { conversationId: raw.conversationId, senderId: raw.senderId, createdAt: raw.createdAt }
+        );
         return {
           ...raw,
           plaintext: raw.recoveredPlaintext,
@@ -1238,6 +1329,8 @@ export function ChatWorkspace({
             (Boolean(m.attachment) && !m.attachment?.decryptedMeta))
       );
       if (pending.length === 0) return;
+
+      await hydratePersistedPlaintext(pending);
 
       // Decrypt newest messages first so bottom of chat appears readable immediately
       const ordered = [...pending].reverse();
@@ -1498,6 +1591,8 @@ export function ChatWorkspace({
           hasMoreOlderCacheRef.current.set(convId, true);
           setHasMoreOlder(true);
         }
+        // Device-cached plaintext makes the first paint of a chat instant on a cold start.
+        await hydratePersistedPlaintext(offlineTail);
         const combinedOffline = [...offlineTail, ...outboxForConv].map((m) =>
           applyCachedDecryptionSync(m)
         );
@@ -4062,6 +4157,7 @@ export function ChatWorkspace({
       setComposerText('');
       setReplyTo(null);
     }
+    haptic('light');
     try {
       await sendMessageNow();
     } finally {
@@ -4514,6 +4610,71 @@ export function ChatWorkspace({
     }
   };
 
+  useEffect(() => {
+    setTranslatedMap(new Map());
+    setTranslatingIds(new Set());
+    setLocalGlobalHits([]);
+    setLocalChatMatchIds([]);
+  }, [user?.id]);
+
+  const handleToggleOriginal = useCallback((messageId: string) => {
+    setTranslatedMap((prev) => {
+      const existing = prev.get(messageId);
+      if (!existing) return prev;
+      const next = new Map(prev);
+      next.set(messageId, { ...existing, showOriginal: !existing.showOriginal });
+      return next;
+    });
+  }, []);
+
+  const handleTranslateMessage = useCallback(
+    async (msg: EncryptedMessage) => {
+      const text = (msg.plaintext || '').trim();
+      if (!text || !user?.id) return;
+      if (text.length > 4000) {
+        showToast('Message is too long to translate (max 4000 characters).', 'error');
+        return;
+      }
+
+      const cached = await getCachedTranslation(user.id, text);
+      if (cached) {
+        setTranslatedMap((prev) => {
+          const next = new Map(prev);
+          next.set(msg.id, { text: cached.text, detected: cached.detected, showOriginal: false });
+          return next;
+        });
+        return;
+      }
+
+      setTranslatingIds((prev) => {
+        const next = new Set(prev);
+        next.add(msg.id);
+        return next;
+      });
+      try {
+        const result = await translateMessage(user.id, text);
+        setTranslatedMap((prev) => {
+          const next = new Map(prev);
+          next.set(msg.id, { text: result.text, detected: result.detected, showOriginal: false });
+          return next;
+        });
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Could not translate message.',
+          'error'
+        );
+      } finally {
+        setTranslatingIds((prev) => {
+          if (!prev.has(msg.id)) return prev;
+          const next = new Set(prev);
+          next.delete(msg.id);
+          return next;
+        });
+      }
+    },
+    [showToast, user?.id]
+  );
+
   // COPY ENTIRE CHAT (ChatGPT-style clean transcript export)
   const handleCopyEntireChat = async () => {
     if (!activeConversation || messages.length === 0) {
@@ -4800,6 +4961,7 @@ export function ChatWorkspace({
     // Optimistic local update
     const nextOptimistic = (targetMsg.reactions || []).filter((r) => r.userId !== user.id);
     if (!isRemoving) {
+      haptic('light');
       nextOptimistic.push({
         userId: user.id,
         emoji,
@@ -5322,8 +5484,61 @@ export function ChatWorkspace({
     }
 
     hits.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    if (localGlobalHits.length > 0) {
+      const seen = new Set(hits.map((h) => `${h.conversationId}:${h.messageId}`));
+      for (const lh of localGlobalHits) {
+        const k = `${lh.conversationId}:${lh.messageId}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          hits.push(lh);
+        }
+      }
+      hits.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    }
     return hits.slice(0, 25);
-  }, [cacheVersion, convSearch, conversations]);
+  }, [cacheVersion, convSearch, conversations, localGlobalHits]);
+
+  // Instant offline prefix search across persisted plaintext index (cross-chat)
+  useEffect(() => {
+    const q = convSearch.trim();
+    const uid = user?.id;
+    if (!uid || q.length < 2) {
+      setLocalGlobalHits([]);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const found = await searchLocalMessages(uid, q, { limit: 25 });
+      if (cancelled) return;
+      if (found.length === 0) {
+        setLocalGlobalHits([]);
+        return;
+      }
+      const cacheKeys = found.map((f) => f.cacheKey).filter(Boolean);
+      const texts = cacheKeys.length > 0 ? await loadPlaintextBatch(uid, cacheKeys) : new Map();
+      if (cancelled) return;
+      const convMap = new Map(conversations.map((c) => [c.id, c]));
+      const next: typeof localGlobalHits = [];
+      for (const hit of found) {
+        const conv = convMap.get(hit.conversationId);
+        if (!conv || conv.isBlocked) continue;
+        const snippet = texts.get(hit.cacheKey)?.plaintext || '';
+        if (!snippet) continue;
+        next.push({
+          conversationId: hit.conversationId,
+          messageId: hit.messageId,
+          title: conv.isSelfChat ? 'Saved Messages' : conv.peer.displayName,
+          isSelfChat: Boolean(conv.isSelfChat),
+          snippet,
+          createdAt: new Date(hit.ts).toISOString(),
+        });
+      }
+      setLocalGlobalHits(next);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [convSearch, conversations, user?.id]);
 
   // Exclude deleted/expired and unrecoverable legacy-key messages
   const displayedMessages = useMemo(() => {
@@ -5426,6 +5641,76 @@ export function ChatWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [activeConversation, displayedMessages, viewHistoricalKeys, viewPrivateKey, identityKeys, user?.id]
   );
+
+  // Chats must stay usable with no network: warm the videos of the chat that is open (opt-in,
+  // Wi-Fi only, size-capped). The latest values are mirrored in a ref so a conversation-list refresh
+  // never restarts the timer, and the module keeps the work to once per chat per session.
+  const videoPrefetchRef = useRef({
+    conversation: activeConversation,
+    messages: displayedMessages,
+    identityKeys,
+    viewPrivateKey,
+    viewHistoricalKeys,
+  });
+  useEffect(() => {
+    videoPrefetchRef.current = {
+      conversation: activeConversation,
+      messages: displayedMessages,
+      identityKeys,
+      viewPrivateKey,
+      viewHistoricalKeys,
+    };
+  });
+  useEffect(() => {
+    const myId = user?.id;
+    if (!myId || !activeConversationId) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const prefs = await getOfflineCachePrefs(myId);
+          if (cancelled || !prefs.offlineAccessEnabled || !prefs.prefetchVideos) return;
+          // The chat may still be loading (or on mobile data): retry a few times before giving up.
+          for (let attempt = 0; attempt < 4 && !cancelled; attempt += 1) {
+            const latest = videoPrefetchRef.current;
+            if (!latest.conversation) return;
+            const queued = prefetchChatVideos({
+              userId: myId,
+              conversationId: latest.conversation.id,
+              messages: latest.messages,
+              keyContext: (m) => {
+                const keys = latest.identityKeys;
+                if (!keys || !latest.viewPrivateKey) return null;
+                const conv = latest.conversation!;
+                const peerPub = conv.isGroup
+                  ? m.senderPublicKey || conv.peer.publicKeyJwk
+                  : conv.isSelfChat
+                    ? keys.publicKeyJwk || conv.peer.publicKeyJwk
+                    : m.senderId === myId
+                      ? conv.peer.publicKeyJwk
+                      : m.senderPublicKey || conv.peer.publicKeyJwk;
+                return {
+                  currentUserId: myId,
+                  myPrivateKeyJwk: latest.viewPrivateKey,
+                  myPublicKeyJwk: keys.publicKeyJwk,
+                  historicalPrivateKeys: latest.viewHistoricalKeys,
+                  peerPublicKeyJwk: peerPub,
+                };
+              },
+            });
+            if (queued) return;
+            await new Promise((resolve) => window.setTimeout(resolve, 5000));
+          }
+        } catch {
+          // Prefetch is optional: never surface an error for it.
+        }
+      })();
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeConversationId, user?.id]);
 
   const timelineItems = useMemo(() => {
     type TimelineItem =
@@ -5578,19 +5863,39 @@ export function ChatWorkspace({
     );
   }, [callHistory, convSearch]);
 
-  // In-chat matching message IDs (newest-to-oldest jump or chronological order)
+  // In-chat matching message IDs (instant local index + in-memory displayed messages)
+  useEffect(() => {
+    const q = msgSearchQuery.trim();
+    const uid = user?.id;
+    const convId = activeConversationId;
+    if (!msgSearchOpen || !q || !uid || !convId) {
+      setLocalChatMatchIds([]);
+      return;
+    }
+    let cancelled = false;
+    void searchLocalMessages(uid, q, { conversationId: convId, limit: 60 }).then((hits) => {
+      if (cancelled) return;
+      setLocalChatMatchIds(hits.map((h) => h.messageId));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeConversationId, msgSearchOpen, msgSearchQuery, user?.id]);
+
   const matchedMessageIds = useMemo(() => {
     const q = msgSearchQuery.trim().toLowerCase();
     if (!msgSearchOpen || !q) return [];
+    const localSet = new Set(localChatMatchIds);
     return displayedMessages
       .filter(
         (m) =>
           !m.deletedForEveryone &&
-          ((m.plaintext || '').toLowerCase().includes(q) ||
+          (localSet.has(m.id) ||
+            (m.plaintext || '').toLowerCase().includes(q) ||
             (m.attachment?.decryptedMeta?.fileName || '').toLowerCase().includes(q))
       )
       .map((m) => m.id);
-  }, [displayedMessages, msgSearchOpen, msgSearchQuery]);
+  }, [displayedMessages, localChatMatchIds, msgSearchOpen, msgSearchQuery]);
 
   // Keep search index aligned and jump to focused search result
   useEffect(() => {
@@ -5658,10 +5963,162 @@ export function ChatWorkspace({
     });
   };
 
+  const handleStartExportChat = async () => {
+    if (!activeConversation || !user?.id || exportingChat) return;
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    setExportingChat(true);
+    setExportProgress({ done: 0, total: Math.max(1, messages.length), phase: 'messages' });
+    try {
+      const memberMap = new Map(
+        (activeConversation.group?.members || []).map((gm) => [gm.id, gm.displayName || gm.username])
+      );
+      const result = await exportChat({
+        conversation: activeConversation,
+        messages,
+        currentUserId: user.id,
+        format: exportFormat,
+        includeMedia: exportIncludeMedia,
+        myPrivateKeyJwk: identityKeys?.privateKeyJwk || null,
+        myPublicKeyJwk: identityKeys?.publicKeyJwk || null,
+        historicalPrivateKeys: keyHistory.map((k) => k.privateKeyJwk),
+        getPeerPublicKey: (msg) =>
+          activeIsGroup
+            ? msg.senderPublicKey || activeConversation.peer.publicKeyJwk
+            : activeConversation.isSelfChat
+              ? identityKeys?.publicKeyJwk || activeConversation.peer.publicKeyJwk
+              : msg.senderId === user.id
+                ? activeConversation.peer.publicKeyJwk
+                : msg.senderPublicKey || activeConversation.peer.publicKeyJwk,
+        resolveSenderName: (senderId) => {
+          if (senderId === user.id) return user.displayName || user.username || 'You';
+          if (activeIsGroup) return memberMap.get(senderId) || 'Member';
+          return activeConversation.peer.displayName || activeConversation.peer.username || 'Peer';
+        },
+        resolveText: async (msg) => {
+          const peerPub = activeIsGroup
+            ? msg.senderPublicKey || activeConversation.peer.publicKeyJwk
+            : activeConversation.isSelfChat
+              ? identityKeys?.publicKeyJwk || activeConversation.peer.publicKeyJwk
+              : msg.senderId === user.id
+                ? activeConversation.peer.publicKeyJwk
+                : msg.senderPublicKey || activeConversation.peer.publicKeyJwk;
+          const dec = await decryptMessageItem(msg, peerPub || null);
+          return dec.plaintext || '';
+        },
+        onProgress: (p) => setExportProgress(p),
+        signal: controller.signal,
+      });
+      setExportModalOpen(false);
+      showToast(
+        result.mediaCount > 0
+          ? `Exported ${result.messageCount} messages and ${result.mediaCount} files.`
+          : `Exported ${result.messageCount} messages.`,
+        'success'
+      );
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        showToast(err instanceof Error ? err.message : 'Failed to export chat.', 'error');
+      }
+    } finally {
+      exportAbortRef.current = null;
+      setExportingChat(false);
+      setExportProgress(null);
+    }
+  };
+
+  // Windowed conversation rendering keeps 500+ chat accounts snappy while always showing the active chat.
+  useEffect(() => {
+    setVisibleConvCount(30);
+  }, [chatFilter, convSearch]);
+
+  useEffect(() => {
+    const el = convSentinelRef.current;
+    if (!el || visibleConvCount >= filteredConversations.length) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleConvCount((prev) => Math.min(filteredConversations.length, prev + 30));
+        }
+      },
+      { rootMargin: '200px 0px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [filteredConversations.length, visibleConvCount]);
+
+  const visibleFilteredConversations = useMemo(() => {
+    if (filteredConversations.length <= visibleConvCount) return filteredConversations;
+    const slice = filteredConversations.slice(0, visibleConvCount);
+    if (activeConversationId && !slice.some((c) => c.id === activeConversationId)) {
+      const active = filteredConversations.find((c) => c.id === activeConversationId);
+      if (active) slice.push(active);
+    }
+    return slice;
+  }, [activeConversationId, filteredConversations, visibleConvCount]);
+
+  const rowHandlersRef = useRef({
+    onOpen: (conv: ConversationSummary) => handleOpenConversationGuarded(conv),
+    onToggleSelect: (convId: string) => toggleSelectConv(convId),
+    onToggleUnread: (conv: ConversationSummary) => void handleToggleUnreadForConv(conv),
+    onTogglePin: (convId: string) => void handleTogglePinForConv(convId),
+    onUpdatePrefs: updateConversationPreferences,
+    showToast,
+  });
+  rowHandlersRef.current = {
+    onOpen: (conv: ConversationSummary) => handleOpenConversationGuarded(conv),
+    onToggleSelect: (convId: string) => toggleSelectConv(convId),
+    onToggleUnread: (conv: ConversationSummary) => void handleToggleUnreadForConv(conv),
+    onTogglePin: (convId: string) => void handleTogglePinForConv(convId),
+    onUpdatePrefs: updateConversationPreferences,
+    showToast,
+  };
+
+  const handleRowOpen = useCallback((convId: string) => {
+    const conv = conversationsRef.current.find((c) => c.id === convId);
+    if (conv) rowHandlersRef.current.onOpen(conv);
+  }, []);
+  const handleRowToggleSelect = useCallback((convId: string) => {
+    rowHandlersRef.current.onToggleSelect(convId);
+  }, []);
+  const handleRowSwipeSideChange = useCallback((convId: string, side: ChatRowSwipeSide) => {
+    setOpenSwipeState(side === 'none' ? null : { convId, side });
+  }, []);
+  const handleRowOpenMore = useCallback((convId: string) => {
+    const conv = conversationsRef.current.find((c) => c.id === convId);
+    if (!conv) return;
+    setMoreSheetInitialView('menu');
+    setMoreSheetConv(conv);
+  }, []);
+  const handleRowToggleArchive = useCallback((convId: string) => {
+    const conv = conversationsRef.current.find((c) => c.id === convId);
+    if (!conv) return;
+    const nextArchived = !conv.isArchived;
+    void rowHandlersRef.current
+      .onUpdatePrefs(conv.id, { isArchived: nextArchived })
+      .then((prefs) => {
+        if (prefs) {
+          rowHandlersRef.current.showToast(
+            nextArchived ? 'Chat archived.' : 'Chat unarchived.',
+            'success'
+          );
+        }
+      });
+  }, []);
+  const handleRowToggleUnread = useCallback((convId: string) => {
+    const conv = conversationsRef.current.find((c) => c.id === convId);
+    if (conv) rowHandlersRef.current.onToggleUnread(conv);
+  }, []);
+  const handleRowTogglePin = useCallback((convId: string) => {
+    rowHandlersRef.current.onTogglePin(convId);
+  }, []);
+  const handleRowLongPress = useCallback((convId: string) => {
+    const conv = conversationsRef.current.find((c) => c.id === convId);
+    if (conv) setContextMenuConv(conv);
+  }, []);
+
   const renderConversationRow = (conv: ConversationSummary) => {
-    const selected = conv.id === activeConversationId;
-    const isChecked = selectedConvIds.has(conv.id);
-    const isTyping = Boolean(peerTyping[conv.id]);
     const isSelf = Boolean(conv.isSelfChat);
     const isLockedHidden = Boolean(conv.isLocked && !unlockedConvIds.has(conv.id));
     const isUnread = (conv.unreadCount || 0) > 0 || Boolean(conv.isMarkedUnread);
@@ -5671,186 +6128,65 @@ export function ChatWorkspace({
       Boolean(conv.lastMessage) &&
       conv.lastMessage?.senderId === user?.id &&
       !conv.lastMessage?.deletedForEveryone;
+    const lastTickState = !showLastTicks
+      ? 'none'
+      : conv.lastMessage?.readAt
+        ? 'read'
+        : conv.lastMessage?.deliveredAt
+          ? 'delivered'
+          : 'sent';
+    const lastSenderPrefix =
+      conv.isGroup && conv.lastMessage
+        ? conv.lastMessage.senderId === user?.id
+          ? 'You'
+          : conv.group?.members.find((gm) => gm.id === conv.lastMessage?.senderId)?.displayName ||
+            'Member'
+        : '';
 
     return (
-      <SwipeableChatRow
+      <ConversationRow
         key={conv.id}
-        openSide={openSwipeState?.convId === conv.id ? openSwipeState.side : 'none'}
-        isArchived={Boolean(conv.isArchived)}
-        isPinned={Boolean(conv.isPinned)}
+        id={conv.id}
+        displayName={conv.peer.displayName}
+        username={conv.peer.username}
+        avatarUrl={conv.isGroup ? conv.group?.avatarUrl || conv.peer.avatarUrl || null : conv.peer.avatarUrl || null}
+        verificationBadge={conv.peer.verificationBadge || 'none'}
+        isSelf={isSelf}
+        isGroup={Boolean(conv.isGroup)}
+        isOnline={Boolean(conv.peer.isOnline)}
+        isSelected={conv.id === activeConversationId}
+        isChecked={selectedConvIds.has(conv.id)}
+        selectChatsMode={selectChatsMode}
+        isTyping={Boolean(peerTyping[conv.id])}
+        isLockedHidden={isLockedHidden}
         isUnread={isUnread}
-        disabled={selectChatsMode}
-        onSwipeSideChange={(side) =>
-          setOpenSwipeState(side === 'none' ? null : { convId: conv.id, side })
+        unreadCount={conv.unreadCount || 0}
+        isMarkedUnread={Boolean(conv.isMarkedUnread)}
+        isMuted={Boolean(conv.isMuted)}
+        isFavorite={Boolean(conv.isFavorite)}
+        isPinned={Boolean(conv.isPinned)}
+        isArchived={Boolean(conv.isArchived)}
+        openSide={openSwipeState?.convId === conv.id ? openSwipeState.side : 'none'}
+        showLastTicks={showLastTicks}
+        lastTickState={lastTickState}
+        lastTimestamp={conv.lastMessage ? formatChatTimestamp(conv.lastMessage.createdAt) : ''}
+        lastPreviewText={
+          conv.lastMessage
+            ? stickerAwareText(stripForwardMark(conv.lastMessage.previewText)) || 'Encrypted message'
+            : ''
         }
-        onOpenMore={() => {
-          setMoreSheetInitialView('menu');
-          setMoreSheetConv(conv);
-        }}
-        onToggleArchive={async () => {
-          const nextArchived = !conv.isArchived;
-          const prefs = await updateConversationPreferences(conv.id, {
-            isArchived: nextArchived,
-          });
-          if (prefs) {
-            showToast(nextArchived ? 'Chat archived.' : 'Chat unarchived.', 'success');
-          }
-        }}
-        onToggleUnread={() => void handleToggleUnreadForConv(conv)}
-        onTogglePin={() => void handleTogglePinForConv(conv.id)}
-        onLongPress={() => {
-          if (!selectChatsMode) setContextMenuConv(conv);
-        }}
-      >
-        <button
-          type="button"
-          onClick={() =>
-            selectChatsMode ? toggleSelectConv(conv.id) : handleOpenConversationGuarded(conv)
-          }
-          className={`w-full px-4 py-3 flex items-center gap-3 text-left transition-colors min-h-[70px] ${
-            selected && !selectChatsMode
-              ? 'bg-black/[0.045] dark:bg-white/[0.08]'
-              : isChecked
-                ? 'bg-[#21C063]/10'
-                : 'hover:bg-black/[0.025] dark:hover:bg-white/[0.04]'
-          }`}
-        >
-          {selectChatsMode && (
-            <span
-              className={`w-5 h-5 rounded-full border flex items-center justify-center shrink-0 transition-colors ${
-                isChecked
-                  ? 'bg-[#21C063] border-[#21C063] text-white'
-                  : 'border-slate-300 dark:border-zinc-600'
-              }`}
-            >
-              {isChecked && <Check className="w-3.5 h-3.5 stroke-[2.7]" />}
-            </span>
-          )}
-
-          {isSelf ? (
-            <div className="w-12 h-12 rounded-full bg-[#21C063] text-white flex items-center justify-center shrink-0 shadow-xs">
-              <Bookmark className="w-5 h-5" />
-            </div>
-          ) : conv.isGroup ? (
-            <GroupAvatar src={conv.group?.avatarUrl || conv.peer.avatarUrl} name={conv.peer.displayName} size="md" />
-          ) : (
-            <Avatar
-              src={conv.peer.avatarUrl}
-              name={conv.peer.displayName}
-              size="md"
-              isOnline={conv.peer.isOnline}
-            />
-          )}
-
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span className="font-semibold text-[15px] text-slate-900 dark:text-white truncate">
-                  {isSelf ? 'Saved Messages' : conv.peer.displayName}
-                </span>
-                {isSelf ? (
-                  <span className="px-1.5 py-0.5 rounded-full bg-[#21C063]/15 text-[#1DA855] dark:text-[#25D366] text-[10px] font-semibold shrink-0">
-                    You
-                  </span>
-                ) : (
-                  <VerifiedBadge badge={conv.peer.verificationBadge} size="xs" />
-                )}
-              </div>
-              <span
-                className={`text-[11px] font-mono shrink-0 ${
-                  isUnread
-                    ? 'text-[#1DA855] dark:text-[#25D366] font-semibold'
-                    : 'text-slate-400 dark:text-zinc-500'
-                }`}
-              >
-                {conv.lastMessage ? formatChatTimestamp(conv.lastMessage.createdAt) : ''}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 mt-0.5">
-              <p className="text-[13px] text-slate-500 dark:text-zinc-400 truncate flex items-center gap-1">
-                {isLockedHidden ? (
-                  <span className="inline-flex items-center gap-1 text-slate-500 dark:text-zinc-400">
-                    <Lock className="w-3 h-3 text-[#21C063] shrink-0" />
-                    Locked chat
-                  </span>
-                ) : isTyping && !isSelf ? (
-                  <span className="text-[#1DA855] dark:text-[#25D366] font-medium">
-                    typing...
-                  </span>
-                ) : conv.lastMessage?.deletedForEveryone ? (
-                  <span>&nbsp;</span>
-                ) : conv.lastMessage ? (
-                  <>
-                    {showLastTicks && (
-                      <span className="inline-flex shrink-0">
-                        {conv.lastMessage.readAt ? (
-                          <CheckCheck className="w-3.5 h-3.5 text-sky-500 dark:text-sky-400" />
-                        ) : conv.lastMessage.deliveredAt ? (
-                          <CheckCheck className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500" />
-                        ) : (
-                          <Check className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500" />
-                        )}
-                      </span>
-                    )}
-                    <span className="truncate">
-                      {conv.isGroup && (
-                        <span className="font-medium text-slate-600 dark:text-zinc-300">
-                          {conv.lastMessage.senderId === user?.id
-                            ? 'You'
-                            : conv.group?.members.find((gm) => gm.id === conv.lastMessage?.senderId)?.displayName ||
-                              'Member'}
-                          :{' '}
-                        </span>
-                      )}
-                      <RichEmojiText
-                        text={stickerAwareText(stripForwardMark(conv.lastMessage.previewText)) || 'Encrypted message'}
-                        size="sm"
-                        plainLinks
-                      />
-                    </span>
-                  </>
-                ) : isSelf ? (
-                  'Message yourself · Notes & files'
-                ) : (
-                  `@${conv.peer.username}`
-                )}
-              </p>
-
-              <div className="flex items-center gap-1.5 shrink-0">
-                {conv.isMuted && (
-                  <BellOff
-                    className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500"
-                    aria-label="Muted"
-                  />
-                )}
-                {conv.isFavorite && (
-                  <Heart
-                    className="w-3 h-3 text-rose-500 fill-rose-500"
-                    aria-label="Favorite"
-                  />
-                )}
-                {conv.isPinned && (
-                  <Pin
-                    className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500"
-                    aria-label="Pinned"
-                  />
-                )}
-                {conv.unreadCount > 0 ? (
-                  <span className="px-1.5 min-w-[20px] h-5 rounded-full bg-[#21C063] text-white text-[11px] font-mono font-bold flex items-center justify-center">
-                    {conv.unreadCount}
-                  </span>
-                ) : conv.isMarkedUnread ? (
-                  <span
-                    className="w-3 h-3 rounded-full bg-[#21C063] shrink-0"
-                    aria-label="Marked unread"
-                  />
-                ) : null}
-              </div>
-            </div>
-          </div>
-        </button>
-      </SwipeableChatRow>
+        lastSenderPrefix={lastSenderPrefix}
+        hasLastMessage={Boolean(conv.lastMessage)}
+        lastDeleted={Boolean(conv.lastMessage?.deletedForEveryone)}
+        onOpen={handleRowOpen}
+        onToggleSelect={handleRowToggleSelect}
+        onSwipeSideChange={handleRowSwipeSideChange}
+        onOpenMore={handleRowOpenMore}
+        onToggleArchive={handleRowToggleArchive}
+        onToggleUnread={handleRowToggleUnread}
+        onTogglePin={handleRowTogglePin}
+        onLongPress={handleRowLongPress}
+      />
     );
   };
 
@@ -6625,12 +6961,12 @@ export function ChatWorkspace({
                       </div>
 
                       {loadingConvs ? (
-                        <div className="p-4 space-y-3">
-                          {[1, 2, 3, 4].map((i) => (
-                            <div key={i} className="flex items-center gap-3 animate-pulse">
-                              <div className="w-12 h-12 rounded-full bg-slate-200 dark:bg-zinc-800" />
+                        <div className="px-4 py-2 divide-y divide-black/[0.04] dark:divide-white/[0.05]">
+                          {[1, 2, 3, 4, 5, 6].map((i) => (
+                            <div key={i} className="flex items-center gap-3 min-h-[70px] animate-pulse">
+                              <div className="w-12 h-12 rounded-full bg-slate-200 dark:bg-zinc-800 shrink-0" />
                               <div className="flex-1 space-y-2">
-                                <div className="h-3.5 w-1/2 bg-slate-200 dark:bg-zinc-800 rounded" />
+                                <div className="h-3.5 w-2/5 bg-slate-200 dark:bg-zinc-800 rounded" />
                                 <div className="h-3 w-3/4 bg-slate-100 dark:bg-zinc-900 rounded" />
                               </div>
                             </div>
@@ -6721,7 +7057,10 @@ export function ChatWorkspace({
                             </button>
                           )}
 
-                          {filteredConversations.map(renderConversationRow)}
+                          {visibleFilteredConversations.map(renderConversationRow)}
+                          {visibleConvCount < filteredConversations.length && (
+                            <div ref={convSentinelRef} className="h-6" aria-hidden="true" />
+                          )}
 
                           {/* Quick Saved Messages shortcut */}
                           {!conversations.some((c) => c.isSelfChat) && !convSearch.trim() && chatFilter !== GROUPS_FILTER_ID && (
@@ -7043,7 +7382,12 @@ export function ChatWorkspace({
                 header and the composer (Telegram style): every empty gap around the floating pills shows the
                 chat, and the pills themselves are frosted glass. The two layers are measured with a
                 ResizeObserver -> CSS variables, so the list always has exactly enough top / bottom room. */}
-            <div ref={chatStageRef} className="relative flex-1 min-h-0" data-chat-stage="true">
+            <div
+              key={activeConversation.id}
+              ref={chatStageRef}
+              className="p2p-chat-stage-enter relative flex-1 min-h-0"
+              data-chat-stage="true"
+            >
             <div ref={chatTopLayerRef} className="p2p-float-layer absolute inset-x-0 top-0 z-20">
             {/* Floating Chat Header: no outer bar background; the back button, profile pill and
                 round buttons keep their own glass and float over the chat wallpaper */}
@@ -7292,6 +7636,17 @@ export function ChatWorkspace({
                     >
                       <ClipboardCopy className="w-4 h-4" />
                       Copy Entire Chat
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setChatMenuOpen(false);
+                        setExportModalOpen(true);
+                      }}
+                      className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-left"
+                    >
+                      <Download className="w-4 h-4 text-[#21C063]" />
+                      Export chat
                     </button>
                     <button
                       type="button"
@@ -7670,6 +8025,10 @@ export function ChatWorkspace({
                       onEdit={handleEditMessage}
                       onRetry={handleRetryMessage}
                       onReact={handleReactMessage}
+                      translated={translatedMap.get(msg.id) || null}
+                      translating={translatingIds.has(msg.id)}
+                      onTranslate={handleTranslateMessage}
+                      onToggleOriginal={handleToggleOriginal}
                       onDeleteForMe={(m) => {
                         setConfirmState({
                           open: true,
@@ -9006,6 +9365,110 @@ export function ChatWorkspace({
           />
           <span>Show Buddy</span>
         </button>
+      )}
+      {exportModalOpen && activeConversation && (
+        <div
+          className="fixed inset-0 z-[120] bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => {
+            if (!exportingChat) setExportModalOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-sm rounded-3xl ios-glass-sheet bg-white dark:bg-[#1C1C1E] border border-black/[0.06] dark:border-white/[0.08] p-5 space-y-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-1">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                Export chat
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">
+                Save a local copy of this conversation on your device. Nothing is uploaded.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <p className="text-xs font-semibold text-slate-600 dark:text-zinc-300">Format</p>
+              <div className="grid grid-cols-2 gap-2">
+                {(['text', 'json'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    disabled={exportingChat}
+                    onClick={() => setExportFormat(fmt)}
+                    className={`px-3 py-2 rounded-xl text-xs font-semibold border transition-colors ${
+                      exportFormat === fmt
+                        ? 'bg-[#21C063]/15 border-[#21C063]/40 text-[#188F49] dark:text-[#25D366]'
+                        : 'bg-black/[0.03] dark:bg-white/[0.04] border-transparent text-slate-600 dark:text-zinc-300'
+                    }`}
+                  >
+                    {fmt === 'text' ? 'Text (.txt)' : 'JSON (.json)'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2.5 text-sm text-slate-700 dark:text-zinc-200 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                disabled={exportingChat}
+                checked={exportIncludeMedia}
+                onChange={(e) => setExportIncludeMedia(e.target.checked)}
+                className="w-4 h-4 accent-[#21C063] rounded"
+              />
+              <span>Include media files (ZIP)</span>
+            </label>
+
+            {exportingChat && exportProgress && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs text-slate-500 dark:text-zinc-400 font-mono">
+                  <span>
+                    {exportProgress.phase === 'media'
+                      ? 'Packing media...'
+                      : exportProgress.phase === 'saving'
+                        ? 'Saving file...'
+                        : 'Preparing messages...'}
+                  </span>
+                  <span>
+                    {exportProgress.done} / {exportProgress.total}
+                  </span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
+                  <div
+                    className="h-full bg-[#21C063] transition-all duration-150"
+                    style={{
+                      width: `${Math.min(100, Math.round((exportProgress.done / Math.max(1, exportProgress.total)) * 100))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  if (exportingChat) {
+                    exportAbortRef.current?.abort();
+                  } else {
+                    setExportModalOpen(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-full text-xs font-semibold text-slate-600 dark:text-zinc-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={exportingChat}
+                onClick={() => void handleStartExportChat()}
+                className="px-4 py-2 rounded-full text-xs font-semibold bg-[#21C063] hover:bg-[#1bb059] text-white disabled:opacity-60 inline-flex items-center gap-1.5"
+              >
+                {exportingChat && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {exportingChat ? 'Exporting...' : 'Export'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

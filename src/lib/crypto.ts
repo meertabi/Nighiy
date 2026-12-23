@@ -9,6 +9,7 @@
  */
 
 import type { EncryptedAttachmentMeta } from '../types/index.ts';
+import { clearPlaintextCache } from './plaintextStore.ts';
 
 const DB_NAME = 'p2p_chats_keystore';
 const STORE_NAME = 'identity_keys';
@@ -249,9 +250,15 @@ export function onCryptoSessionCleared(listener: () => void): () => void {
   return () => sessionClearListeners.delete(listener);
 }
 
-export function clearCryptoSessionCaches(): void {
+export function clearMemoryCryptoCaches(): void {
   sharedAesKeyCache.clear();
   decryptedMessageCache.clear();
+}
+
+export function clearCryptoSessionCaches(): void {
+  clearMemoryCryptoCaches();
+  // Decrypted text kept on the device must not survive a logout or key reset.
+  void clearPlaintextCache();
   for (const listener of sessionClearListeners) {
     try {
       listener();

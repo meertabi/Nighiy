@@ -139,7 +139,11 @@ import {
   validateAndroidPackageName,
   validateFcmTokenFormat,
 } from './fcm.ts';
-import { createKhuljasimsimTranslateRouter, createTranslateRouter } from './translate.ts';
+import {
+  createKhuljasimsimTranslateRouter,
+  createTranslateRouter,
+  translateShortChatMessage,
+} from './translate.ts';
 import {
   createExclusiveEmojiAdmin,
   deleteExclusiveEmojiAdmin,
@@ -8922,6 +8926,36 @@ export function createApiRouter(): express.Router {
   router.get('/miko-call/status', requireAuth, (req: AuthedRequest, res) => {
     res.json(getMikoVoiceUserStatus(req.userId!));
   });
+
+  router.post(
+    '/translate',
+    requireAuth,
+    verifyCookieCsrf,
+    rateLimit('msg-translate', 30, 60_000),
+    async (req: AuthedRequest, res) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const text = typeof body.text === 'string' ? body.text.trim() : '';
+      const to = typeof body.to === 'string' && body.to.trim() ? body.to.trim().slice(0, 64) : 'English';
+      if (!text) {
+        res.status(400).json({ error: 'Message text is required.' });
+        return;
+      }
+      if (text.length > 4000) {
+        res.status(400).json({ error: 'Message is too long to translate (max 4000 characters).' });
+        return;
+      }
+      try {
+        const result = await translateShortChatMessage({ text, to });
+        res.json(result);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Translation failed.';
+        const unavailable = /not configured|credentials/i.test(msg);
+        res.status(unavailable ? 503 : 502).json({
+          error: unavailable ? 'Translation service is not configured right now.' : msg,
+        });
+      }
+    }
+  );
 
   // Round 36: group chats (up to 50 members)
   registerGroupRoutes(router);

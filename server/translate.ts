@@ -6729,3 +6729,57 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
 
   return router;
 }
+
+export async function translateShortChatMessage(params: {
+  text: string;
+  to: string;
+}): Promise<{ text: string; detected: string }> {
+  const cleanText = String(params.text || '').trim();
+  const targetLang = String(params.to || 'English').trim().slice(0, 64) || 'English';
+  if (!cleanText) {
+    throw new Error('Text is required.');
+  }
+  if (cleanText.length > 4000) {
+    throw new Error('Text exceeds 4000 characters.');
+  }
+
+  const ai = getGeminiClient();
+  const cfg = getEngineConfig('lite_pro');
+  const model = cfg.model || TIER_TO_MODEL.lite_pro;
+  const systemInstruction = [
+    'You are a concise, accurate chat message translator.',
+    `Translate the user message into ${targetLang}.`,
+    'Preserve line breaks, tone, names, links, and emoji.',
+    'Respond ONLY with valid JSON: {"text":"<translated message>","detected":"<source language name in English>"}.',
+  ].join(' ');
+
+  const response = await ai.models.generateContent({
+    model,
+    contents: cleanText,
+    config: {
+      systemInstruction,
+      responseMimeType: 'application/json',
+    },
+  });
+
+  const raw = (response.text || '').trim();
+  if (!raw) {
+    throw new Error('Empty response returned by translation engine.');
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as { text?: unknown; detected?: unknown };
+    const translated = typeof parsed.text === 'string' ? parsed.text.trim() : '';
+    const detected =
+      typeof parsed.detected === 'string' && parsed.detected.trim()
+        ? parsed.detected.trim().slice(0, 48)
+        : 'auto';
+    if (!translated) {
+      throw new Error('Empty translation field.');
+    }
+    return { text: translated, detected };
+  } catch {
+    return { text: raw, detected: 'auto' };
+  }
+}
+

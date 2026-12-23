@@ -6,7 +6,7 @@ import type {
   ThemeMode,
   UserProfile,
 } from '../types/index.ts';
-import { apiRequest, getAuthToken, setAuthToken } from '../lib/api.ts';
+import { ApiError, apiRequest, getAuthToken, setAuthToken } from '../lib/api.ts';
 import { resetBuddyModelsState, syncBuddyModelsNow } from '../lib/buddyModels.ts';
 import { isReadingPaused, onReadingModeChange } from '../lib/books/readingMode.ts';
 import { isNativeBooksWindow } from '../lib/books/booksStandalone.ts';
@@ -14,6 +14,7 @@ import {
   clearCryptoSessionCaches,
   clearDeviceKeyHistory,
   clearDeviceKeys,
+  clearMemoryCryptoCaches,
   ensureIdentityKeys,
   exportEncryptedKeyBackup,
   generateIdentityKeyPair,
@@ -24,6 +25,13 @@ import {
   saveDeviceKeys,
   type StoredIdentityKeys,
 } from '../lib/crypto.ts';
+import {
+  getSavedAccountEntry,
+  listSavedAccounts,
+  removeSavedAccount,
+  upsertSavedAccount,
+  type SavedAccountSummary,
+} from '../lib/accountStore.ts';
 import { MeteredRealtimeClient } from '../lib/meteredRealtime.ts';
 import {
   ensureWebPushSubscribed,
@@ -63,6 +71,9 @@ interface AuthContextValue {
   }) => Promise<void>;
   loginAccount: (payload: { username: string; password: string }) => Promise<void>;
   logoutAccount: () => Promise<void>;
+  savedAccounts: SavedAccountSummary[];
+  switchAccount: (userId: string) => Promise<void>;
+  removeSavedAccountEntry: (userId: string) => void;
   refreshSession: () => Promise<void>;
   refreshPlatformStatus: () => Promise<void>;
   refreshRealtimeTransport: () => Promise<void>;
@@ -90,6 +101,9 @@ const AuthContext = createContext<AuthContextValue>({
   registerAccount: async () => {},
   loginAccount: async () => {},
   logoutAccount: async () => {},
+  savedAccounts: [],
+  switchAccount: async () => {},
+  removeSavedAccountEntry: () => {},
   refreshSession: async () => {},
   refreshPlatformStatus: async () => {},
   refreshRealtimeTransport: async () => {},
@@ -172,6 +186,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     initialShellRef.current?.user ? false : hasPendingHintWithoutCache()
   );
   const [loading, setLoading] = useState<boolean>(false);
+  const [savedAccounts, setSavedAccounts] = useState<SavedAccountSummary[]>(() =>
+    listSavedAccounts()
+  );
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [meteredConnected, setMeteredConnected] = useState<boolean>(false);
   const [realtimeFallbackReason, setRealtimeFallbackReason] = useState<string | null>(null);
@@ -460,15 +477,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshSession = useCallback(async () => {
-    if (!getAuthToken()) return;
+    const token = getAuthToken();
+    if (!token) return;
     const data = await apiRequest<{ user: UserProfile; settings: PrivacySettings | null }>('/auth/me');
     if (cachedUserIdRef.current && cachedUserIdRef.current !== data.user.id) {
-      void clearAllOfflineDataForUser(cachedUserIdRef.current);
-      clearCryptoSessionCaches();
+      clearMemoryCryptoCaches();
       clearShellCache();
     }
     cachedUserIdRef.current = data.user.id;
     setUser(data.user);
+    setSavedAccounts(upsertSavedAccount(data.user, token));
     void nativeRegisterPush();
     setSettings(data.settings);
     setLoggedInHint(true);
@@ -749,13 +767,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     if (restored.authenticated && restored.token && restored.user) {
       if (cachedUserIdRef.current && cachedUserIdRef.current !== restored.user.id) {
-        void clearAllOfflineDataForUser(cachedUserIdRef.current);
-        clearCryptoSessionCaches();
+        clearMemoryCryptoCaches();
         clearShellCache();
       }
       cachedUserIdRef.current = restored.user.id;
       setAuthToken(restored.token);
       setUser(restored.user);
+      setSavedAccounts(upsertSavedAccount(restored.user, restored.token));
       void nativeRegisterPush();
       setSettings(restored.settings);
       setLoggedInHint(true);
@@ -981,7 +999,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setLoading(true);
       try {
         clearShellCache();
-        clearCryptoSessionCaches();
+        clearMemoryCryptoCaches();
         const currentTheme = readLocalThemePreference() || themeRef.current || 'light';
         const tempKeys = await generateIdentityKeyPair(`pending-${Date.now()}`);
         const res = await apiRequest<{ token: string; user: UserProfile }>('/auth/register', {
@@ -1024,6 +1042,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setAuthToken(res.token);
         setIdentityKeys(permanentKeys);
         setUser(res.user);
+        setSavedAccounts(upsertSavedAccount(res.user, res.token));
         setSettings(initialSettings);
         writeShellCache({ user: res.user, settings: initialSettings, conversations: [] });
 
@@ -1057,7 +1076,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setLoading(true);
       try {
         clearShellCache();
-        clearCryptoSessionCaches();
+        clearMemoryCryptoCaches();
         const res = await apiRequest<{ token: string; user: UserProfile }>('/auth/login', {
           method: 'POST',
           body: JSON.stringify({
@@ -1076,6 +1095,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         setAuthToken(res.token);
         setUser(res.user);
+        setSavedAccounts(upsertSavedAccount(res.user, res.token));
         void nativeRegisterPush();
         writeShellCache({ user: res.user, settings: null, conversations: [] });
         syncThemeWithServer(res.user.theme);
@@ -1124,6 +1144,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logoutAccount = useCallback(async () => {
     const prevUserId = userRef.current?.id || cachedUserIdRef.current;
+    if (prevUserId) {
+      setSavedAccounts(removeSavedAccount(prevUserId));
+    }
     setLoggedInHint(false);
     try {
       localStorage.setItem('p2p_explicit_logout', '1');
@@ -1157,6 +1180,95 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setIdentityKeys(null);
     setKeyHistory([]);
   }, [disconnectMeteredRealtime, disconnectWs]);
+
+  const removeSavedAccountEntry = useCallback((userId: string) => {
+    setSavedAccounts(removeSavedAccount(userId));
+  }, []);
+
+  const switchAccount = useCallback(
+    async (targetUserId: string) => {
+      const entry = getSavedAccountEntry(targetUserId);
+      if (!entry) {
+        throw new Error('Saved account not found.');
+      }
+      if (targetUserId === userRef.current?.id) return;
+
+      setLoading(true);
+      try {
+        disconnectMeteredRealtime(null);
+        disconnectWs();
+        // Clear only the active shell cache & in-memory crypto caches so both accounts keep offline caches.
+        clearShellCache();
+        clearMemoryCryptoCaches();
+        resetBuddyModelsState();
+
+        setAuthToken(entry.token);
+        cachedUserIdRef.current = entry.userId;
+        setLoggedInHint(true);
+        try {
+          localStorage.removeItem('p2p_explicit_logout');
+        } catch {
+          // Ignore
+        }
+
+        try {
+          const data = await apiRequest<{ user: UserProfile; settings: PrivacySettings | null }>('/auth/me');
+          setUser(data.user);
+          setSettings(data.settings);
+          setSavedAccounts(upsertSavedAccount(data.user, entry.token));
+          writeShellCache({ user: data.user, settings: data.settings });
+          syncThemeWithServer(data.settings?.theme || data.user.theme);
+          await reconcileUserKeys(data.user.id);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) {
+            removeSavedAccountEntry(targetUserId);
+            throw new Error('This account session expired. Please sign in again.');
+          }
+          // Offline switch fallback: use stored account identity + local device keys.
+          const fallbackUser: UserProfile = {
+            id: entry.userId,
+            username: entry.username,
+            displayName: entry.displayName,
+            userCode: '',
+            bio: '',
+            avatarUrl: entry.avatarThumb,
+            accountStatus: 'active',
+            isPrivate: false,
+            isPremium: false,
+            effectivePremium: false,
+            verificationBadge: 'none',
+            isTrustedWeekUser: false,
+            isOnline: false,
+            lastSeenAt: null,
+            createdAt: new Date(entry.lastUsedAt || Date.now()).toISOString(),
+            inviteToken: null,
+            isAdmin: false,
+            adminRole: null,
+            theme: themeRef.current,
+            hasKeyBackup: false,
+            keyFingerprint: null,
+          };
+          setUser(fallbackUser);
+          setSettings(null);
+          writeShellCache({ user: fallbackUser, settings: null });
+          const [keys, hist] = await Promise.all([
+            loadDeviceKeys(entry.userId).catch(() => null),
+            loadDeviceKeyHistory(entry.userId).catch(() => []),
+          ]);
+          setIdentityKeys(keys);
+          setKeyHistory(hist);
+        }
+
+        wsDisplacedRef.current = false;
+        connectWs(entry.token);
+        if (!isNativeBooksWindow()) void syncBuddyModelsNow(true);
+        void nativeRegisterPush();
+      } finally {
+        setLoading(false);
+      }
+    },
+    [connectWs, disconnectMeteredRealtime, disconnectWs, reconcileUserKeys, syncThemeWithServer]
+  );
 
   const sendWsEvent = useCallback((event: string, data: Record<string, unknown>) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -1209,6 +1321,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         registerAccount,
         loginAccount,
         logoutAccount,
+        savedAccounts,
+        switchAccount,
+        removeSavedAccountEntry,
         refreshSession,
         refreshPlatformStatus,
         refreshRealtimeTransport: syncMeteredRealtime,

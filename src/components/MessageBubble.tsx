@@ -11,6 +11,7 @@ import {
   Edit3,
   FileText,
   Forward,
+  Languages,
   Loader2,
   MoreVertical,
   Play,
@@ -26,6 +27,7 @@ import type { EncryptedAttachmentMeta, EncryptedMessage } from '../types/index.t
 import { classifyMediaCategory, formatChatTimestamp, formatFileSize } from '../lib/validation.ts';
 import { apiDownloadBufferWithProgress } from '../lib/api.ts';
 import { decryptFileToBlobAuto, decryptTextFromPeer } from '../lib/crypto.ts';
+import { haptic } from '../lib/nativeAndroid.ts';
 import {
   attachmentErrorText,
   fetchDecryptedAttachment,
@@ -252,6 +254,10 @@ interface MessageBubbleProps {
   albumMessages?: EncryptedMessage[];
   /** Round 37: names for "who reacted" (group members / the other person). */
   resolveUserName?: (userId: string) => string;
+  translated?: { text: string; detected: string; showOriginal?: boolean } | null;
+  translating?: boolean;
+  onTranslate?: (message: EncryptedMessage) => void;
+  onToggleOriginal?: (messageId: string) => void;
 }
 
 function renderHighlightedText(text: string, query?: string): React.ReactNode {
@@ -319,6 +325,10 @@ function MessageBubbleView({
   onDeleteForEveryone,
   albumMessages,
   resolveUserName,
+  translated = null,
+  translating = false,
+  onTranslate,
+  onToggleOriginal,
 }: MessageBubbleProps) {
   // Round 37: one Telegram-style action menu (long-press sheet on touch, context menu on mouse).
   const [actionMenu, setActionMenu] = useState<{
@@ -430,14 +440,8 @@ function MessageBubbleView({
   );
 
 
-  const triggerHaptic = () => {
-    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      try {
-        navigator.vibrate(12);
-      } catch {
-        // Ignore unsupported haptics
-      }
-    }
+  const triggerHaptic = (style: 'light' | 'medium' = 'light') => {
+    haptic(style);
   };
 
   // ===================== Swipe-to-reply (touch) + double-click-to-reply (mouse) =====================
@@ -1364,6 +1368,14 @@ function MessageBubbleView({
         : text;
       if (payload) {
         list.push({ key: 'copy', label: 'Copy', icon: <Copy className={iconCls} />, onSelect: () => onCopy(payload) });
+        if (onTranslate && payload.trim().length > 0 && payload.length <= 4000) {
+          list.push({
+            key: 'translate',
+            label: 'Translate',
+            icon: <Languages className={iconCls} />,
+            onSelect: () => onTranslate(t),
+          });
+        }
       }
     }
     if (onForward && canForwardMessage(t)) {
@@ -2037,18 +2049,58 @@ function MessageBubbleView({
               </p>
             ) : (
               bodyText && (
-                <p
-                  className={`text-[14.5px] leading-relaxed whitespace-pre-wrap break-words ${
-                    isVisualMedia ? 'px-2 pt-1.5' : 'pr-6'
-                  }`}
-                >
-                  <RichEmojiText
-                    text={bodyText}
-                    highlightQuery={highlightQuery}
-                    size="msg"
-                    mentions={mentionCtx}
-                  />
-                </p>
+                <>
+                  <p
+                    dir="auto"
+                    className={`text-[14.5px] leading-relaxed whitespace-pre-wrap break-words ${
+                      isVisualMedia ? 'px-2 pt-1.5' : 'pr-6'
+                    }`}
+                  >
+                    <RichEmojiText
+                      text={
+                        translated && !translated.showOriginal ? translated.text : bodyText
+                      }
+                      highlightQuery={highlightQuery}
+                      size="msg"
+                      mentions={mentionCtx}
+                    />
+                  </p>
+                  {translating && (
+                    <p
+                      className={`mt-1 flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 ${
+                        isVisualMedia ? 'px-2' : ''
+                      }`}
+                    >
+                      <Loader2 className="w-3 h-3 animate-spin text-[#00A884] shrink-0" />
+                      <span>Translating...</span>
+                    </p>
+                  )}
+                  {!translating && translated && (
+                    <div
+                      className={`mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400 ${
+                        isVisualMedia ? 'px-2' : ''
+                      }`}
+                    >
+                      <span>
+                        {translated.showOriginal
+                          ? 'Original message'
+                          : `Translated from ${translated.detected}`}
+                      </span>
+                      {onToggleOriginal && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleOriginal(message.id);
+                          }}
+                          className="font-semibold text-[#00A884] dark:text-[#25D366] hover:underline"
+                        >
+                          {translated.showOriginal ? 'Show translation' : 'Show original'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </>
               )
             )}
           </>

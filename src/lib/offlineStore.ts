@@ -28,6 +28,8 @@ export const DEFAULT_OFFLINE_CACHE_PREFS: OfflineCachePreferences = {
   autoCacheVideos: false,
   autoCacheAttachments: false,
   offlineAccessEnabled: true,
+  prefetchStickers: true,
+  prefetchVideos: false,
 };
 
 /** R45: "keep every chat" value for keepRecentChats (shown as "All chats"). */
@@ -49,6 +51,7 @@ export function platformOfflineDefaults(): OfflineCachePreferences {
       autoCacheImages: true,
       autoCacheVideos: true,
       autoCacheAttachments: true,
+      prefetchVideos: true,
     };
   }
   if (p === 'pwa') {
@@ -58,6 +61,7 @@ export function platformOfflineDefaults(): OfflineCachePreferences {
       keepRecentChats: KEEP_ALL_CHATS,
       autoCacheImages: true,
       autoCacheVideos: true,
+      prefetchVideos: true,
     };
   }
   return DEFAULT_OFFLINE_CACHE_PREFS;

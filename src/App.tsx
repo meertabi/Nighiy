@@ -260,16 +260,21 @@ function AppRouter() {
     };
   }, []);
 
+  const isAddAccountFlow =
+    (pathname === '/login' || pathname === '/register') &&
+    /[?&]addAccount=1\b/.test(route);
+
   useEffect(() => {
     if (
       !initializing &&
       user &&
       !activeCall &&
+      !isAddAccountFlow &&
       (isRootRoute || pathname === '/login' || pathname === '/register')
     ) {
       resetNavigation('/chats');
     }
-  }, [activeCall, initializing, user, isRootRoute, pathname]);
+  }, [activeCall, initializing, isAddAccountFlow, user, isRootRoute, pathname]);
 
   const handleSelectConversation = useCallback((convId: string | null) => {
     if (convId) {
@@ -360,7 +365,7 @@ function AppRouter() {
     }
 
     if (pathname === '/register') {
-      if (user) {
+      if (user && !isAddAccountFlow) {
         if (!allowWorkspaceMount) {
           return <div className="min-h-[100dvh] bg-[#0B141A]" />;
         }
@@ -375,7 +380,7 @@ function AppRouter() {
       return <RegisterPage onNavigate={navigate} redirectAfter={nextRedirect} />;
     }
     if (pathname === '/login') {
-      if (user) {
+      if (user && !isAddAccountFlow) {
         if (!allowWorkspaceMount) {
           return <div className="min-h-[100dvh] bg-[#0B141A]" />;
         }
@@ -590,6 +595,34 @@ function BooksAutoSync() {
   return null;
 }
 
+/** Warms the on-device caches (built-in sticker packs) so the sticker panel works with no network. */
+function OfflineWarmup() {
+  const { user } = useAuth();
+  const uid = user?.id || null;
+  useEffect(() => {
+    if (!uid) return;
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      void import('./lib/offlinePrefetch.ts')
+        .then(async (m) => {
+          if (cancelled) return;
+          const { getOfflineCachePrefs } = await import('./lib/offlineStore.ts');
+          const prefs = await getOfflineCachePrefs(uid);
+          if (cancelled) return;
+          const { prefetchLikelyScreens } = await import('./lib/routePrefetch.ts');
+          prefetchLikelyScreens();
+          if (prefs.prefetchStickers) await m.prefetchStickerPacks();
+        })
+        .catch(() => undefined);
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [uid]);
+  return null;
+}
+
 function CallOverlayMount() {
   const { activeCall } = useCalls();
   if (!activeCall) return null;
@@ -598,14 +631,31 @@ function CallOverlayMount() {
 
 export default function App() {
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    // Firestore is only used for call signaling, but this health check used to pull its ~700 kB
+    // chunk into the first seconds of every launch and compete with the chat list. It now waits
+    // until the app has been idle for a while.
+    let cancelled = false;
+    const run = () => {
+      if (cancelled) return;
       void import('./lib/firebase.ts')
         .then(({ testFirestoreConnection }) => testFirestoreConnection())
         .catch(() => {
           // Non-fatal; Firestore signaling check can safely skip on transient network/module load errors
         });
-    }, 1500);
-    return () => window.clearTimeout(timer);
+    };
+    const timer = window.setTimeout(() => {
+      const idle = (
+        window as Window & {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        }
+      ).requestIdleCallback;
+      if (idle) idle(run, { timeout: 5000 });
+      else run();
+    }, 12000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -650,6 +700,7 @@ export default function App() {
             <AppRouter />
             <CallOverlayMount />
             <BooksAutoSync />
+            <OfflineWarmup />
           </CallProvider>
         </AuthProvider>
       </ToastProvider>

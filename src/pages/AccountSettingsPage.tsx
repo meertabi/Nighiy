@@ -23,6 +23,8 @@ import {
   Sun,
   Trash2,
   Upload,
+  UserPlus,
+  Users,
 } from 'lucide-react';
 import type {
   OfflineCachePreferences,
@@ -83,7 +85,11 @@ export function AccountSettingsPage({
     refreshSession,
     refreshPlatformStatus,
     logoutAccount,
+    savedAccounts,
+    switchAccount,
+    removeSavedAccountEntry,
   } = useAuth();
+  const [switchingUserId, setSwitchingUserId] = useState<string | null>(null);
   const { theme, setTheme } = useTheme();
   const { showToast } = useToast();
   const {
@@ -438,6 +444,16 @@ export function AccountSettingsPage({
       key: 'autoCacheAttachments' as const,
       label: 'Auto-cache documents & files',
       checked: offlinePrefs.autoCacheAttachments,
+    },
+    {
+      key: 'prefetchStickers' as const,
+      label: 'Download all stickers for offline use',
+      checked: offlinePrefs.prefetchStickers,
+    },
+    {
+      key: 'prefetchVideos' as const,
+      label: 'Auto-download chat videos (Wi-Fi only)',
+      checked: offlinePrefs.prefetchVideos,
     },
   ];
 
@@ -1161,6 +1177,98 @@ export function AccountSettingsPage({
                 )}
               </div>
             ))}
+          </div>
+        </section>
+
+        {/* Multi-account switching */}
+        <section className="space-y-2">
+          <h2 className="text-xs font-semibold text-slate-500 dark:text-zinc-400 uppercase tracking-wider px-1.5 flex items-center gap-1.5">
+            <Users className="w-3.5 h-3.5" />
+            Accounts
+          </h2>
+          <div className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.05] dark:border-white/[0.08] divide-y divide-black/[0.05] dark:divide-white/[0.06] overflow-hidden">
+            {savedAccounts.map((acc) => {
+              const isCurrent = acc.userId === user?.id;
+              const isSwitching = switchingUserId === acc.userId;
+              return (
+                <div
+                  key={acc.userId}
+                  className="px-4 py-3 flex items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    {acc.avatarThumb ? (
+                      <img
+                        src={acc.avatarThumb}
+                        alt={acc.displayName}
+                        className="w-9 h-9 rounded-full object-cover shrink-0 bg-slate-200 dark:bg-zinc-800"
+                      />
+                    ) : (
+                      <div className="w-9 h-9 rounded-full shrink-0 bg-[#00A884]/15 text-[#00A884] dark:text-[#25D366] flex items-center justify-center text-sm font-semibold">
+                        {(acc.displayName || acc.username).slice(0, 1).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-[14px] font-semibold text-slate-900 dark:text-white truncate">
+                        {acc.displayName}{' '}
+                        {isCurrent && (
+                          <span className="text-xs font-medium text-[#1DA855] dark:text-[#25D366]">
+                            (Active)
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">
+                        @{acc.username}
+                      </p>
+                    </div>
+                  </div>
+                  {!isCurrent && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={Boolean(switchingUserId)}
+                        onClick={async () => {
+                          setSwitchingUserId(acc.userId);
+                          try {
+                            await switchAccount(acc.userId);
+                            showToast(`Switched to @${acc.username}.`, 'success');
+                            onNavigate('/chats', { replace: true, resetStack: true });
+                          } catch (err) {
+                            showToast(
+                              err instanceof Error ? err.message : 'Could not switch account.',
+                              'error'
+                            );
+                          } finally {
+                            setSwitchingUserId(null);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#00A884]/15 text-[#00A884] dark:text-[#25D366] hover:bg-[#00A884]/25 transition-colors disabled:opacity-50"
+                      >
+                        {isSwitching ? 'Switching...' : 'Switch'}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Remove @${acc.username}`}
+                        onClick={() => {
+                          removeSavedAccountEntry(acc.userId);
+                          showToast(`Removed @${acc.username} from quick switch.`, 'info');
+                        }}
+                        className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:text-[#FF3B30] hover:bg-red-500/10"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => onNavigate('/login?addAccount=1')}
+              className="w-full px-4 py-3 flex items-center gap-2.5 text-[14px] font-semibold text-[#00A884] dark:text-[#25D366] hover:bg-black/[0.02] dark:hover:bg-white/[0.03] transition-colors"
+            >
+              <UserPlus className="w-4 h-4" />
+              Add account
+            </button>
           </div>
         </section>
 
