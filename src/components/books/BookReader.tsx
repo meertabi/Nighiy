@@ -171,7 +171,24 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   const [toc, setToc] = useState<TocItem[]>([]);
   const [fixed, setFixed] = useState(false);
   const [panel, setPanel] = useState<null | 'menu' | 'toc' | 'search' | 'settings'>(null);
-  const [tocTab, setTocTab] = useState<'contents' | 'bookmarks' | 'highlights' | 'words'>('contents');
+  const [tocTab, setTocTab] = useState<'contents' | 'bookmarks' | 'highlights' | 'words'>(() => {
+    try {
+      const saved = localStorage.getItem('p2p_books_toc_tab');
+      if (saved === 'contents' || saved === 'bookmarks' || saved === 'highlights' || saved === 'words') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'contents';
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('p2p_books_toc_tab', tocTab);
+    } catch {
+      // ignore storage errors
+    }
+  }, [tocTab]);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [dictCopied, setDictCopied] = useState(false);
   const [notesVersion, setNotesVersion] = useState(0);
   const [sel, setSel] = useState<SelState | null>(null);
   const [noteFor, setNoteFor] = useState<{ id: string; text: string } | null>(null);
@@ -213,6 +230,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   const [searching, setSearching] = useState(false);
   const [searchProgress, setSearchProgress] = useState(0);
   const [searchCapped, setSearchCapped] = useState(false);
+  const [searchHitCount, setSearchHitCount] = useState(0);
   const [results, setResults] = useState<{ label: string; items: { cfi: string; pre: string; match: string; post: string }[] }[]>([]);
   const [coverAnim, setCoverAnim] = useState(Boolean(originRect && coverUrl));
   // R50: full-screen illustration (double-tap / long-press a picture)
@@ -224,10 +242,13 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
   const ownSel = useMemo(() => wantsOwnTextSelection(), []);
   const ownSegRef = useRef<{ doc: Document; a: Seg; b: Seg } | null>(null);
   const ownSelCfiRef = useRef<string | null>(null);
-  // which screen the reader shows (a snap back to the same page keeps our selection)
+  const docTokenSeqRef = useRef(0);
+  const sectionTokenRef = useRef(new Map<number, number>());
+  // which screen the reader shows (a snap back to the same page keeps our selection; chapter reload invalidates it)
   const pageKey = (l: Loc) => {
     const r = viewRef.current?.renderer as { page?: number; scrolled?: boolean; start?: number } | undefined;
-    return `${l.sectionIndex}:${r && !r.scrolled && typeof r.page === 'number' ? `p${r.page}` : `s${Math.round(r?.start ?? 0)}`}:${l.page}`;
+    const tok = sectionTokenRef.current.get(l.sectionIndex) ?? 0;
+    return `${l.sectionIndex}#${tok}:${r && !r.scrolled && typeof r.page === 'number' ? `p${r.page}` : `s${Math.round(r?.start ?? 0)}`}:${l.page}`;
   };
   const [ownSelView, setOwnSelView] = useState<{
     rects: { left: number; top: number; width: number; height: number }[];
@@ -611,17 +632,50 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
-      const view = viewRef.current;
-      if (!view) return;
-      if (continuousRef.current && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
-        void (e.key === 'ArrowDown' ? view.next(90) : view.prev(90));
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const key = e.key;
+      if (key === '?') {
+        setShowShortcuts((v) => !v);
         e.preventDefault();
         return;
       }
-      if (e.key === 'ArrowLeft') void view.goLeft();
-      else if (e.key === 'ArrowRight') void view.goRight();
-      else if (e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) void view.next();
-      else if (e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) void view.prev();
+      if (key === 'Escape') {
+        setShowShortcuts(false);
+        return;
+      }
+      if (key === 'f' || key === 'F') {
+        try {
+          if (!document.fullscreenElement) void document.documentElement.requestFullscreen?.();
+          else void document.exitFullscreen?.();
+        } catch {
+          // ignore fullscreen rejection
+        }
+        e.preventDefault();
+        return;
+      }
+      if (key === 't' || key === 'T') {
+        setPanel((p) => (p === 'toc' ? null : 'toc'));
+        setChrome(true);
+        e.preventDefault();
+        return;
+      }
+      if (key === 's' || key === 'S') {
+        setPanel((p) => (p === 'search' ? null : 'search'));
+        setChrome(true);
+        e.preventDefault();
+        return;
+      }
+      const view = viewRef.current;
+      if (!view) return;
+      if (continuousRef.current && (key === 'ArrowDown' || key === 'ArrowUp')) {
+        void (key === 'ArrowDown' ? view.next(90) : view.prev(90));
+        e.preventDefault();
+        return;
+      }
+      if (key === 'ArrowLeft') void view.goLeft();
+      else if (key === 'ArrowRight') void view.goRight();
+      else if (key === 'PageDown' || (key === ' ' && !e.shiftKey)) void view.next();
+      else if (key === 'PageUp' || (key === ' ' && e.shiftKey)) void view.prev();
       else return;
       e.preventDefault();
     };
@@ -739,8 +793,9 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           }
         }
 
-        const wire = (view: Any) => {
+        const wire = (view: Any, suppressInitialRelocate?: { active: boolean }) => {
         view.addEventListener('relocate', (e: CustomEvent) => {
+          if (suppressInitialRelocate?.active) return;
           const d = e.detail || {};
           rangeRef.current = d.range || null;
           const total = d.location?.total || 0;
@@ -783,6 +838,18 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
 
         view.addEventListener('load', (e: CustomEvent) => {
           const { doc, index } = e.detail as { doc: Document; index: number };
+          docTokenSeqRef.current += 1;
+          sectionTokenRef.current.set(index, docTokenSeqRef.current);
+          if (ownSegRef.current && docIndexRef.current.get(ownSegRef.current.doc) === index) {
+            ownSegRef.current = null;
+            ownSelCfiRef.current = null;
+            setOwnSelView(null);
+            setSel((cur) => (cur?.mode === 'new' ? null : cur));
+          }
+          if (selRangeRef.current && docIndexRef.current.get(selRangeRef.current.doc) === index) {
+            selRangeRef.current = null;
+            setSel((cur) => (cur?.mode === 'new' ? null : cur));
+          }
           docIndexRef.current.set(doc, index);
           if (!view.isFixedLayout) {
             // per chapter, so a mixed book (e.g. Urdu with English chapters) gets the right font
@@ -946,12 +1013,18 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           host!.append(view);
           viewRef.current = view;
           await openWithRenderer(view, obj, continuous);
-          continuousRef.current = continuous && !view.isFixedLayout;
+          const gotScroller = view.renderer?.tagName?.toUpperCase() === 'P2P-SCROLLER';
+          continuousRef.current = continuous && !view.isFixedLayout && gotScroller;
           fixedRef.current = Boolean(view.isFixedLayout);
           setFixed(Boolean(view.isFixedLayout));
-          wire(view);
+          const suppress = { active: Boolean(lastLocation) };
+          wire(view, suppress);
           applyPrefs();
-          await view.init({ lastLocation, showTextStart: !lastLocation });
+          try {
+            await view.init({ lastLocation, showTextStart: !lastLocation });
+          } finally {
+            suppress.active = false;
+          }
           if (continuousRef.current && !view.renderer?.getContents?.()?.length) {
             await view.renderer?.firstSection?.();
           }
@@ -1059,6 +1132,11 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
         readSecondsRef.current += (Date.now() - readStartRef.current) / 1000;
       }
       addReadingSeconds(Math.min(readSecondsRef.current, 6 * 3600));
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      void persist();
       try {
         viewRef.current?.close?.();
         viewRef.current?.remove?.();
@@ -1100,6 +1178,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
     setSearching(true);
     setSearchProgress(0);
     setSearchCapped(false);
+    setSearchHitCount(0);
     setResults([]);
     let lastFlush = 0;
     let totalHits = 0;
@@ -1132,6 +1211,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
             });
             const now = performance.now();
             if (now - lastFlush > 120 || totalHits >= MAX_SEARCH_HITS) {
+              setSearchHitCount(totalHits);
               setResults([...groups]);
               lastFlush = now;
             }
@@ -1139,12 +1219,14 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           if (totalHits >= MAX_SEARCH_HITS) {
             capped = true;
             setSearchCapped(true);
+            setSearchHitCount(totalHits);
             setResults([...groups]);
             break;
           }
         }
       }
       if (token === searchTokenRef.current) {
+        setSearchHitCount(totalHits);
         setResults([...groups]);
         setSearchProgress(1);
         if (capped) setSearchCapped(true);
@@ -1282,10 +1364,15 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
         <button type="button" onClick={() => void close()} aria-label="Close book" className={`${glass} pb-icon-btn pb-press`}>
           <X className="w-[20px] h-[20px]" strokeWidth={2.2} />
         </button>
-        <div className="flex-1 min-w-0 px-3 pt-3 text-center">
+        <div className="flex-1 min-w-0 px-3 pt-2.5 text-center">
           <p className="text-[13px] font-semibold truncate" style={{ color: theme.fg }}>
             {book.title}
           </p>
+          {loc && !fixed && !prefs.scroll && loc.chapterPages > 0 && (
+            <p className="text-[11px] tabular-nums leading-tight" style={{ color: 'var(--pb-fg-2)' }}>
+              {loc.chapterPage}/{loc.chapterPages}
+            </p>
+          )}
         </div>
         <button
           type="button"
@@ -1313,7 +1400,12 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
             min={0}
             max={1000}
             value={scrubValue}
+            role="slider"
             aria-label="Reading position"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(scrubValue / 10)}
+            aria-valuetext={`${Math.round(scrubValue / 10)}%`}
             className="pb-range"
             style={{ ['--pb-fill' as string]: `${scrubValue / 10}%` }}
             onChange={(e) => setScrub(Number(e.target.value))}
@@ -1606,7 +1698,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
                   >
                     {tocTab === 'contents' &&
                       (tocFiltered.length ? (
-                        <div style={{ height: tocFiltered.length * TOC_ROW_H, position: 'relative' }}>
+                        <div role="tree" aria-label="Table of contents" style={{ height: tocFiltered.length * TOC_ROW_H, position: 'relative' }}>
                           {tocFiltered.slice(tocStart, tocEnd).map(({ entry: { item, depth }, origIdx }, j) => {
                             const vIdx = tocStart + j;
                             const on = origIdx === tocActiveIdx;
@@ -1776,6 +1868,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
                         <span className="flex items-center gap-2">
                           <Loader2 className="w-4 h-4 pb-spin" />
                           Searching… {searchProgress > 0 ? `${Math.round(searchProgress * 100)}%` : ''}
+                          {searchHitCount > 0 ? ` · ${searchHitCount} match${searchHitCount === 1 ? '' : 'es'}` : ''}
                         </span>
                         <button
                           type="button"
@@ -1786,6 +1879,11 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
                           Stop
                         </button>
                       </div>
+                    )}
+                    {!searching && searchHitCount > 0 && !searchCapped && (
+                      <p className="px-4 py-1.5 text-[12px]" style={{ color: 'var(--pb-fg-2)' }}>
+                        {searchHitCount} match{searchHitCount === 1 ? '' : 'es'} found
+                      </p>
                     )}
                     {searchCapped && (
                       <p className="px-4 py-1.5 text-[12px]" style={{ color: 'var(--pb-fg-2)' }}>
@@ -2060,51 +2158,128 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
                       “{dictState.entry.example}”
                     </p>
                   )}
-                  <div className="flex items-center justify-between pt-1">
-                    <span className="text-[11px]" style={{ color: 'var(--pb-fg-2)' }}>
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <span className="text-[11px] truncate" style={{ color: 'var(--pb-fg-2)' }}>
                       {dictState.entry.source === 'offline'
                         ? 'Offline dictionary'
                         : dictState.entry.source === 'cache'
                           ? 'Saved on device'
                           : 'Looked up with Miko'}
                     </span>
-                    <button
-                      type="button"
-                      disabled={dictState.saved}
-                      className="pb-press rounded-full px-3.5 py-1.5 text-[13px] font-semibold disabled:opacity-60"
-                      style={{
-                        background: 'var(--pb-accent)',
-                        color: '#fff',
-                      }}
-                      onClick={() => {
-                        if (!dictState.entry || dictState.saved) return;
-                        const entry = dictState.entry;
-                        setDictState((prev) => (prev ? { ...prev, saved: true } : null));
-                        void saveVocabWord({
-                          bookHash: book.hash,
-                          bookTitle: book.title,
-                          word: entry.word || dictState.word,
-                          language: book.lang || 'en',
-                          definition: entry.definition,
-                          translation: entry.translation,
-                          example: entry.example,
-                          sourceSentence: dictState.sourceSentence,
-                        })
-                          .then((saved) => {
-                            if (saved) {
-                              setVocabWords((prev) => [saved, ...prev]);
-                            }
-                          })
-                          .catch(() => {
-                            setDictState((prev) => (prev ? { ...prev, saved: false } : null));
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        aria-label="Copy definition"
+                        className="pb-press rounded-full px-3 py-1.5 text-[13px] font-medium flex items-center gap-1"
+                        style={{ background: 'rgba(127,127,127,.16)', color: 'var(--pb-fg)' }}
+                        onClick={() => {
+                          const e = dictState.entry;
+                          if (!e) return;
+                          const text = [e.word || dictState.word, e.definition, e.translation].filter(Boolean).join(' — ');
+                          void copyText(text).then(() => {
+                            setDictCopied(true);
+                            window.setTimeout(() => setDictCopied(false), 1600);
                           });
-                      }}
-                    >
-                      {dictState.saved ? 'Saved' : 'Save word'}
-                    </button>
+                        }}
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        {dictCopied ? 'Copied' : 'Copy'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={dictState.saved}
+                        className="pb-press rounded-full px-3.5 py-1.5 text-[13px] font-semibold disabled:opacity-60"
+                        style={{
+                          background: 'var(--pb-accent)',
+                          color: '#fff',
+                        }}
+                        onClick={() => {
+                          if (!dictState.entry || dictState.saved) return;
+                          const entry = dictState.entry;
+                          setDictState((prev) => (prev ? { ...prev, saved: true } : null));
+                          void saveVocabWord({
+                            bookHash: book.hash,
+                            bookTitle: book.title,
+                            word: entry.word || dictState.word,
+                            language: book.lang || 'en',
+                            definition: entry.definition,
+                            translation: entry.translation,
+                            example: entry.example,
+                            sourceSentence: dictState.sourceSentence,
+                          })
+                            .then((saved) => {
+                              if (saved) {
+                                setVocabWords((prev) => [saved, ...prev]);
+                              }
+                            })
+                            .catch(() => {
+                              setDictState((prev) => (prev ? { ...prev, saved: false } : null));
+                            });
+                        }}
+                      >
+                        {dictState.saved ? 'Saved' : 'Save word'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               ) : null}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* ---------- desktop keyboard shortcuts overlay (?) ---------- */}
+      <AnimatePresence>
+        {showShortcuts && (
+          <motion.div
+            key="shortcuts"
+            className="absolute inset-0 flex items-center justify-center p-4"
+            style={{ background: 'rgba(0,0,0,0.28)', zIndex: 40 }}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setShowShortcuts(false)}
+          >
+            <motion.div
+              className={`${glass} pb-glass-strong rounded-[26px] w-full max-w-sm p-5 space-y-3`}
+              initial={{ scale: 0.94, y: 12 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.96, y: 8 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between">
+                <p className="font-bold text-[16px]">Keyboard shortcuts</p>
+                <button
+                  type="button"
+                  aria-label="Close shortcuts"
+                  className="pb-press w-8 h-8 rounded-full flex items-center justify-center"
+                  style={{ background: 'rgba(127,127,127,.18)' }}
+                  onClick={() => setShowShortcuts(false)}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="space-y-2 text-[13.5px]">
+                {[
+                  ['← / → / Space', 'Previous / next page'],
+                  ['PageUp / PageDown', 'Turn page'],
+                  ['↑ / ↓', 'Scroll line (Scrolling view)'],
+                  ['t', 'Table of contents'],
+                  ['s', 'Search book'],
+                  ['f', 'Toggle fullscreen'],
+                  ['?', 'Show or hide this list'],
+                ].map(([k, desc]) => (
+                  <div key={k} className="flex items-center justify-between gap-3">
+                    <span style={{ color: 'var(--pb-fg-2)' }}>{desc}</span>
+                    <kbd
+                      className="px-2 py-0.5 rounded-lg text-[12px] font-mono"
+                      style={{ background: 'rgba(127,127,127,.16)', color: 'var(--pb-fg)' }}
+                    >
+                      {k}
+                    </kbd>
+                  </div>
+                ))}
+              </div>
             </motion.div>
           </motion.div>
         )}

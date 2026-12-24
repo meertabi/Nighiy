@@ -326,18 +326,43 @@ export async function importBookFile(
   file: File,
   source: 'translate' | 'import' | 'store' = 'import',
   /** R48: a book from the Store keeps the title / author / cover the admin gave it */
-  overrides?: { title?: string; author?: string; cover?: Blob | null }
+  overrides?: { title?: string; author?: string; cover?: Blob | null },
+  opts?: { onStage?: (stage: 'hash' | 'parse' | 'cover' | 'save') => void; signal?: AbortSignal }
 ): Promise<LocalBook> {
   if (file.size > MAX_BOOK_BYTES) throw new BookImportError('This file is larger than 300 MB.');
   if (!file.size) throw new BookImportError('This file is empty.');
+  const yieldTick = () => new Promise<void>((r) => setTimeout(r, 0));
+  const checkAbort = () => {
+    if (opts?.signal?.aborted) throw new BookImportError('Import cancelled.');
+  };
+  opts?.onStage?.('hash');
+  checkAbort();
   const format = await detectFormat(file);
   if (!format) throw new BookImportError('Unsupported file. Use EPUB, PDF, MOBI, AZW3, FB2, CBZ or TXT.');
   const hash = await hashFile(file);
+  checkAbort();
   const existing = await getBook(uid, hash);
+  if (existing && existing.hasFile && !existing.deletedAt && !overrides) {
+    return existing;
+  }
+  await yieldTick();
+  checkAbort();
+  const needInfo = !existing || !existing.cover || !existing.hasFile;
+  let read: Awaited<ReturnType<typeof readBookInfo>> | null = null;
+  if (needInfo) {
+    opts?.onStage?.('parse');
+    checkAbort();
+    await yieldTick();
+    read = await readBookInfo(file, format, file.name || 'book');
+    checkAbort();
+    opts?.onStage?.('cover');
+    await yieldTick();
+    checkAbort();
+  }
+  opts?.onStage?.('save');
+  checkAbort();
   requestPersistentStorage();
   await putFile(uid, hash, file, file.name || `book.${format}`);
-  const needInfo = !existing || !existing.cover || !existing.hasFile;
-  const read = needInfo ? await readBookInfo(file, format, file.name || 'book') : null;
   const info = read
     ? {
         ...read,

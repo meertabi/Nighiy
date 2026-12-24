@@ -1,17 +1,37 @@
 import { getAuthToken } from './api.ts';
 import { handleNativeBack } from './navigation.ts';
 
+export const MIN_BRIDGE_VERSION = 1;
+
 export interface P2PNativeBridge {
+  /** Monotonic integer added post-2.3.0 to guard against web/APK version skew. */
+  bridgeVersion?: number;
   isNativeApp?: () => string;
   getFcmToken?: () => string | null | undefined;
   getVersion?: () => string | null | undefined;
   unregisterPush?: () => void;
   setCallAudioMode?: (active: boolean) => void;
   setSpeaker?: (on: boolean) => void;
+  setSpeakerAuto?: (on: boolean) => void;
   shouldAutoSpeaker?: () => boolean;
   micCheck?: () => string;
   requestPersistentStorage?: () => void;
   exitApp?: () => void;
+  showToast?: (message: string) => void;
+  copyText?: (text: string) => void;
+  stringify?: (value: unknown) => string;
+  share?: (payload: unknown) => void;
+  saveIdentityKeys?: (keys: string) => void;
+  openExternal?: (url: string) => void;
+  transferPing?: () => void;
+  splashReady?: () => void;
+  isCallDebug?: () => boolean;
+  callDiag?: (msg: string) => void;
+  callAudioKick?: () => void;
+  blobBegin?: (...args: unknown[]) => unknown;
+  blobChunk?: (...args: unknown[]) => unknown;
+  blobEnd?: (...args: unknown[]) => unknown;
+  blobAbort?: (...args: unknown[]) => unknown;
   /** 2.1.6+: pin a "P2P Books" icon on the home screen ('requested' | 'exists' | 'unsupported' | 'error'). */
   addBooksShortcut?: () => string;
   /** Existing in APK 2.2.x: tint Android status/navigation bars to match current surface. */
@@ -25,6 +45,60 @@ export interface P2PNativeBridge {
   setFullscreen?: (enabled: boolean) => void;
   /** Optional native haptic tick ('light' | 'medium') for touch feedback. */
   haptic?: (style: 'light' | 'medium') => void;
+}
+
+const BRIDGE_WARN_SESSION_KEY = 'p2p:bridge-version-warned';
+
+export function getBridgeVersion(): number | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const v = window.P2PNative?.bridgeVersion;
+    return typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Checks whether the installed Android APK bridge meets `minVersion`.
+ * APK 2.3.0 predates `bridgeVersion`, so callers requiring a post-2.3.0 feature
+ * should pass `requireExplicitVersion: true`.
+ * Emits a one-time-per-session event (`p2p:bridge-outdated`) instead of spamming users.
+ */
+export function checkBridgeVersion(
+  minVersion: number = MIN_BRIDGE_VERSION,
+  options: { requireExplicitVersion?: boolean; feature?: string } = {}
+): boolean {
+  if (typeof window === 'undefined' || !isNativeAndroid()) return true;
+  const current = getBridgeVersion();
+  const isOutdated =
+    current !== null
+      ? current < minVersion
+      : Boolean(options.requireExplicitVersion);
+
+  if (!isOutdated) return true;
+
+  try {
+    const alreadyWarned = sessionStorage.getItem(BRIDGE_WARN_SESSION_KEY) === '1';
+    if (!alreadyWarned) {
+      sessionStorage.setItem(BRIDGE_WARN_SESSION_KEY, '1');
+      window.dispatchEvent(
+        new CustomEvent('p2p:bridge-outdated', {
+          detail: {
+            currentVersion: current,
+            requiredVersion: minVersion,
+            feature: options.feature,
+          },
+        })
+      );
+      if (typeof window.P2PNative?.showToast === 'function') {
+        window.P2PNative.showToast('Update the app for this feature.');
+      }
+    }
+  } catch {
+    // Ignore storage/toast errors in restricted WebViews
+  }
+  return false;
 }
 
 export interface NativeAndroidEventDetail {

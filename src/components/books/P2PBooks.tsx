@@ -25,6 +25,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Share2,
   ShoppingBag,
   SquarePlus,
   Trash2,
@@ -41,12 +42,15 @@ import {
   readingStreakDays,
   updateBook,
 } from '../../lib/books/bookStore.ts';
+import { hashFile } from '../../lib/books/bookFormats.ts';
 import { naturalCompare, orderVolumes } from '../../lib/books/volumes.ts';
 import {
   BookImportError,
   LIBRARY_CHANGED,
   OPEN_BOOKS_EVENT,
   type PendingOpen,
+  SYNC_DONE,
+  SYNC_FAILED,
   importBookFile,
   lookupOpenedKey,
   mergeGuestBooksIntoUser,
@@ -97,6 +101,9 @@ type ToastT = { msg: string; type: 'success' | 'error' | 'info' } | null;
 
 const DAILY_GOAL_MIN = 10;
 const VIEW_KEY = 'p2p_books_view_v1';
+const SORT_KEY = 'p2p_books_sort_v1';
+const FILTER_KEY = 'p2p_books_filter_v1';
+const MAX_COVER_URLS = 200;
 
 function hueOf(hash: string): number {
   return parseInt(hash.slice(0, 6), 16) % 360;
@@ -140,8 +147,38 @@ export default function P2PBooks({
   const [tab, setTab] = useState<Tab>(() => (initialStoreBookId || isGuest ? 'store' : 'home'));
   const [bookNotFoundId, setBookNotFoundId] = useState<string | null>(null);
   const [mergePromptCount, setMergePromptCount] = useState<number>(0);
-  const [filter, setFilter] = useState<Filter>('all');
-  const [sort, setSort] = useState<Sort>('recent');
+  const [filter, setFilter] = useState<Filter>(() => {
+    try {
+      const saved = localStorage.getItem(FILTER_KEY);
+      if (saved === 'all' || saved === 'reading' || saved === 'finished' || saved === 'cloud') return saved;
+    } catch {
+      // ignore
+    }
+    return 'all';
+  });
+  const [sort, setSort] = useState<Sort>(() => {
+    try {
+      const saved = localStorage.getItem(SORT_KEY);
+      if (saved === 'recent' || saved === 'title' || saved === 'author') return saved;
+    } catch {
+      // ignore
+    }
+    return 'recent';
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(FILTER_KEY, filter);
+    } catch {
+      // ignore
+    }
+  }, [filter]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(SORT_KEY, sort);
+    } catch {
+      // ignore
+    }
+  }, [sort]);
   const [grid, setGrid] = useState<boolean>(() => {
     try {
       return localStorage.getItem(VIEW_KEY) !== 'list';
@@ -151,6 +188,8 @@ export default function P2PBooks({
   });
   const [q, setQ] = useState('');
   const [importing, setImporting] = useState<string | null>(null);
+  const [importStage, setImportStage] = useState<'hash' | 'parse' | 'cover' | 'save' | null>(null);
+  const importAbortRef = useRef<AbortController | null>(null);
   /** Download progress of a book that is still coming ("Open in P2P Books" from AI Translate). */
   const [dlPct, setDlPct] = useState<number | null | undefined>(undefined);
   const [reading, setReading] = useState<{ book: LocalBook; rect: DOMRect | null } | null>(null);
@@ -160,6 +199,9 @@ export default function P2PBooks({
   const [toast, setToast] = useState<ToastT>(null);
   const [dragOver, setDragOver] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [syncPendingOffline, setSyncPendingOffline] = useState(false);
+  const [missingFilesCount, setMissingFilesCount] = useState(0);
+  const [missingBannerDismissed, setMissingBannerDismissed] = useState(false);
   const [addHome, setAddHome] = useState(startWithAddToHome);
   // Android app: a book was sent here with Share; one tap hands it over (see sharedInbox.ts)
   const [sharedAsk, setSharedAsk] = useState<SharedHint | null>(null);
@@ -196,6 +238,9 @@ export default function P2PBooks({
         return b;
       });
       setBooks(reconciled);
+      const missing = reconciled.filter((b) => !b.hasFile).length;
+      setMissingFilesCount(missing);
+      if (missing === 0) setMissingBannerDismissed(false);
     } catch {
       showToast('Your library could not be loaded on this browser.', 'error');
     } finally {
@@ -205,11 +250,24 @@ export default function P2PBooks({
 
   const coverUrl = useCallback((b: LocalBook): string | null => {
     if (!b.cover) return null;
-    const cached = coverUrls.current.get(b.hash);
-    if (cached && cached.blob === b.cover) return cached.url;
+    const map = coverUrls.current;
+    const cached = map.get(b.hash);
+    if (cached && cached.blob === b.cover) {
+      // Refresh LRU order
+      map.delete(b.hash);
+      map.set(b.hash, cached);
+      return cached.url;
+    }
     if (cached) URL.revokeObjectURL(cached.url);
     const url = URL.createObjectURL(b.cover);
-    coverUrls.current.set(b.hash, { blob: b.cover, url });
+    map.set(b.hash, { blob: b.cover, url });
+    while (map.size > MAX_COVER_URLS) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = map.get(oldestKey);
+      if (oldest) URL.revokeObjectURL(oldest.url);
+      map.delete(oldestKey);
+    }
     return url;
   }, []);
 
@@ -248,27 +306,79 @@ export default function P2PBooks({
 
   const importFiles = useCallback(
     async (files: File[], source: 'translate' | 'import' | 'store' = 'import', openFirst = false) => {
+      const expectedAttach = attachForRef.current;
+      attachForRef.current = null;
+      let attached = false;
       let firstBook: LocalBook | null = null;
       let ok = 0;
+      let skipped = 0;
+      let cancelled = false;
+      const controller = new AbortController();
+      importAbortRef.current = controller;
       for (const f of files) {
+        if (controller.signal.aborted) {
+          cancelled = true;
+          break;
+        }
         setImporting(f.name);
+        setImportStage('hash');
         try {
-          const rec = await importBookFile(userId, f, source);
-          const expected = attachForRef.current;
-          if (expected && expected.hash !== rec.hash) {
-            showToast(`“${f.name}” is a different file, so it was added as a new book.`, 'info');
+          const hash = await hashFile(f).catch(() => null);
+          if (controller.signal.aborted) {
+            cancelled = true;
+            break;
+          }
+          if (hash) {
+            const existing = await getBook(userId, hash).catch(() => undefined);
+            if (existing && existing.hasFile && !existing.deletedAt) {
+              firstBook = firstBook || existing;
+              skipped += 1;
+              if (files.length === 1) {
+                showToast(`“${f.name}” is already in your library.`, 'info');
+              }
+              continue;
+            }
+          }
+          const rec = await importBookFile(userId, f, source, undefined, {
+            onStage: (st) => setImportStage(st),
+            signal: controller.signal,
+          });
+          if (expectedAttach && !attached) {
+            if (expectedAttach.hash === rec.hash) {
+              attached = true;
+            } else {
+              showToast(`“${f.name}” is a different file, so it was added as a new book.`, 'info');
+            }
           }
           firstBook = firstBook || rec;
           ok += 1;
         } catch (err) {
+          if (controller.signal.aborted || (err instanceof BookImportError && err.message === 'Import cancelled.')) {
+            cancelled = true;
+            break;
+          }
           showToast(err instanceof BookImportError ? err.message : `Could not add “${f.name}”.`, 'error');
         }
       }
-      attachForRef.current = null;
+      if (importAbortRef.current === controller) importAbortRef.current = null;
+      setImportStage(null);
       setImporting(null);
       await reload();
-      if (ok > 0 && !openFirst) showToast(ok === 1 ? 'Added to your library' : `${ok} books added`, 'success');
-      if (openFirst && firstBook) {
+      if (cancelled) {
+        showToast('Import cancelled.', 'info');
+      } else if (ok > 0 && !openFirst) {
+        showToast(
+          skipped > 0
+            ? `${ok} added · ${skipped} already in library`
+            : ok === 1
+              ? 'Added to your library'
+              : `${ok} books added`,
+          'success'
+        );
+      } else if (skipped > 0 && ok === 0 && files.length > 1) {
+        showToast(`${skipped} ${skipped === 1 ? 'book is' : 'books are'} already in your library.`, 'info');
+      }
+      if (openFirst && firstBook && !cancelled) {
         enterImmersiveReading({ userGesture: false });
         setReading({ book: firstBook, rect: null });
       }
@@ -277,16 +387,27 @@ export default function P2PBooks({
     [reload, showToast, userId]
   );
 
+  // Latest handlers ref so mount effect listeners never call stale closures (R55-11)
+  const handlersRef = useRef<{
+    reload: () => Promise<void>;
+    importFiles: typeof importFiles;
+    showToast: typeof showToast;
+  }>({ reload, importFiles, showToast });
+  handlersRef.current = { reload, importFiles, showToast };
+
   // First load + sync (skipped in guest mode) + "Open in P2P Books" requests
   useEffect(() => {
     rememberBooksUser(userId);
-    void reload();
+    void handlersRef.current.reload();
     if (!isGuest) {
       setSyncing(true);
-      void syncLibrary(userId).finally(() => {
-        setSyncing(false);
-        void reload();
-      });
+      void syncLibrary(userId)
+        .then((ok) => setSyncPendingOffline(!ok))
+        .catch(() => setSyncPendingOffline(true))
+        .finally(() => {
+          setSyncing(false);
+          void handlersRef.current.reload();
+        });
       // One-time merge prompt if guest reading progress exists on this device
       const guestUid = peekGuestBooksUserId();
       if (guestUid) {
@@ -308,7 +429,9 @@ export default function P2PBooks({
     } else {
       setSyncing(false);
     }
-    const onChanged = () => void reload();
+    const onChanged = () => void handlersRef.current.reload();
+    const onSyncFailed = () => setSyncPendingOffline(true);
+    const onSyncDone = () => setSyncPendingOffline(false);
     const openRemote = async (p: PendingOpen) => {
       // Added before (same translation): open the saved copy instantly, no download.
       if (p.key) {
@@ -326,29 +449,35 @@ export default function P2PBooks({
       try {
         const file = await p.fetchFile((pct) => setDlPct(pct));
         setDlPct(undefined);
-        const rec = await importFiles([file], p.source, true);
+        const rec = await handlersRef.current.importFiles([file], p.source, true);
         if (rec && p.key) rememberOpenedKey(userId, p.key, rec.hash);
       } catch (err) {
         setDlPct(undefined);
         setImporting(null);
-        showToast(err instanceof Error ? `Could not open the book: ${err.message}` : 'Could not open the book.', 'error');
+        handlersRef.current.showToast(
+          err instanceof Error ? `Could not open the book: ${err.message}` : 'Could not open the book.',
+          'error'
+        );
       }
     };
     const onOpenReq = () => {
       const p = takePendingImport();
       if (!p) return;
-      if (p.file) void importFiles([p.file], p.source, true);
+      if (p.file) void handlersRef.current.importFiles([p.file], p.source, true);
       else void openRemote(p);
     };
     onOpenReq();
     window.addEventListener(LIBRARY_CHANGED, onChanged);
     window.addEventListener(OPEN_BOOKS_EVENT, onOpenReq);
+    window.addEventListener(SYNC_FAILED, onSyncFailed);
+    window.addEventListener(SYNC_DONE, onSyncDone);
     return () => {
       window.removeEventListener(LIBRARY_CHANGED, onChanged);
       window.removeEventListener(OPEN_BOOKS_EVENT, onOpenReq);
+      window.removeEventListener(SYNC_FAILED, onSyncFailed);
+      window.removeEventListener(SYNC_DONE, onSyncDone);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [userId]);
+  }, [isGuest, userId]);
 
   // Books sent from other apps with Share / "Open with" (Android app, Windows app, installed web app)
   useEffect(() => {
@@ -573,6 +702,10 @@ export default function P2PBooks({
           <MoreHorizontal className="w-[18px] h-[18px]" style={{ color: 'var(--pb-fg-2)' }} />
         </button>
       </div>
+      <div className="flex items-center justify-between gap-1 text-[10.5px] leading-tight" style={{ color: 'var(--pb-fg-2)' }}>
+        <span className="uppercase font-semibold tracking-wide opacity-80">{(b.format || '').toUpperCase()}</span>
+        {b.sizeBytes > 0 ? <span className="tabular-nums opacity-75">{sizeLabel(b.sizeBytes)}</span> : null}
+      </div>
     </div>
   );
 
@@ -607,9 +740,14 @@ export default function P2PBooks({
       <p className="text-[14px] mt-1 mb-4" style={{ color: 'var(--pb-fg-2)' }}>
         Add EPUB, PDF, MOBI, AZW3, FB2, CBZ or TXT files from this device.
       </p>
-      <button type="button" onClick={() => fileRef.current?.click()} className="pb-press pb-pill h-11 px-6 bg-[#0a84ff] text-white font-semibold inline-flex items-center gap-2">
-        <Plus className="w-5 h-5" /> Add Books
-      </button>
+      <div className="flex flex-wrap items-center justify-center gap-2.5">
+        <button type="button" onClick={() => fileRef.current?.click()} className="pb-press pb-pill h-11 px-6 bg-[#0a84ff] text-white font-semibold inline-flex items-center gap-2">
+          <Plus className="w-5 h-5" /> Add a book
+        </button>
+        <button type="button" onClick={() => setTab('store')} className="pb-press pb-pill h-11 px-5 pb-store-secondary font-semibold inline-flex items-center gap-2">
+          Browse the Store
+        </button>
+      </div>
       <p className="text-[12px] mt-4" style={{ color: 'var(--pb-fg-2)' }}>
         Books stay on this device. Only the title, your place and highlights sync, so you can continue on any device by adding the same file.
       </p>
@@ -679,7 +817,7 @@ export default function P2PBooks({
             </button>
           )}
           {((!isGuest && syncing) || importing) && (
-            <span className="pb-glass pb-pill h-9 px-3 flex items-center gap-1.5 text-[12px] font-semibold max-w-[46vw]">
+            <span className="pb-glass pb-pill h-9 px-3 flex items-center gap-1.5 text-[12px] font-semibold max-w-[54vw]">
               <Loader2 className="w-3.5 h-3.5 pb-spin shrink-0" />
               <span className="truncate">
                 {importing
@@ -687,9 +825,19 @@ export default function P2PBooks({
                     ? dlPct === null
                       ? 'Downloading…'
                       : `Downloading ${dlPct}%`
-                    : `Adding ${importing}`
+                    : `${importStage === 'hash' ? 'Checking' : importStage === 'parse' ? 'Reading' : importStage === 'cover' ? 'Cover' : importStage === 'save' ? 'Saving' : 'Adding'} ${importing}`
                   : 'Syncing'}
               </span>
+              {importing && dlPct === undefined && (
+                <button
+                  type="button"
+                  aria-label="Cancel import"
+                  onClick={() => importAbortRef.current?.abort()}
+                  className="ml-0.5 w-5 h-5 rounded-full flex items-center justify-center shrink-0 hover:bg-black/10"
+                >
+                  <X className="w-3 h-3" strokeWidth={2.5} />
+                </button>
+              )}
             </span>
           )}
           {tab === 'library' && (
@@ -774,6 +922,11 @@ export default function P2PBooks({
                             <p className="text-[17px] font-bold tabular-nums">
                               {minutesToday} <span className="text-[13px] font-semibold">/ {DAILY_GOAL_MIN} min</span>
                             </p>
+                            <p className="text-[11.5px] font-medium" style={{ color: 'var(--pb-fg-2)' }}>
+                              {minutesToday >= DAILY_GOAL_MIN
+                                ? 'Goal reached'
+                                : `${DAILY_GOAL_MIN - minutesToday} min left`}
+                            </p>
                           </div>
                         </div>
                         <div className="pb-glass rounded-[24px] p-4">
@@ -834,7 +987,39 @@ export default function P2PBooks({
               </motion.div>
             ) : (
               <motion.div key="library" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.22 }}>
-                <h1 className="text-[34px] font-extrabold tracking-tight mb-3">Library</h1>
+                <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
+                  <h1 className="text-[34px] font-extrabold tracking-tight">Library</h1>
+                  {!isGuest && syncPendingOffline && (
+                    <span className="text-[12px] font-medium" style={{ color: 'var(--pb-fg-2)' }}>
+                      Saved on this device · will sync when online
+                    </span>
+                  )}
+                </div>
+                {missingFilesCount > 0 && !missingBannerDismissed && (
+                  <div className="pb-glass rounded-2xl px-4 py-3 mb-3 flex items-center justify-between gap-3">
+                    <p className="text-[13px] font-medium min-w-0" style={{ color: 'var(--pb-fg)' }}>
+                      {missingFilesCount} {missingFilesCount === 1 ? 'book needs its file' : 'books need their file'} re-added on this device.
+                    </p>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => fileRef.current?.click()}
+                        className="pb-press pb-pill h-8 px-3 bg-[#0a84ff] text-white text-[12px] font-semibold"
+                      >
+                        Re-add
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Dismiss missing files notice"
+                        onClick={() => setMissingBannerDismissed(true)}
+                        className="pb-press w-7 h-7 rounded-full flex items-center justify-center"
+                        style={{ background: 'rgba(127,127,127,.16)' }}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <div className="relative mb-3">
                   <Search className="w-4 h-4 absolute left-3 top-3" style={{ color: 'var(--pb-fg-2)' }} />
                   <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search your library" className="pb-input" />
@@ -1166,6 +1351,24 @@ export default function P2PBooks({
                         >
                           <Info className="w-[18px] h-[18px]" /> Book Info
                         </button>
+                        <button
+                          type="button"
+                          className="pb-row pb-press"
+                          onClick={() => {
+                            const text = b.author ? `${b.title} by ${b.author}` : b.title;
+                            setActionFor(null);
+                            if (typeof navigator !== 'undefined' && navigator.share) {
+                              void navigator.share({ title: b.title, text }).catch(() => undefined);
+                            } else if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                              void navigator.clipboard.writeText(text).then(
+                                () => showToast('Copied book details to share.', 'success'),
+                                () => showToast('Could not copy book details.', 'error')
+                              );
+                            }
+                          }}
+                        >
+                          <Share2 className="w-[18px] h-[18px]" /> Share
+                        </button>
                         {b.hasFile && (
                           <button type="button" className="pb-row pb-press" onClick={() => void removeDownload(b)}>
                             <CloudDownload className="w-[18px] h-[18px]" /> Remove from this device
@@ -1174,6 +1377,9 @@ export default function P2PBooks({
                         <button type="button" className="pb-row pb-press text-[#FF3B30]" onClick={() => void deleteEverywhere(b)}>
                           <Trash2 className="w-[18px] h-[18px]" /> Delete from Library
                         </button>
+                        <p className="px-4 pt-1 pb-1 text-[11.5px]" style={{ color: 'var(--pb-fg-2)' }}>
+                          “Remove from this device” removes only the local file. Highlights and position stay in your account.
+                        </p>
                       </div>
                     )}
                   </>

@@ -732,6 +732,12 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
 
   // Second reminder: a translation that used the user's own key has just completed.
   const lastJobStatusRef = useRef<{ id: string; status: string } | null>(null);
+  const lastToastedErrRef = useRef<{ id: string; msg: string } | null>(null);
+  const [waitElapsedSec, setWaitElapsedSec] = useState(0);
+  const waitStartRef = useRef<{ key: string; at: number } | null>(null);
+  const [testTranslating, setTestTranslating] = useState(false);
+  const [testTranslateOut, setTestTranslateOut] = useState<{ ok: boolean; text: string } | null>(null);
+
   useEffect(() => {
     if (!activeJob) return;
     const prev = lastJobStatusRef.current;
@@ -745,7 +751,66 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     ) {
       setOwnWarning('completed');
     }
-  }, [activeJob]);
+    // R55-20: toast errorMessage the first time it appears for this job
+    if (activeJob.errorMessage) {
+      const seen = lastToastedErrRef.current;
+      if (!seen || seen.id !== activeJob.id || seen.msg !== activeJob.errorMessage) {
+        lastToastedErrRef.current = { id: activeJob.id, msg: activeJob.errorMessage };
+        showToast(activeJob.errorMessage, 'error');
+      }
+    }
+  }, [activeJob, showToast]);
+
+  // R55-18: elapsed time while sitting in context / waiting_original
+  useEffect(() => {
+    const waiting =
+      Boolean(activeJob) &&
+      activeJob!.status === 'running' &&
+      (activeJob!.phase === 'context' || activeJob!.phase === 'waiting_original');
+    if (!waiting || !activeJob) {
+      waitStartRef.current = null;
+      setWaitElapsedSec(0);
+      return;
+    }
+    const key = `${activeJob.id}:${activeJob.phase}`;
+    if (!waitStartRef.current || waitStartRef.current.key !== key) {
+      const parsed = Date.parse(activeJob.updatedAt || '');
+      const initialAt = Number.isFinite(parsed) && parsed <= Date.now() ? parsed : Date.now();
+      waitStartRef.current = { key, at: initialAt };
+    }
+    const tick = () => {
+      if (!waitStartRef.current) return;
+      setWaitElapsedSec(Math.max(0, Math.floor((Date.now() - waitStartRef.current.at) / 1000)));
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [activeJob?.id, activeJob?.phase, activeJob?.status, activeJob?.updatedAt]);
+
+  // R55-21: quick one-sentence live translation check before uploading a book
+  const handleQuickTestTranslate = async () => {
+    if (testTranslating) return;
+    setTestTranslating(true);
+    setTestTranslateOut(null);
+    try {
+      const target = activeJob?.targetLanguage || 'English';
+      const sample = target === 'English' ? 'こんにちは、世界。' : 'Hello, world.';
+      const res = await fetchJson<{ translatedText?: string; text?: string; translation?: string }>('/api/translate', {
+        method: 'POST',
+        body: JSON.stringify({ text: sample, to: target }),
+      });
+      const out = res.translatedText || res.translation || res.text || '';
+      if (!out) throw new Error('Empty response returned by translation service.');
+      setTestTranslateOut({ ok: true, text: `${sample} → ${out}` });
+    } catch (err) {
+      setTestTranslateOut({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Test translation failed.',
+      });
+    } finally {
+      setTestTranslating(false);
+    }
+  };
 
   useEffect(() => {
     const onVisible = () => {
@@ -2121,6 +2186,21 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                       />
                     </div>
 
+                    {activeJob.status === 'running' &&
+                      (activeJob.phase === 'context' || activeJob.phase === 'waiting_original') && (
+                        <p className="text-xs text-amber-700 dark:text-amber-300 flex items-start gap-2">
+                          <Clock className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>
+                            {activeJob.phase === 'waiting_original'
+                              ? 'Waiting for the original EPUB file to finish uploading from this device (times out after 20 min).'
+                              : 'Building character & glossary notes from your book before translating chapter 1.'}{' '}
+                            <span className="font-mono tabular-nums">
+                              ({Math.floor(waitElapsedSec / 60)}:{String(waitElapsedSec % 60).padStart(2, '0')} elapsed)
+                            </span>
+                          </span>
+                        </p>
+                      )}
+
                     {activeJob.status === 'running' && (
                       <p className="text-xs text-slate-500 dark:text-zinc-400 flex items-start gap-2">
                         <Cloud className="w-4 h-4 text-[#21C063] shrink-0 mt-0.5" />
@@ -2172,58 +2252,112 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                 )}
 
                 {/* Action Footer Row */}
-                <div className="p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3 bg-black/[0.015] dark:bg-white/[0.02]">
-                  <span className="text-xs text-slate-500 dark:text-zinc-400">
-                    {activeJob.engineTierLabel ? (
-                      <>
-                        Engine: <strong className="text-slate-800 dark:text-zinc-200">{activeJob.engineTierLabel}</strong>
-                      </>
-                    ) : isEffectivelyUnlocked ? (
-                      <>
-                        Ready with <strong className="text-[#1DA855] dark:text-[#25D366]">{access.tierLabel}</strong>
-                      </>
-                    ) : (
-                      'Unlock an access key to begin'
-                    )}
-                  </span>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    {activeJob.status === 'running' ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => void handlePause()}
-                          className="px-4 py-2 rounded-full bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px]"
-                        >
-                          <Pause className="w-3.5 h-3.5" />
-                          Pause
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleCancel()}
-                          className="px-4 py-2 rounded-full ios-glass-btn text-[#FF3B30] dark:text-[#FF453A] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px]"
-                        >
-                          <Square className="w-3.5 h-3.5" />
-                          Stop
-                        </button>
-                      </>
-                    ) : activeJob.status !== 'completed' ? (
+                <div className="p-4 sm:p-5 flex flex-col gap-2.5 bg-black/[0.015] dark:bg-white/[0.02]">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+                      <span>
+                        {activeJob.engineTierLabel ? (
+                          <>
+                            Engine:{' '}
+                            <strong className="text-slate-800 dark:text-zinc-200">{activeJob.engineTierLabel}</strong>
+                            {activeJob.engineTier ? (
+                              <span className="ml-1 font-mono text-[11px] opacity-75">
+                                ({ownKey?.active && activeJob.engineTier.startsWith(OWN_KEY_PREFIX) ? ownKey.model || activeJob.engineTier : activeJob.engineTier})
+                              </span>
+                            ) : null}
+                          </>
+                        ) : isEffectivelyUnlocked ? (
+                          <>
+                            Ready with <strong className="text-[#1DA855] dark:text-[#25D366]">{access.tierLabel}</strong>
+                            {access.tier ? (
+                              <span className="ml-1 font-mono text-[11px] opacity-75">
+                                ({ownKey?.active ? ownKey.model || access.tier : access.tier})
+                              </span>
+                            ) : null}
+                          </>
+                        ) : (
+                          'Unlock an access key to begin'
+                        )}
+                      </span>
                       <button
                         type="button"
-                        disabled={starting || !activeJob.mode}
-                        onClick={() => void handleStartOrResume()}
-                        className="px-5 py-2.5 rounded-full bg-[#21C063] hover:bg-[#1bb059] disabled:opacity-50 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap min-h-[42px] active:scale-97 transition-all"
+                        disabled={testTranslating}
+                        onClick={() => void handleQuickTestTranslate()}
+                        className="px-2.5 py-1 rounded-full ios-glass-btn text-[11px] font-semibold text-slate-700 dark:text-zinc-200 disabled:opacity-50 inline-flex items-center gap-1"
                       >
-                        {starting ? (
-                          <Loader2 className="w-4 h-4 animate-spin" />
-                        ) : activeJob.completedParagraphs > 0 ? (
-                          <RotateCcw className="w-4 h-4" />
-                        ) : (
-                          <Play className="w-4 h-4" />
-                        )}
-                        {activeJob.completedParagraphs > 0 ? 'Resume' : 'Start Translation'}
+                        {testTranslating ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
+                        Test translation
                       </button>
-                    ) : null}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {activeJob.status === 'running' ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handlePause()}
+                            className="px-4 py-2 rounded-full bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px]"
+                          >
+                            <Pause className="w-3.5 h-3.5" />
+                            Pause
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCancel()}
+                            className="px-4 py-2 rounded-full ios-glass-btn text-[#FF3B30] dark:text-[#FF453A] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px]"
+                          >
+                            <Square className="w-3.5 h-3.5" />
+                            Stop
+                          </button>
+                        </>
+                      ) : activeJob.status !== 'completed' ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={starting || !activeJob.mode}
+                            onClick={() => void handleStartOrResume()}
+                            className="px-5 py-2.5 rounded-full bg-[#21C063] hover:bg-[#1bb059] disabled:opacity-50 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap min-h-[42px] active:scale-97 transition-all"
+                          >
+                            {starting ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : activeJob.completedParagraphs > 0 ? (
+                              <RotateCcw className="w-4 h-4" />
+                            ) : (
+                              <Play className="w-4 h-4" />
+                            )}
+                            {activeJob.completedParagraphs > 0 ? 'Resume' : 'Start Translation'}
+                          </button>
+                          {(activeJob.status === 'paused' ||
+                            activeJob.phase === 'waiting_original' ||
+                            activeJob.phase === 'context') && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCancel()}
+                              className="px-4 py-2 rounded-full ios-glass-btn text-[#FF3B30] dark:text-[#FF453A] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px]"
+                            >
+                              <Square className="w-3.5 h-3.5" />
+                              Stop
+                            </button>
+                          )}
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
+                  {testTranslateOut && (
+                    <p
+                      className={`text-[11.5px] px-3 py-1.5 rounded-xl ${
+                        testTranslateOut.ok
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-red-500/10 text-red-700 dark:text-red-300'
+                      }`}
+                    >
+                      {testTranslateOut.text}
+                    </p>
+                  )}
+                </div>
+
+                {/* Completed download actions row */}
+                <div className={activeJob.status === 'completed' ? 'px-4 sm:px-5 pb-4 flex flex-wrap items-center justify-end gap-2 bg-black/[0.015] dark:bg-white/[0.02]' : 'hidden'}>
 
                     {activeJob.status === 'completed' && !activeJob.cloudBackup?.expired && (
                       <>
@@ -2265,7 +2399,6 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                       </>
                     )}
                   </div>
-                </div>
 
                 {/* Expandable Glossary & Characters Row */}
                 {(activeJob.bookContext.translatedTitle ||

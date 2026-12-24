@@ -2153,6 +2153,7 @@ export function ChatWorkspace({
   useEffect(() => {
     if (!activeConversationId) return;
     const pruneLocalExpired = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const nowIso = new Date().toISOString();
       let removedAny = false;
       setMessages((prev) => {
@@ -2172,7 +2173,7 @@ export function ChatWorkspace({
         loadConversations();
       }
     };
-    const interval = window.setInterval(pruneLocalExpired, 15000);
+    const interval = window.setInterval(pruneLocalExpired, 60000);
     return () => window.clearInterval(interval);
   }, [activeConversationId, loadConversations, user?.id]);
 

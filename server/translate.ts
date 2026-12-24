@@ -3691,15 +3691,30 @@ async function runTranslationJob(
             });
           }
 
-          const translatedMap = await translateBatchSegments({
-            tier: stepAccess.tier,
-            sourceLanguage,
-            targetLanguage,
-            bookContext: checkpoint.bookContext,
-            chapterTitle: chapter.title,
-            continuitySegments,
-            batchSegments: batch.map((b) => ({ localIdx: b.localIdx, sourceHtml: b.sourceHtml })),
-            controller,
+          const BATCH_TIMEOUT_MS = 90_000;
+          let batchTimer: ReturnType<typeof setTimeout> | undefined;
+          const translatedMap = await Promise.race([
+            translateBatchSegments({
+              tier: stepAccess.tier,
+              sourceLanguage,
+              targetLanguage,
+              bookContext: checkpoint.bookContext,
+              chapterTitle: chapter.title,
+              continuitySegments,
+              batchSegments: batch.map((b) => ({ localIdx: b.localIdx, sourceHtml: b.sourceHtml })),
+              controller,
+            }),
+            new Promise<never>((_, reject) => {
+              batchTimer = setTimeout(() => {
+                reject(
+                  new Error(
+                    'Translation batch timed out after 90s (engine rate-limited or unreachable). Your checkpoint is saved — tap Resume to continue from the same paragraph.'
+                  )
+                );
+              }, BATCH_TIMEOUT_MS);
+            }),
+          ]).finally(() => {
+            if (batchTimer) clearTimeout(batchTimer);
           });
 
           for (const item of batch) {

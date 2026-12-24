@@ -125,10 +125,12 @@ function onVisibility(): void {
   else stopLease();
 }
 
+let enterSeq = 0;
+
 export async function enterReadingMode(): Promise<void> {
   if (paused) return;
   installGate();
-  await signalServer(true);
+  const seq = ++enterSeq;
   paused = true;
   startLease();
   if (!hiddenHandlerInstalled) {
@@ -136,10 +138,16 @@ export async function enterReadingMode(): Promise<void> {
     document.addEventListener('visibilitychange', onVisibility);
   }
   emit();
+  await signalServer(true);
+  // If exitReadingMode() ran while the server signal was in flight, ensure server gets off.
+  if (seq !== enterSeq || !paused) {
+    void signalServer(false);
+  }
 }
 
 export function exitReadingMode(): void {
   if (!paused) return;
+  enterSeq += 1;
   paused = false;
   stopLease();
   emit();

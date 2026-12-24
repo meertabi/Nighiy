@@ -51,12 +51,50 @@ export function notifyRateLimited(retryAfterSec: number | null, message?: string
   );
 }
 
+export interface ApiRequestOptions extends RequestInit {
+  /** Abort the request if the server does not respond within this many ms (default: 30000). */
+  timeoutMs?: number;
+}
+
+const DEFAULT_API_TIMEOUT_MS = 30_000;
+const DEFAULT_TRANSFER_TIMEOUT_MS = 120_000;
+const TIMEOUT_ERROR_MSG = 'The server took too long to answer. Please try again.';
+
+function createTimeoutController(timeoutMs: number, externalSignal?: AbortSignal | null) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer =
+    timeoutMs > 0
+      ? globalThis.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : undefined;
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      if (timer !== undefined) globalThis.clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
 export async function apiRequest<T>(
   path: string,
-  options: RequestInit = {}
+  options: ApiRequestOptions = {}
 ): Promise<T> {
-  const headers = new Headers(options.headers || {});
-  if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
+  if (!(fetchOptions.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
   headers.set('X-Requested-With', 'XMLHttpRequest');
@@ -64,17 +102,29 @@ export async function apiRequest<T>(
     headers.set('Authorization', `Bearer ${authToken}`);
   }
 
-  const method = String(options.method || 'GET').toUpperCase();
-  const res = await fetch(`/api${path}`, {
-    // R45: API answers are live data - never served from an HTTP cache (the Android WebView switches to a
-    // cache-first mode while offline). Sends (POST/PUT/...) go ahead of images and stickers that are
-    // still downloading, so a message is never stuck behind them on a slow connection.
-    cache: 'no-store',
-    ...(method !== 'GET' ? ({ priority: 'high' } as RequestInit) : {}),
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  const method = String(fetchOptions.method || 'GET').toUpperCase();
+  const tc = createTimeoutController(timeoutMs, externalSignal);
+  let res: Response;
+  try {
+    res = await fetch(`/api${path}`, {
+      // R45: API answers are live data - never served from an HTTP cache (the Android WebView switches to a
+      // cache-first mode while offline). Sends (POST/PUT/...) go ahead of images and stickers that are
+      // still downloading, so a message is never stuck behind them on a slow connection.
+      cache: 'no-store',
+      ...(method !== 'GET' ? ({ priority: 'high' } as RequestInit) : {}),
+      ...fetchOptions,
+      headers,
+      credentials: 'include',
+      signal: tc.signal,
+    });
+  } catch (err) {
+    if (tc.didTimeout()) {
+      throw new ApiError(TIMEOUT_ERROR_MSG, 0);
+    }
+    throw err;
+  } finally {
+    tc.cleanup();
+  }
 
   if (!res.ok) {
     const retryAfterSec =
@@ -108,10 +158,11 @@ export async function apiRequest<T>(
 
 export async function adminApiRequest<T>(
   path: string,
-  options: RequestInit = {}
+  options: ApiRequestOptions = {}
 ): Promise<T> {
-  const headers = new Headers(options.headers || {});
-  if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
+  if (!(fetchOptions.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
   headers.set('X-Requested-With', 'XMLHttpRequest');
@@ -119,11 +170,23 @@ export async function adminApiRequest<T>(
     headers.set('Authorization', `Bearer ${adminToken}`);
   }
 
-  const res = await fetch(`/api${path}`, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  const tc = createTimeoutController(timeoutMs, externalSignal);
+  let res: Response;
+  try {
+    res = await fetch(`/api${path}`, {
+      ...fetchOptions,
+      headers,
+      credentials: 'include',
+      signal: tc.signal,
+    });
+  } catch (err) {
+    if (tc.didTimeout()) {
+      throw new ApiError(TIMEOUT_ERROR_MSG, 0);
+    }
+    throw err;
+  } finally {
+    tc.cleanup();
+  }
 
   if (!res.ok) {
     const retryAfterSec =
@@ -155,14 +218,24 @@ export interface DownloadProgressInfo {
 
 export async function apiDownloadBufferWithProgress(
   path: string,
-  onProgress?: (info: DownloadProgressInfo) => void
+  onProgress?: (info: DownloadProgressInfo) => void,
+  timeoutMs = DEFAULT_TRANSFER_TIMEOUT_MS
 ): Promise<ArrayBuffer> {
   const headers = new Headers();
   headers.set('X-Requested-With', 'XMLHttpRequest');
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
-  const res = await fetch(`/api${path}`, { headers, credentials: 'include' });
+  const tc = createTimeoutController(timeoutMs);
+  let res: Response;
+  try {
+    res = await fetch(`/api${path}`, { headers, credentials: 'include', signal: tc.signal });
+  } catch (err) {
+    if (tc.didTimeout()) throw new ApiError(TIMEOUT_ERROR_MSG, 0);
+    throw err;
+  } finally {
+    tc.cleanup();
+  }
   if (!res.ok) {
     const retryAfterSec =
       res.status === 429 ? parseRetryAfterHeader(res.headers.get('Retry-After')) : null;
@@ -225,12 +298,14 @@ export async function apiDownloadBuffer(path: string): Promise<ArrayBuffer> {
 export function apiUploadWithProgress<T>(
   path: string,
   formData: FormData,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  timeoutMs = DEFAULT_TRANSFER_TIMEOUT_MS
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `/api${path}`);
     xhr.withCredentials = true;
+    xhr.timeout = timeoutMs;
     xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
     if (authToken) {
       xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
@@ -271,6 +346,7 @@ export function apiUploadWithProgress<T>(
       }
     };
 
+    xhr.ontimeout = () => reject(new ApiError(TIMEOUT_ERROR_MSG, 0));
     xhr.onerror = () => reject(new ApiError('Network error during encrypted upload.', 0));
     xhr.send(formData);
   });

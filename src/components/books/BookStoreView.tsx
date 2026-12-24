@@ -203,11 +203,41 @@ function hueOfId(id: string): number {
 
 export function StoreCover({ book, className = '' }: { book: StoreBook; className?: string }) {
   const [failed, setFailed] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  useEffect(() => {
+    setFailed(false);
+    const el = imgRef.current;
+    setLoaded(Boolean(el && el.complete && el.naturalWidth > 0));
+  }, [book.coverUrl]);
   const h = hueOfId(book.id);
+  const coverUrl = !failed && book.coverUrl ? book.coverUrl : undefined;
   return (
-    <div className={`pb-cover ${className}`} style={book.tint ? { background: book.tint } : undefined}>
-      {book.coverUrl && !failed ? (
-        <img src={book.coverUrl} alt="" loading="lazy" draggable={false} onError={() => setFailed(true)} />
+    <div
+      className={`pb-cover relative aspect-[2/3] w-full overflow-hidden ${className}`}
+      style={book.tint ? { background: book.tint } : undefined}
+    >
+      {coverUrl ? (
+        <>
+          {!loaded && (
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 animate-pulse bg-neutral-300/60 dark:bg-neutral-700/60"
+            />
+          )}
+          <img
+            ref={imgRef}
+            src={coverUrl}
+            alt=""
+            width={200}
+            height={300}
+            loading="lazy"
+            draggable={false}
+            onLoad={() => setLoaded(true)}
+            onError={() => setFailed(true)}
+            className={`h-full w-full object-cover transition-opacity duration-200 ${loaded ? 'opacity-100' : 'opacity-0'}`}
+          />
+        </>
       ) : (
         <div className="pb-gen-cover" style={{ background: `linear-gradient(160deg, hsl(${h} 55% 46%), hsl(${(h + 40) % 360} 60% 28%))` }}>
           <b>{book.title}</b>

@@ -20,7 +20,13 @@
 
 const TAG = 'p2p-scroller';
 const CHAPTER_GAP = 36; // px between two chapters
-const MAX_LOADED = 7;
+const MAX_LOADED = (() => {
+  const mem =
+    typeof navigator !== 'undefined' && typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === 'number'
+      ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory!
+      : 4;
+  return Math.max(3, Math.min(7, 2 + Math.min(5, Math.floor(mem))));
+})();
 
 const setImportant = (el: HTMLElement, styles: Record<string, string>) => {
   for (const [k, v] of Object.entries(styles)) el.style.setProperty(k, v, 'important');
@@ -71,30 +77,50 @@ const rectOf = (target: Range | Element) => {
 /** First and last visible text positions between y=start and y=end (document coordinates). */
 function visibleRange(doc: Document, start: number, end: number): Range {
   const NF = (doc.defaultView as any)?.NodeFilter || NodeFilter;
+  let first: Node | null = null;
+  let last: Node | null = null;
+  let pastEndCount = 0;
+  let acceptedCount = 0;
   const acceptNode = (node: any) => {
     const name = node.localName?.toLowerCase();
     if (name === 'script' || name === 'style') return NF.FILTER_REJECT;
     if (node.nodeType === 1) {
-      const { top, bottom } = node.getBoundingClientRect();
-      if (bottom < start || top > end) return NF.FILTER_REJECT;
-      if (top >= start && bottom <= end) return NF.FILTER_ACCEPT;
+      if (node.hidden || (node as HTMLElement).style?.display === 'none') return NF.FILTER_REJECT;
+      const rect = node.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0 && doc.defaultView?.getComputedStyle(node).display === 'none') {
+        return NF.FILTER_REJECT;
+      }
+      if (rect.bottom < start) return NF.FILTER_REJECT;
+      if (rect.top > end) {
+        if (first) pastEndCount += 1;
+        return NF.FILTER_REJECT;
+      }
+      if (rect.top >= start && rect.bottom <= end) {
+        pastEndCount = 0;
+        return NF.FILTER_ACCEPT;
+      }
     } else {
       if (!node.nodeValue?.trim()) return NF.FILTER_SKIP;
       const range = doc.createRange();
       range.selectNodeContents(node);
       const { top, bottom } = range.getBoundingClientRect();
-      if (bottom >= start && top <= end) return NF.FILTER_ACCEPT;
+      if (bottom >= start && top <= end) {
+        pastEndCount = 0;
+        return NF.FILTER_ACCEPT;
+      }
+      if (first && top > end) pastEndCount += 1;
     }
     return NF.FILTER_SKIP;
   };
   const walker = doc.createTreeWalker(doc.body, NF.SHOW_ELEMENT | NF.SHOW_TEXT | NF.SHOW_CDATA_SECTION, { acceptNode });
-  const nodes: Node[] = [];
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    nodes.push(n);
-    if (nodes.length > 4000) break;
+    if (!first) first = n;
+    last = n;
+    acceptedCount += 1;
+    if (acceptedCount > 4000 || pastEndCount >= 8) break;
   }
-  const from: any = nodes[0] ?? doc.body;
-  const to: any = nodes[nodes.length - 1] ?? from;
+  const from: any = first ?? doc.body;
+  const to: any = last ?? from;
   const startOffset =
     from.nodeType === 1
       ? 0
@@ -512,11 +538,13 @@ export class ContinuousScroller extends HTMLElement {
       if (s.top > wantTo) break;
       if (s.state === 'empty') void this.#load(s);
     }
-    // unload far away chapters (keep their measured height so nothing moves)
+    // unload far away chapters (keep their measured height so nothing moves; never evict visible or selected slots)
     if (this.#activeSlots.size > MAX_LOADED) {
       const far: { s: Slot; dist: number }[] = [];
       for (const s of this.#activeSlots) {
         if (s.state !== 'ready') continue;
+        if (s.top + s.height >= top && s.top <= top + vh) continue;
+        if (this.#slotHasSelection(s)) continue;
         const dist = s.top > top ? s.top - (top + vh) : top - (s.top + s.height);
         if (dist > vh * 3) far.push({ s, dist });
       }
@@ -669,14 +697,18 @@ export class ContinuousScroller extends HTMLElement {
     this.#learnTimer = window.setTimeout(applyLearned, 120);
   }
 
+  #slotHasSelection(s: Slot): boolean {
+    try {
+      const sel = s.doc?.getSelection();
+      return Boolean(sel && !sel.isCollapsed && sel.rangeCount > 0);
+    } catch {
+      return false;
+    }
+  }
+
   #hasActiveSelection(): boolean {
     for (const s of this.#activeSlots) {
-      try {
-        const sel = s.doc?.getSelection();
-        if (sel && !sel.isCollapsed && sel.rangeCount > 0) return true;
-      } catch {
-        // ignore detached iframe document
-      }
+      if (this.#slotHasSelection(s)) return true;
     }
     return false;
   }
@@ -949,13 +981,33 @@ export class ContinuousScroller extends HTMLElement {
   }
 
   #scrollBy(dy: number): Promise<void> {
-    if (Math.abs(dy) < 200) {
-      this.#container.scrollBy({ top: dy, behavior: 'auto' });
-      return Promise.resolve();
+    const c = this.#container;
+    const reduced =
+      typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    if (reduced || Math.abs(dy) < 200) {
+      c.scrollBy({ top: dy, behavior: 'auto' });
+      return new Promise((resolve) => {
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => resolve());
+        else resolve();
+      });
     }
+    const before = c.scrollTop;
+    if ((dy > 0 && this.atEnd) || (dy < 0 && this.atStart) || this.#destroyed) return Promise.resolve();
     return new Promise((resolve) => {
-      this.#container.scrollBy({ top: dy, behavior: 'smooth' });
-      window.setTimeout(resolve, 320);
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timer);
+        c.removeEventListener('scrollend', finish);
+        resolve();
+      };
+      const timer = window.setTimeout(finish, 600);
+      c.addEventListener('scrollend', finish, { once: true });
+      c.scrollBy({ top: dy, behavior: 'smooth' });
+      if (Math.abs(c.scrollTop - before) < 0.5 && ((dy > 0 && this.atEnd) || (dy < 0 && this.atStart))) {
+        finish();
+      }
     });
   }
 
@@ -1043,6 +1095,9 @@ export async function openWithRenderer(view: any, book: any, continuous: boolean
   }
   defineContinuousScroller();
   const doc = document as Document & { createElement: Document['createElement'] };
+  if (patchDepth > 0) {
+    console.warn('[books] openWithRenderer called while another open is already in flight (depth=' + patchDepth + ')');
+  }
   if (patchDepth === 0) {
     prevCreateElementDesc = Object.getOwnPropertyDescriptor(doc, 'createElement');
     const original = Document.prototype.createElement;
@@ -1057,6 +1112,12 @@ export async function openWithRenderer(view: any, book: any, continuous: boolean
   patchDepth += 1;
   try {
     await view.open(book);
+    if (!view.isFixedLayout) {
+      const r = view.renderer;
+      if (!(r instanceof ContinuousScroller) && r?.tagName?.toUpperCase() !== TAG.toUpperCase()) {
+        console.warn('[books] Expected ContinuousScroller renderer for Scrolling View, got:', r?.tagName || typeof r);
+      }
+    }
   } finally {
     patchDepth -= 1;
     if (patchDepth === 0) {

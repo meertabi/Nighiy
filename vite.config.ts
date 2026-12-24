@@ -324,6 +324,11 @@ export default defineConfig(() => {
           globIgnores: [
             '**/assets/{noto-*,frank-ruhl-libre-*,pt-serif-*,literata-*,eb-garamond-*,crimson-pro-*}.woff2',
             '**/assets/pdf.worker*',
+            '**/assets/mateAvatar-*',
+            '**/assets/books-pdf-*',
+            '**/assets/AdminDashboardPage-*',
+            '**/assets/lottie_light-*',
+            '**/assets/es-*.js',
             '**/assets/aistudio/**',
             '**/*.md',
           ],
@@ -344,12 +349,23 @@ export default defineConfig(() => {
               },
             },
             {
-              // P2P Books: the PDF engine worker (1.2 MB) is cached on first use instead of precached.
+              // P2P Books: the PDF engine worker (2.2 MB) is cached on first use instead of precached.
               urlPattern: ({ url }) => url.pathname.startsWith('/assets/pdf.worker'),
               handler: 'CacheFirst',
               options: {
                 cacheName: 'p2p-books-engine',
                 expiration: { maxEntries: 4, maxAgeSeconds: 60 * 60 * 24 * 365 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
+            {
+              // R56-10: heavy non-shell lazy JS chunks excluded from install precache, kept offline after first visit.
+              urlPattern: ({ url }) =>
+                /^\/assets\/(mateAvatar|books-pdf|AdminDashboardPage|lottie_light|es)-.*\.js$/.test(url.pathname),
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'p2p-lazy-chunks-v1',
+                expiration: { maxEntries: 20, maxAgeSeconds: 60 * 60 * 24 * 180, purgeOnQuotaError: true },
                 cacheableResponse: { statuses: [0, 200] },
               },
             },

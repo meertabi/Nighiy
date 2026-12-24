@@ -120,7 +120,19 @@ export async function makePdfBook(file: Blob) {
   };
   const outline = await pdf.getOutline().catch(() => null);
   book.toc = outline?.map(makeTOCItem) ?? [];
-  const cache = new Map<number, unknown>();
+  const cache = new Map<number, { src: string; onZoom: (o: { doc: Document; scale: number }) => Promise<void> }>();
+  const revokePage = (i: number) => {
+    const entry = cache.get(i);
+    if (!entry) return;
+    cache.delete(i);
+    if (entry.src.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(entry.src);
+      } catch {
+        // ignore
+      }
+    }
+  };
   book.sections = Array.from({ length: pdf.numPages }).map((_, i) => ({
     id: i,
     size: 1000,
@@ -131,6 +143,7 @@ export async function makePdfBook(file: Blob) {
       cache.set(i, res);
       return res;
     },
+    unload: () => revokePage(i),
   }));
   book.isExternal = (uri: string) => /^\w+:/i.test(uri);
   const destIndex = async (href: string) => {
@@ -142,6 +155,9 @@ export async function makePdfBook(file: Blob) {
   book.splitTOCHref = async (href: string) => [await destIndex(href), null];
   book.getTOCFragment = (doc: Document) => doc.documentElement;
   book.getCover = async () => renderPage(await pdf.getPage(1), true);
-  book.destroy = () => void task.destroy();
+  book.destroy = () => {
+    for (const i of Array.from(cache.keys())) revokePage(i);
+    void task.destroy();
+  };
   return book;
 }

@@ -110,6 +110,38 @@ const path = { posix: posixPath };
 // EPUB can never reach the server. Keep the app limit just under it (multipart overhead included).
 export const MAX_EPUB_MB = 32;
 export const MAX_EPUB_BYTES = MAX_EPUB_MB * 1000 * 1000;
+export const MAX_EPUB_ENTRY_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
+export const MAX_EPUB_TOTAL_UNCOMPRESSED_BYTES = 512 * 1024 * 1024;
+
+export function assertZipWithinSizeLimits(
+  zip: JSZip,
+  maxEntryBytes = MAX_EPUB_ENTRY_UNCOMPRESSED_BYTES,
+  maxTotalBytes = MAX_EPUB_TOTAL_UNCOMPRESSED_BYTES
+): void {
+  let total = 0;
+  for (const name of Object.keys(zip.files)) {
+    const entry = zip.files[name] as JSZip.JSZipObject & {
+      _data?: { uncompressedSize?: number };
+    };
+    if (entry.dir) continue;
+    const raw = entry._data?.uncompressedSize;
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) continue;
+    if (raw < 0) {
+      throw new Error('EPUB archive contains an invalid entry size and was rejected.');
+    }
+    if (raw > maxEntryBytes) {
+      throw new Error(
+        `EPUB archive entry "${name}" expands past the ${Math.round(maxEntryBytes / (1024 * 1024))} MB limit.`
+      );
+    }
+    total += raw;
+    if (total > maxTotalBytes) {
+      throw new Error(
+        `EPUB archive expands past the ${Math.round(maxTotalBytes / (1024 * 1024))} MB total size limit.`
+      );
+    }
+  }
+}
 
 export const SUPPORTED_LANGUAGES = [
   'English',
@@ -658,6 +690,7 @@ export async function parseEpubBytes(buffer: Uint8Array, maxBytes: number): Prom
   } catch {
     throw new Error('Unable to open EPUB archive. Please upload a valid non-corrupted .epub file.');
   }
+  assertZipWithinSizeLimits(zip);
 
   // Check for DRM encryption on XHTML/HTML chapter files
   const encryptionFile = getZipEntryCaseInsensitive(zip, 'META-INF/encryption.xml');
@@ -1196,6 +1229,7 @@ export async function exportTranslatedEpub(params: {
   translatedTitle?: string;
 }): Promise<Buffer> {
   const origZip = await JSZip.loadAsync(params.originalBuffer);
+  assertZipWithinSizeLimits(origZip);
   const outZip = new JSZip();
 
   // Critical EPUB spec: mimetype MUST be first entry, stored uncompressed (STORE)

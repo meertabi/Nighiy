@@ -8,6 +8,7 @@
  */
 import type { BookFormat } from './bookStore.ts';
 import { bookOtherLanguages, detectBookLanguage } from './bookLang.ts';
+import { sanitizeBookHtml } from './sanitizeBookHtml.ts';
 
 export const SUPPORTED_EXT = ['epub', 'mobi', 'azw3', 'azw', 'prc', 'fb2', 'fbz', 'cbz', 'pdf', 'txt'];
 export const MAX_BOOK_BYTES = 300 * 1024 * 1024;
@@ -428,41 +429,6 @@ export async function repairNavigation(book: any): Promise<any> {
 // ---------------------------------------------------------------------------
 const HTML_TYPES = /^(application\/xhtml\+xml|text\/html|image\/svg\+xml)/i;
 
-const UNSAFE_ATTR_RE = /\bon[a-z]+\s*=|(?:javascript|vbscript)\s*:/i;
-
-function cleanMarkup(text: string, type: string): string {
-  const mime = (type.split(';')[0] || 'text/html') as DOMParserSupportedType;
-  let doc = new DOMParser().parseFromString(text, mime);
-  if (doc.querySelector('parsererror')) doc = new DOMParser().parseFromString(text, 'text/html');
-  // Elements are neutralised in place (never removed) so CFI positions stay identical to the
-  // original chapter — search results, highlights and synced positions keep pointing right.
-  doc.querySelectorAll('script').forEach((el) => {
-    el.setAttribute('type', 'application/x-p2p-blocked');
-    el.removeAttribute('src');
-    el.textContent = '';
-  });
-  doc.querySelectorAll('iframe, frame, frameset, object, embed, applet, base, meta[http-equiv]').forEach((el) => {
-    const span = doc.createElementNS(el.namespaceURI || 'http://www.w3.org/1999/xhtml', 'span');
-    el.replaceWith(span);
-  });
-  if (UNSAFE_ATTR_RE.test(text)) {
-    doc.querySelectorAll('*').forEach((el) => {
-      for (const attr of Array.from(el.attributes)) {
-        const name = attr.name.toLowerCase();
-        if (name.startsWith('on')) el.removeAttribute(attr.name);
-        else if (/(^|:)(href|src|action|formaction|xlink:href)$/.test(name) && /^\s*(javascript|vbscript):/i.test(attr.value)) {
-          el.removeAttribute(attr.name);
-        }
-      }
-    });
-  }
-  doc.querySelectorAll('form, input, button, textarea, select').forEach((el) => el.setAttribute('disabled', ''));
-  if (doc.documentElement && mime === 'text/html' && doc.doctype) {
-    return `<!DOCTYPE html>${doc.documentElement.outerHTML}`;
-  }
-  return new XMLSerializer().serializeToString(doc);
-}
-
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function sanitizeSections(book: any): any {
   if (!book || !Array.isArray(book.sections)) return book;
@@ -479,16 +445,26 @@ function sanitizeSections(book: any): any {
       cached = (async () => {
         const src = await origLoad();
         if (typeof src !== 'string' || !src.startsWith('blob:')) return src;
+        let isHtml = false;
         try {
           const blob = await (await fetch(src)).blob();
           if (myGen !== gen) return src;
           if (!HTML_TYPES.test(blob.type)) return src;
-          const cleaned = cleanMarkup(await blob.text(), blob.type);
+          isHtml = true;
+          const cleaned = sanitizeBookHtml(await blob.text(), blob.type);
           if (myGen !== gen) return src;
           const url = URL.createObjectURL(new Blob([cleaned], { type: blob.type }));
           cleanUrl = url;
           return url;
-        } catch {
+        } catch (err) {
+          console.warn('[books] failed to sanitize section', err);
+          if (isHtml) {
+            const safeUrl = URL.createObjectURL(
+              new Blob(['<!DOCTYPE html><html><body></body></html>'], { type: 'text/html' })
+            );
+            cleanUrl = safeUrl;
+            return safeUrl;
+          }
           return src;
         }
       })();
