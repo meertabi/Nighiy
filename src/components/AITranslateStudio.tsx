@@ -894,16 +894,27 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     if (!cleaned) return;
     setRedeeming(true);
     try {
-      const res = await fetchJson<{ ok: boolean; access: TranslateAccessState }>('/api/translate/redeem', {
+      const res = await fetchJson<{
+        ok: boolean;
+        access: TranslateAccessState;
+        switchedFromOwnKey?: boolean;
+      }>('/api/translate/redeem', {
         method: 'POST',
         body: JSON.stringify({ code: cleaned }),
       });
       setAccess(res.access);
       setCodeInput('');
       setShowUnlockBox(false);
+      if (res.switchedFromOwnKey) {
+        void fetchJson<{ key: OwnApiKeyState | null; signInRequired?: boolean }>('/api/translate/own-key')
+          .then((ownRes) => applyOwnKey(ownRes.key))
+          .catch(() => {});
+      }
       void refreshDailyPoopStatus();
       showToast(
-        `Unlocked ${res.access.tierLabel || 'Engine'} for ${formatTimer(res.access.remainingSeconds)}.`,
+        res.access.ownKey
+          ? `Switched to ${res.access.tierLabel || 'Engine'}.`
+          : `Unlocked ${res.access.tierLabel || 'Engine'} for ${formatTimer(res.access.remainingSeconds)}.`,
         'success'
       );
     } catch (err) {

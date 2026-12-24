@@ -640,13 +640,16 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
     const selTimers = new WeakMap<Document, number>();
     const docScrollingUntil = new WeakMap<Document, number>();
     const touchSelectCleanups: Array<() => void> = [];
-    const checkSelection = (doc: Document) => {
+    let lastSelDoc: Document | null = null;
+    let draggingInDoc = false;
+    const checkSelection = (doc: Document, delayMs = 260) => {
       if (ownSel) return; // R50: iOS/Android WebView uses our own selection (touchSelect.ts)
       const prev = selTimers.get(doc);
       if (prev) window.clearTimeout(prev);
       selTimers.set(
         doc,
         window.setTimeout(() => {
+          if (cancelled || !doc.defaultView) return;
           const s = doc.getSelection();
           if (!s || s.isCollapsed || !s.rangeCount) {
             if (selRangeRef.current?.doc === doc) {
@@ -655,7 +658,11 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
             }
             return;
           }
-          if (Date.now() < (docScrollingUntil.get(doc) ?? 0)) return;
+          const scrollWait = (docScrollingUntil.get(doc) ?? 0) - Date.now();
+          if (scrollWait > 0) {
+            checkSelection(doc, Math.min(500, scrollWait + 20));
+            return;
+          }
           const range = s.getRangeAt(0);
           const text = range.toString().trim();
           if (!text) return;
@@ -671,8 +678,14 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           const top = (fr?.top ?? 0) + rr.top * scale;
           selRangeRef.current = { doc, range: range.cloneRange() };
           setSel({ mode: 'new', x: left + (rr.width * scale) / 2, y: top, bottom: top + rr.height * scale, text, cfi: '' });
-        }, 260)
+        }, delayMs)
       );
+    };
+    const onWindowMouseUp = () => {
+      if (!draggingInDoc) return;
+      draggingInDoc = false;
+      if (ownSel || !lastSelDoc || !lastSelDoc.defaultView) return;
+      checkSelection(lastSelDoc, 60);
     };
 
     (async () => {
@@ -800,7 +813,17 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
             );
           }
           let lastPointer = '';
-          doc.addEventListener('pointerdown', (ev: PointerEvent) => (lastPointer = ev.pointerType), true);
+          doc.addEventListener(
+            'pointerdown',
+            (ev: PointerEvent) => {
+              lastPointer = ev.pointerType;
+              if (ev.pointerType !== 'touch') {
+                lastSelDoc = doc;
+                draggingInDoc = true;
+              }
+            },
+            true
+          );
           doc.addEventListener('contextmenu', (ev: MouseEvent) => {
             // Moon+ Reader style: long-press a picture (touch) opens it full screen
             if (lastPointer !== 'touch') return;
@@ -853,11 +876,18 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           doc.addEventListener('keydown', onKey);
           doc.addEventListener('wheel', onWheel, { passive: true });
           doc.addEventListener('selectionchange', () => checkSelection(doc));
-          doc.addEventListener('pointerup', () => checkSelection(doc));
+          doc.addEventListener('pointerup', () => checkSelection(doc, 60));
+          doc.addEventListener('mouseup', () => {
+            draggingInDoc = false;
+            checkSelection(doc, 60);
+          });
           doc.addEventListener('contextmenu', (ev) => {
             // Desktop: right-click on selected text shows our menu instead of the browser's.
             const s = doc.getSelection();
-            if (s && !s.isCollapsed) ev.preventDefault();
+            if (s && !s.isCollapsed) {
+              ev.preventDefault();
+              checkSelection(doc, 0);
+            }
           });
         });
 
@@ -962,6 +992,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
     })();
 
     window.addEventListener('keydown', onKey);
+    window.addEventListener('mouseup', onWindowMouseUp);
     host?.addEventListener('wheel', onWheel, { passive: true });
     const onVis = () => {
       if (document.visibilityState === 'hidden') {
@@ -985,6 +1016,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
       }
       touchSelectCleanups.length = 0;
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mouseup', onWindowMouseUp);
       host?.removeEventListener('wheel', onWheel);
       document.removeEventListener('visibilitychange', onVis);
       if (document.visibilityState === 'visible') {

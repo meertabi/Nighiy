@@ -152,6 +152,7 @@ import {
   activateUserApiKey,
   adminDeleteUserApiKey,
   adminListUserApiKeys,
+  deactivateUserApiKey,
   getActiveUserKeyAccess,
   getUserApiKey,
   isUserKeyEngineId,
@@ -714,14 +715,14 @@ function getDeviceActiveAccess(deviceHash: string, userId?: string | null): {
             `SELECT * FROM translate_access_codes
              WHERE (redeemed_by_device_hash = ? OR redeemed_by_user_id = ?)
                AND status = 'live' AND expires_at IS NOT NULL
-             ORDER BY expires_at DESC`
+             ORDER BY COALESCE(redeemed_at, updated_at, expires_at) DESC, expires_at DESC`
           )
           .all(deviceHash, userId)
       : db
           .prepare(
             `SELECT * FROM translate_access_codes
              WHERE redeemed_by_device_hash = ? AND status = 'live' AND expires_at IS NOT NULL
-             ORDER BY expires_at DESC`
+             ORDER BY COALESCE(redeemed_at, updated_at, expires_at) DESC, expires_at DESC`
           )
           .all(deviceHash)
   ) as unknown as TranslateCodeRow[];
@@ -751,6 +752,43 @@ function getDeviceActiveAccess(deviceHash: string, userId?: string | null): {
     remainingSeconds: 0,
     label: null,
   };
+}
+
+function supersedeOtherActiveCodes(
+  keepCodeId: string,
+  deviceHash: string,
+  userId: string | null | undefined,
+  nowIso: string
+): void {
+  const others = (
+    userId
+      ? db
+          .prepare(
+            `SELECT id FROM translate_access_codes
+             WHERE id != ? AND status = 'live'
+               AND (redeemed_by_device_hash = ? OR redeemed_by_user_id = ?)`
+          )
+          .all(keepCodeId, deviceHash, userId)
+      : db
+          .prepare(
+            `SELECT id FROM translate_access_codes
+             WHERE id != ? AND status = 'live'
+               AND redeemed_by_device_hash = ?`
+          )
+          .all(keepCodeId, deviceHash)
+  ) as Array<{ id: string }>;
+
+  if (others.length === 0) return;
+
+  const revokeStmt = db.prepare(
+    `UPDATE translate_access_codes
+     SET status = 'revoked', updated_at = ?
+     WHERE id = ?`
+  );
+  for (const other of others) {
+    revokeStmt.run(nowIso, other.id);
+    persistTranslateCodeToCloudBg(other.id);
+  }
 }
 
 // SSE client registry per jobId AND per deviceHash (so +Time pushes live countdown updates!)
@@ -4592,6 +4630,7 @@ export function createTranslateRouter(): express.Router {
     try {
       const model = typeof req.body?.model === 'string' ? req.body.model : '';
       const key = await activateUserApiKey(userId, model);
+      broadcastDeviceAccessEvent(deviceHash, userId);
       res.json({ key, access: getDeviceActiveAccess(deviceHash, userId) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to activate this API key.' });
@@ -4606,6 +4645,7 @@ export function createTranslateRouter(): express.Router {
       return;
     }
     await removeUserApiKey(userId);
+    broadcastDeviceAccessEvent(deviceHash, userId);
     res.json({ ok: true, access: getDeviceActiveAccess(deviceHash, userId) });
   });
 
@@ -4674,15 +4714,28 @@ export function createTranslateRouter(): express.Router {
         res.status(403).json({ error: 'This access code has expired.' });
         return;
       }
-      // Already active on this device
+      const nowIso = new Date(nowMs).toISOString();
+      supersedeOtherActiveCodes(row.id, deviceHash, currentUserId, nowIso);
+      const switchedFromOwnKey = await deactivateUserApiKey(currentUserId);
+      db.prepare(
+        `UPDATE translate_access_codes
+         SET redeemed_by_user_id = COALESCE(redeemed_by_user_id, ?),
+             redeemed_at = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(currentUserId, nowIso, nowIso, row.id);
+      persistTranslateCodeToCloudBg(row.id);
+
       const access = getDeviceActiveAccess(deviceHash, currentUserId);
       broadcastDeviceAccessEvent(deviceHash, currentUserId);
-      res.json({ ok: true, access });
+      res.json({ ok: true, access, switchedFromOwnKey });
       return;
     }
 
     const nowIso = new Date(nowMs).toISOString();
     const expiresAtIso = new Date(nowMs + row.duration_minutes * 60_000).toISOString();
+
+    supersedeOtherActiveCodes(row.id, deviceHash, currentUserId, nowIso);
+    const switchedFromOwnKey = await deactivateUserApiKey(currentUserId);
 
     db.prepare(
       `UPDATE translate_access_codes
@@ -4731,7 +4784,7 @@ export function createTranslateRouter(): express.Router {
 
     const access = getDeviceActiveAccess(deviceHash, currentUserId);
     broadcastDeviceAccessEvent(deviceHash, currentUserId);
-    res.json({ ok: true, access });
+    res.json({ ok: true, access, switchedFromOwnKey });
   });
 
   // Daily free "Nova" key status & issuance via Miko (Poop free daily pass is OFF; 24h rolling cooldown)

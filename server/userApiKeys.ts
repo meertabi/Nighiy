@@ -419,6 +419,18 @@ export async function removeUserApiKey(userId: string): Promise<void> {
   }
 }
 
+/** Pause an active own API key (sets status back to 'pending') when switching to a timed access code. */
+export async function deactivateUserApiKey(userId: string | null | undefined): Promise<boolean> {
+  if (!userId) return false;
+  const mine = listLocalRecords().filter((r) => r.userId === userId && r.status === 'active');
+  if (mine.length === 0) return false;
+  for (const rec of mine) {
+    rec.status = 'pending';
+    await saveRecord(rec);
+  }
+  return true;
+}
+
 function recordIdFromEngineId(engineId: string): string {
   return engineId.slice(USER_KEY_ENGINE_PREFIX.length);
 }

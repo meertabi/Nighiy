@@ -23,15 +23,19 @@ export function isIOSDevice(): boolean {
 /** Detects the P2P Android APK WebView shell where native ActionMode/touchcancel breaks iframe selection. */
 export function isAndroidWebView(): boolean {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isAndroidUa = /Android/i.test(ua);
   try {
-    const w = window as { P2PNative?: { isNativeApp?: () => string }; P2PBooksShell?: unknown };
+    const w = window as { P2PNative?: { isNativeApp?: () => string }; P2PBooksShell?: unknown; __P2P_DESKTOP__?: unknown };
+    if (w.__P2P_DESKTOP__ && !isAndroidUa) return false;
     if (w.P2PNative?.isNativeApp?.() === 'true') return true;
-    if (w.P2PNative || w.P2PBooksShell) return true;
+    if (w.P2PNative) return true;
+    // P2PBooksShell is also injected in the Windows desktop Books window (WebView2); only use touch selection on Android.
+    if (w.P2PBooksShell && isAndroidUa) return true;
   } catch {
     // bridge unavailable
   }
-  const ua = navigator.userAgent || '';
-  return /Android/i.test(ua) && /;\s*wv\)/i.test(ua);
+  return isAndroidUa && /;\s*wv\)/i.test(ua);
 }
 
 /** iOS or Android APK WebView, or forced on/off with localStorage p2p_books_touchsel = "1" / "0" */
