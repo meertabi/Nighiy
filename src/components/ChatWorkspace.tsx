@@ -284,6 +284,8 @@ import { type ChatRowSwipeSide } from './SwipeableChatRow.tsx';
 import { exportChat, type ExportChatProgress, type ExportFormat } from '../lib/exportChat.ts';
 import { haptic } from '../lib/nativeAndroid.ts';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
+import { CreatorBadge, CreatorName } from './CreatorName.tsx';
+import { isCreatorUser } from '../lib/creator.ts';
 import {
   setBuddyAnimationFrequency,
   setBuddyEnabled,
@@ -963,6 +965,7 @@ export function ChatWorkspace({
     return () => window.removeEventListener(GROUP_KEYS_EVENT, onKeys);
   }, []);
   const activeIsGroup = Boolean(activeConversation?.isGroup);
+  const peerIsCreator = isCreatorUser(activeConversation?.peer);
   const mentionItems = useMemo(
     () =>
       activeIsGroup && mentionQ && activeConversation?.group
@@ -6404,6 +6407,7 @@ export function ChatWorkspace({
         username={conv.peer.username}
         avatarUrl={conv.isGroup ? conv.group?.avatarUrl || conv.peer.avatarUrl || null : conv.peer.avatarUrl || null}
         verificationBadge={conv.peer.verificationBadge || 'none'}
+        isCreator={isCreatorUser(conv.peer)}
         isSelf={isSelf}
         isGroup={Boolean(conv.isGroup)}
         isOnline={Boolean(conv.peer.isOnline)}
@@ -7693,21 +7697,29 @@ export function ChatWorkspace({
                       name={activeConversation.peer.displayName}
                       size="sm"
                       isOnline={activeConversation.peer.isOnline}
+                      creator={peerIsCreator}
                     />
                   )}
                   <div className="min-w-0 flex-1 pr-1">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <h2 className="font-display font-semibold text-sm text-slate-900 dark:text-white truncate">
-                        {activeConversation.isSelfChat
-                          ? 'Saved Messages'
-                          : activeConversation.peer.displayName}
-                      </h2>
+                      {peerIsCreator && !activeConversation.isSelfChat ? (
+                        <CreatorName className="font-display text-sm truncate">
+                          {activeConversation.peer.displayName}
+                        </CreatorName>
+                      ) : (
+                        <h2 className="font-display font-semibold text-sm text-slate-900 dark:text-white truncate">
+                          {activeConversation.isSelfChat
+                            ? 'Saved Messages'
+                            : activeConversation.peer.displayName}
+                        </h2>
+                      )}
                       {activeConversation.isSelfChat ? (
                         <span className="px-1.5 py-0.5 rounded-full bg-[#21C063]/15 text-[#1DA855] dark:text-[#25D366] text-[10px] font-semibold shrink-0">
                           You
                         </span>
                       ) : activeIsGroup ? null : (
                         <>
+                          {peerIsCreator && <CreatorBadge />}
                           <VerifiedBadge badge={activeConversation.peer.verificationBadge} size="xs" />
                           <span className="hidden sm:inline text-xs text-slate-500 dark:text-zinc-400 truncate">
                             @{activeConversation.peer.username}
@@ -8281,6 +8293,13 @@ export function ChatWorkspace({
                           : undefined
                       }
                       senderColor={activeIsGroup ? groupSenderColor(msg.senderId) : undefined}
+                      senderIsCreator={
+                        activeIsGroup &&
+                        msg.senderId !== user?.id &&
+                        isCreatorUser(
+                          activeConversation.group?.members.find((gm) => gm.id === msg.senderId)
+                        )
+                      }
                       groupAvatar={
                         activeIsGroup && msg.senderId !== user?.id
                           ? (() => {

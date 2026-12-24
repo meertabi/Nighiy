@@ -37,6 +37,7 @@ import {
   SESSION_TTL_SECONDS,
   clearAdminSessionCookie,
   clearUserSessionCookie,
+  computeIsCreator,
   computeIsTrustedWeekUser,
   decryptServerEnvelope,
   encryptServerEnvelope,
@@ -1514,6 +1515,7 @@ export function createApiRouter(): express.Router {
           accountStatus: row.account_status,
           isPrivate: Boolean(row.is_private),
           isPremium: Boolean(row.is_premium),
+          isCreator: computeIsCreator(row),
           effectivePremium:
             Boolean(row.is_premium) && cfg.premiumStorageEnabled && cfg.premiumPrivilegesEnabled,
           verificationBadge: normalizeVerificationBadge(row.verification_badge),
@@ -1606,6 +1608,7 @@ export function createApiRouter(): express.Router {
         accountStatus: row.account_status,
         isPrivate: Boolean(row.is_private),
         isPremium: Boolean(row.is_premium),
+        isCreator: computeIsCreator(row),
         effectivePremium:
           Boolean(row.is_premium) && cfg.premiumStorageEnabled && cfg.premiumPrivilegesEnabled,
         verificationBadge: normalizeVerificationBadge(row.verification_badge),
@@ -1772,6 +1775,7 @@ export function createApiRouter(): express.Router {
         accountStatus: row.account_status,
         isPrivate: Boolean(row.is_private),
         isPremium: Boolean(row.is_premium),
+        isCreator: computeIsCreator(row),
         effectivePremium:
           Boolean(row.is_premium) && cfg.premiumStorageEnabled && cfg.premiumPrivilegesEnabled,
         verificationBadge: normalizeVerificationBadge(row.verification_badge),

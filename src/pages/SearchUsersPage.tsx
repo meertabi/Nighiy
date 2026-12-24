@@ -18,6 +18,8 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import { Avatar } from '../components/Avatar.tsx';
 import { VerifiedBadge } from '../components/VerifiedBadge.tsx';
+import { CreatorBadge, CreatorName } from '../components/CreatorName.tsx';
+import { isCreatorUser } from '../lib/creator.ts';
 
 interface SearchUsersPageProps {
   onNavigate: (
@@ -280,12 +282,20 @@ export function SearchUsersPage({ onNavigate, onBack }: SearchUsersPageProps) {
                             name={peer.displayName}
                             size="md"
                             isOnline={peer.isOnline}
+                            creator={isCreatorUser(peer)}
                           />
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5 min-w-0">
-                              <p className="text-[15px] font-semibold truncate">
-                                {peer.displayName}
-                              </p>
+                              {isCreatorUser(peer) ? (
+                                <CreatorName className="text-[15px] truncate">
+                                  {peer.displayName}
+                                </CreatorName>
+                              ) : (
+                                <p className="text-[15px] font-semibold truncate">
+                                  {peer.displayName}
+                                </p>
+                              )}
+                              {isCreatorUser(peer) && <CreatorBadge />}
                               <VerifiedBadge badge={peer.verificationBadge} size="xs" />
                             </div>
                             <p className="text-xs text-slate-500 dark:text-zinc-400 truncate mt-0.5">

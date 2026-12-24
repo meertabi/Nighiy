@@ -29,6 +29,8 @@ import { apiRequest } from '../lib/api.ts';
 import { formatRelativeLastSeen } from '../lib/validation.ts';
 import { Avatar } from './Avatar.tsx';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
+import { CreatorBadge, CreatorName } from './CreatorName.tsx';
+import { isCreatorUser } from '../lib/creator.ts';
 
 interface IosContactInfoSheetProps {
   open: boolean;
@@ -129,6 +131,7 @@ export function IosContactInfoSheet({
     effectivePeer?.id === 'companion-miko-001' || effectivePeer?.username === 'miko'
   );
   const displayName = isSelfChat ? 'Saved Messages' : effectivePeer?.displayName || 'Contact';
+  const peerIsCreator = !isSelfChat && isCreatorUser(effectivePeer);
 
   const statusText = isSelfChat
     ? 'Private self notes'
@@ -204,14 +207,22 @@ export function IosContactInfoSheet({
                     src={effectivePeer?.avatarUrl}
                     name={displayName}
                     size="xl"
+                    creator={peerIsCreator}
                   />
                 </button>
 
                 <div className="space-y-0.5">
-                  <div className="flex items-center justify-center gap-1.5">
-                    <h1 className="text-2xl font-display font-bold tracking-tight">
-                      {displayName}
-                    </h1>
+                  <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                    {peerIsCreator ? (
+                      <CreatorName className="text-2xl font-display tracking-tight">
+                        {displayName}
+                      </CreatorName>
+                    ) : (
+                      <h1 className="text-2xl font-display font-bold tracking-tight">
+                        {displayName}
+                      </h1>
+                    )}
+                    {peerIsCreator && <CreatorBadge className="text-[10.5px] px-2 py-[2px]" />}
                     {!isSelfChat && (
                       <VerifiedBadge badge={effectivePeer?.verificationBadge} size="md" />
                     )}

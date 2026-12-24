@@ -658,6 +658,24 @@ export function computeIsTrustedWeekUser(createdAt: string): boolean {
   return Date.now() - ts >= ONE_WEEK_MS;
 }
 
+/**
+ * The creator identity is resolved from the `profiles.is_creator` flag, with a username allowlist
+ * as a fallback so the badge survives a database that predates the column.
+ */
+const CREATOR_USERNAMES = new Set(['moscow_bunny']);
+
+export function computeIsCreator(profile: {
+  username?: string | null;
+  is_creator?: number | boolean | null;
+}): boolean {
+  if (profile.is_creator === 1 || profile.is_creator === true) return true;
+  const username = String(profile.username || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@/, '');
+  return CREATOR_USERNAMES.has(username);
+}
+
 export interface ProfileRow {
   id: string;
   username: string;
@@ -668,6 +686,7 @@ export interface ProfileRow {
   account_status: string;
   is_private: number;
   is_premium?: number;
+  is_creator?: number;
   verification_badge?: string;
   firebase_uid?: string | null;
   last_seen_at: string;
@@ -707,6 +726,7 @@ export function sanitizePeerProfile(
     accountStatus: profile.account_status,
     isPrivate,
     isPremium: Boolean(profile.is_premium),
+    isCreator: computeIsCreator(profile),
     verificationBadge: normalizeVerificationBadge(profile.verification_badge),
     firebaseUid: profile.firebase_uid || null,
     isTrustedWeekUser: computeIsTrustedWeekUser(profile.created_at),

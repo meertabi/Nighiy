@@ -1514,3 +1514,141 @@ html.lg-on.dark .lg-lens-dock {
 .p2p-chat-stage-enter {
   animation: p2p-chat-stage-enter 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
+
+/* =====================================================================================================
+   Creator identity: gold name, "creator" chip and an animated avatar frame.
+
+   Cost notes (Android WebView, mid-range phones):
+   - The name uses `background-clip: text` with an animated `background-position`. That repaints the
+     text box every frame, so the animation is opt-in (`--animate`): use it on the profile page, the
+     chat header and the chat list, never on a per-message sender label.
+   - The frame rotates a conic-gradient layer with `transform`, which stays on the compositor and
+     needs no `@property` support, so it also works on older WebViews.
+   ===================================================================================================== */
+
+@keyframes p2p-creator-shine {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+
+.p2p-creator-name {
+  color: #b8860b;
+  font-weight: 600;
+}
+
+@supports ((-webkit-background-clip: text) or (background-clip: text)) {
+  .p2p-creator-name {
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+    /* Light surfaces need a deeper gold; the pale highlight only reads on dark backgrounds. */
+    background-image: linear-gradient(
+      100deg,
+      #6b4f0a 0%,
+      #a8811d 18%,
+      #d4af37 36%,
+      #b8860b 58%,
+      #8a6a12 78%,
+      #6b4f0a 100%
+    );
+    background-size: 200% 100%;
+    background-position: 0% 0;
+    background-repeat: repeat;
+    -webkit-background-clip: text;
+    background-clip: text;
+  }
+
+  .dark .p2p-creator-name {
+    background-image: linear-gradient(
+      100deg,
+      #8a6a12 0%,
+      #d4af37 18%,
+      #fdf3c0 34%,
+      #fffbe6 42%,
+      #f0cd68 56%,
+      #b8860b 74%,
+      #8a6a12 100%
+    );
+  }
+
+  .p2p-creator-name--animate {
+    animation: p2p-creator-shine 4.2s linear infinite;
+  }
+}
+
+/* Avatar frame: a rotating conic gradient behind a padded, clipped wrapper. */
+.p2p-creator-frame {
+  position: relative;
+  isolation: isolate;
+  padding: 2.5px;
+  border-radius: 9999px;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px rgba(212, 175, 55, 0.45), 0 0 12px rgba(212, 175, 55, 0.35);
+}
+
+.p2p-creator-frame__spin {
+  position: absolute;
+  inset: -45%;
+  z-index: -1;
+  border-radius: 9999px;
+  /* One bright sweep against darker gold, so the rotation actually reads at 2-3px thickness. */
+  background: conic-gradient(
+    from 0deg,
+    #7a5c10 0deg,
+    #b8860b 50deg,
+    #fffbe6 80deg,
+    #f0cd68 105deg,
+    #8a6a12 150deg,
+    #5c4409 220deg,
+    #a8811d 290deg,
+    #f7e08a 325deg,
+    #7a5c10 360deg
+  );
+  will-change: transform;
+  animation: p2p-creator-spin 5s linear infinite;
+}
+
+@keyframes p2p-creator-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* The inner avatar must be opaque so the gradient only shows as a ring. */
+.p2p-creator-frame__inner {
+  position: relative;
+  border-radius: 9999px;
+  overflow: hidden;
+  background: #ffffff;
+}
+
+.dark .p2p-creator-frame__inner {
+  background: #111b21;
+}
+
+.p2p-creator-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px 1px 4px;
+  border-radius: 9999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: lowercase;
+  line-height: 1.45;
+  color: #6b4f0a;
+  background: linear-gradient(135deg, #fdf3c0 0%, #f0cd68 45%, #d4af37 100%);
+  border: 1px solid rgba(180, 140, 30, 0.45);
+  white-space: nowrap;
+}
+
+.dark .p2p-creator-chip {
+  color: #fff8dc;
+  background: linear-gradient(135deg, #6b4f0a 0%, #a8811d 45%, #d4af37 100%);
+  border-color: rgba(240, 205, 104, 0.5);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .p2p-creator-name--animate,
+  .p2p-creator-frame__spin {
+    animation: none;
+  }
+}

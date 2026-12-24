@@ -274,6 +274,7 @@ ensureColumn('user_settings', 'vault_key_bundle', 'TEXT');
 ensureColumn('profiles', 'is_premium', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('profiles', 'premium_updated_at', 'TEXT');
 ensureColumn('profiles', 'verification_badge', "TEXT NOT NULL DEFAULT 'none'");
+ensureColumn('profiles', 'is_creator', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('profiles', 'badge_updated_at', 'TEXT');
 ensureColumn('profiles', 'firebase_uid', 'TEXT');
 ensureColumn('attachments', 'b2_file_id', 'TEXT');

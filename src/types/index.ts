@@ -13,6 +13,8 @@ export interface UserProfile {
   isPrivate: boolean;
   isPremium?: boolean;
   effectivePremium?: boolean;
+  /** App creator: renders a gold animated name, avatar frame and "creator" chip for everyone. */
+  isCreator?: boolean;
   verificationBadge?: VerificationBadge;
   isTrustedWeekUser?: boolean;
   isOnline?: boolean;
@@ -48,6 +50,7 @@ export interface PeerUser {
   accountStatus: string;
   isPrivate: boolean;
   isPremium?: boolean;
+  isCreator?: boolean;
   verificationBadge?: VerificationBadge;
   isTrustedWeekUser?: boolean;
   isOnline: boolean;
@@ -140,6 +143,7 @@ export interface GroupMember {
   avatarUrl: string | null;
   publicKeyJwk: JsonWebKey | null;
   isAdmin: boolean;
+  isCreator?: boolean;
   /** Round 41: the group owner (creator, or whoever it passed to). */
   isOwner?: boolean;
   joinedAt: string;

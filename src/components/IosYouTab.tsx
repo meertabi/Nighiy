@@ -20,6 +20,8 @@ import type { BuddyPrefs } from '../lib/p2pBuddyPrefs.ts';
 import { Avatar } from './Avatar.tsx';
 import { IosProfileEditView } from './IosProfileEditView.tsx';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
+import { CreatorBadge, CreatorName } from './CreatorName.tsx';
+import { isCreatorUser } from '../lib/creator.ts';
 
 interface IosYouTabProps {
   user: UserProfile | null;
@@ -63,6 +65,7 @@ export function IosYouTab({
   onLogout,
 }: IosYouTabProps) {
   const displayName = user?.displayName || user?.username || 'You';
+  const selfIsCreator = isCreatorUser(user);
   const bio = user?.bio || 'Hey there! I am using p2p chats.';
 
   return (
@@ -108,15 +111,27 @@ export function IosYouTab({
                   aria-label="Edit profile"
                   className="rounded-full shadow-md active:scale-95 transition-transform focus:outline-none"
                 >
-                  <Avatar src={user?.avatarUrl} name={displayName} size="xl" />
+                  <Avatar
+                    src={user?.avatarUrl}
+                    name={displayName}
+                    size="xl"
+                    creator={selfIsCreator}
+                  />
                 </button>
               </div>
 
               <div className="space-y-0.5">
-                <div className="flex items-center justify-center gap-1.5">
-                  <h2 className="text-xl font-display font-bold text-slate-900 dark:text-white tracking-tight">
-                    {displayName}
-                  </h2>
+                <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                  {selfIsCreator ? (
+                    <CreatorName className="text-xl font-display tracking-tight">
+                      {displayName}
+                    </CreatorName>
+                  ) : (
+                    <h2 className="text-xl font-display font-bold text-slate-900 dark:text-white tracking-tight">
+                      {displayName}
+                    </h2>
+                  )}
+                  {selfIsCreator && <CreatorBadge />}
                   <VerifiedBadge badge={user?.verificationBadge} size="sm" />
                   {user?.effectivePremium && (
                     <span

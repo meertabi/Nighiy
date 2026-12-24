@@ -40,6 +40,7 @@ import {
 } from '../lib/attachmentMedia.ts';
 import { computeMediaBox, formatMediaDuration, readMediaInfo } from '../lib/mediaLayout.ts';
 import { MessageActionMenu, type MessageMenuAction } from './MessageActionMenu.tsx';
+import { CreatorBadge, CreatorName } from './CreatorName.tsx';
 import { MediaAlbum } from './MediaAlbum.tsx';
 import { detectMessageLanguageCached } from '../lib/translationPrefs.ts';
 import { isRtlLanguage } from '../../shared/languages.ts';
@@ -223,6 +224,8 @@ interface MessageBubbleProps {
   isSelfChat?: boolean;
   /** Round 36: group chats - name shown above incoming messages (undefined in 1-to-1 chats). */
   senderName?: string;
+  /** Group sender is the app creator: gold (static) name with a crown, no per-frame animation. */
+  senderIsCreator?: boolean;
   senderColor?: string;
   /**
    * R45 (groups, Telegram style): incoming messages keep a left column for the sender's photo; the photo
@@ -306,6 +309,7 @@ function MessageBubbleView({
   isMine,
   isSelfChat = false,
   senderName,
+  senderIsCreator = false,
   senderColor,
   groupAvatar,
   onGroupAvatarClick,
@@ -1798,10 +1802,19 @@ function MessageBubbleView({
         >
         {senderName && !isMine && (
           <div
-            className="mb-0.5 pr-6 text-[12.5px] font-semibold truncate select-none"
-            style={{ color: senderColor || '#00A884' }}
+            className="mb-0.5 pr-6 text-[12.5px] font-semibold truncate select-none flex items-center gap-1"
+            style={{ color: senderIsCreator ? undefined : senderColor || '#00A884' }}
           >
-            {senderName}
+            {senderIsCreator ? (
+              <>
+                <CreatorName animate={false} className="text-[12.5px] truncate">
+                  {senderName}
+                </CreatorName>
+                <CreatorBadge />
+              </>
+            ) : (
+              senderName
+            )}
           </div>
         )}
         {/* Forwarded label (WhatsApp style; hop count travels end-to-end encrypted inside the message) */}

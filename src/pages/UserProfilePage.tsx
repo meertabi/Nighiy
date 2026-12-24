@@ -18,6 +18,8 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import { Avatar } from '../components/Avatar.tsx';
 import { VerifiedBadge } from '../components/VerifiedBadge.tsx';
+import { CreatorBadge, CreatorName } from '../components/CreatorName.tsx';
+import { isCreatorUser } from '../lib/creator.ts';
 import { formatRelativeLastSeen } from '../lib/validation.ts';
 
 interface UserProfilePageProps {
@@ -131,6 +133,7 @@ export function UserProfilePage({
   };
 
   const displayTarget = isSelf ? user : peer;
+  const profileIsCreator = isCreatorUser(displayTarget);
   const fingerprint = isSelf
     ? identityKeys?.fingerprint || user?.keyFingerprint || 'Not generated'
     : peerFingerprint || 'Not published';
@@ -183,14 +186,22 @@ export function UserProfilePage({
                   src={displayTarget.avatarUrl}
                   name={displayTarget.displayName}
                   size="xl"
+                  creator={profileIsCreator}
                 />
               </div>
 
               <div className="space-y-0.5">
-                <div className="flex items-center justify-center gap-1.5">
-                  <h2 className="text-2xl font-display font-bold tracking-tight">
-                    {displayTarget.displayName}
-                  </h2>
+                <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                  {profileIsCreator ? (
+                    <CreatorName className="text-2xl font-display tracking-tight">
+                      {displayTarget.displayName}
+                    </CreatorName>
+                  ) : (
+                    <h2 className="text-2xl font-display font-bold tracking-tight">
+                      {displayTarget.displayName}
+                    </h2>
+                  )}
+                  {profileIsCreator && <CreatorBadge className="text-[10.5px] px-2 py-[2px]" />}
                   <VerifiedBadge badge={displayTarget.verificationBadge} size="md" />
                 </div>
 

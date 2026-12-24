@@ -6,6 +6,7 @@ import { GroupAvatar } from './GroupDialogs.tsx';
 import { RichEmojiText } from './RichEmojiText.tsx';
 import { SwipeableChatRow } from './SwipeableChatRow.tsx';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
+import { CreatorBadge, CreatorName } from './CreatorName.tsx';
 
 export interface ConversationRowProps {
   id: string;
@@ -13,6 +14,8 @@ export interface ConversationRowProps {
   username: string;
   avatarUrl: string | null;
   verificationBadge: VerificationBadge;
+  /** Creator account: gold animated name, avatar ring and "creator" chip. */
+  isCreator?: boolean;
   isSelf: boolean;
   isGroup: boolean;
   isOnline: boolean;
@@ -56,6 +59,7 @@ function ConversationRowInner({
   username,
   avatarUrl,
   verificationBadge,
+  isCreator = false,
   isSelf,
   isGroup,
   isOnline,
@@ -137,7 +141,13 @@ function ConversationRowInner({
           ) : isGroup ? (
             <GroupAvatar src={avatarUrl} name={displayName} size="md" />
           ) : (
-            <Avatar src={avatarUrl} name={displayName} size="md" isOnline={isOnline} />
+            <Avatar
+              src={avatarUrl}
+              name={displayName}
+              size="md"
+              isOnline={isOnline}
+              creator={isCreator}
+            />
           )}
           {safetyChanged && !isSelf && (
             <span
@@ -153,15 +163,22 @@ function ConversationRowInner({
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="font-semibold text-[15px] text-slate-900 dark:text-white truncate">
-                {isSelf ? 'Saved Messages' : displayName}
-              </span>
+              {isCreator && !isSelf ? (
+                <CreatorName className="text-[15px] truncate">{displayName}</CreatorName>
+              ) : (
+                <span className="font-semibold text-[15px] text-slate-900 dark:text-white truncate">
+                  {isSelf ? 'Saved Messages' : displayName}
+                </span>
+              )}
               {isSelf ? (
                 <span className="px-1.5 py-0.5 rounded-full bg-[#21C063]/15 text-[#1DA855] dark:text-[#25D366] text-[10px] font-semibold shrink-0">
                   You
                 </span>
               ) : (
-                <VerifiedBadge badge={verificationBadge} size="xs" />
+                <>
+                  {isCreator && <CreatorBadge />}
+                  <VerifiedBadge badge={verificationBadge} size="xs" />
+                </>
               )}
             </div>
             <span

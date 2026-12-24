@@ -7,6 +7,8 @@ interface AvatarProps {
   size?: '2xs' | 'xs' | 'sm' | 'md' | 'lg' | 'xl';
   isOnline?: boolean;
   hideBorder?: boolean;
+  /** Creator accounts get an animated gold ring. */
+  creator?: boolean;
   className?: string;
 }
 
@@ -31,6 +33,7 @@ export function Avatar({
   size = 'md',
   isOnline,
   hideBorder = false,
+  creator = false,
   className = '',
 }: AvatarProps) {
   const [imgError, setImgError] = useState(false);
@@ -61,10 +64,15 @@ export function Avatar({
 
   return (
     <div
-      className={`relative inline-flex items-center justify-center shrink-0 rounded-full ${SIZE_CLASSES[size]} ${className}`}
+      className={`relative inline-flex items-center justify-center shrink-0 rounded-full ${SIZE_CLASSES[size]} ${
+        creator ? 'p2p-creator-frame' : ''
+      } ${className}`}
     >
+      {creator && <span className="p2p-creator-frame__spin" aria-hidden="true" />}
       <div
         className={`w-full h-full rounded-full overflow-hidden flex items-center justify-center ${
+          creator ? 'p2p-creator-frame__inner' : ''
+        } ${
           hideBorder
             ? ''
             : 'ring-1 ring-inset ring-black/[0.08] dark:ring-white/[0.12]'
