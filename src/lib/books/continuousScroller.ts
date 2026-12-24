@@ -154,12 +154,22 @@ export class ContinuousScroller extends HTMLElement {
   #learnTimer = 0;
   #paddingTop = 48;
   #raf = 0;
+  #relayoutRaf = 0;
   #relocateTimer = 0;
   #navigating = 0;
   #destroyed = false;
   #lastWidth = 0;
+  #lastHeight = 0;
   #resizeObs: ResizeObserver;
   #pending: Promise<void> = Promise.resolve();
+  #transformTarget: EventTarget | null = null;
+  #onTransformData: ((e: Event) => void) | null = null;
+  #wheelMode: 'unknown' | 'native' | 'forward' = 'unknown';
+  #wheelCheckTimer = 0;
+  #wheelStartTop = 0;
+  #wheelPendingDy = 0;
+  #wheelUnchainedCount = 0;
+  #lastForwardedAt = 0;
   sections: any[] = [];
   bookDir = 'ltr';
 
@@ -171,6 +181,7 @@ export class ContinuousScroller extends HTMLElement {
       #container {
         position: absolute; inset: 0; overflow-x: hidden; overflow-y: auto;
         overscroll-behavior: contain; -webkit-overflow-scrolling: touch; overflow-anchor: none;
+        touch-action: pan-y;
         -ms-overflow-style: none;
         scrollbar-width: none;
       }
@@ -179,6 +190,27 @@ export class ContinuousScroller extends HTMLElement {
         width: 0;
         height: 0;
         background: transparent;
+      }
+      @media (hover: hover) and (pointer: fine) {
+        #container {
+          scrollbar-width: thin;
+          scrollbar-color: rgba(127, 127, 127, 0.35) transparent;
+        }
+        #container::-webkit-scrollbar {
+          display: block;
+          width: 7px;
+          height: 7px;
+        }
+        #container::-webkit-scrollbar-track {
+          background: transparent;
+        }
+        #container::-webkit-scrollbar-thumb {
+          background: rgba(127, 127, 127, 0.32);
+          border-radius: 9999px;
+        }
+        #container::-webkit-scrollbar-thumb:hover {
+          background: rgba(127, 127, 127, 0.5);
+        }
       }
       #content { position: relative; width: 100%; box-sizing: border-box; }
       .slot { position: relative; width: 100%; overflow: hidden; contain: layout paint; }
@@ -195,9 +227,15 @@ export class ContinuousScroller extends HTMLElement {
     this.#container.addEventListener('scroll', this.#onScroll, { passive: true });
     this.#resizeObs = new ResizeObserver(() => {
       const w = Math.round(this.#container.clientWidth);
+      const h = Math.round(this.#container.clientHeight);
       if (w && w !== this.#lastWidth) {
         this.#lastWidth = w;
+        this.#lastHeight = h;
         this.#relayoutAll();
+        if (!this.#activeSlots.size && this.#slots.length) this.#ensureWindow();
+      } else if (h && h !== this.#lastHeight) {
+        this.#lastHeight = h;
+        this.#ensureWindow();
       }
     });
     this.#resizeObs.observe(this.#container);
@@ -233,8 +271,11 @@ export class ContinuousScroller extends HTMLElement {
   }
 
   attributeChangedCallback(): void {
-    if (!this.#slots.length) return;
-    this.#relayoutAll();
+    if (!this.#slots.length || this.#relayoutRaf) return;
+    this.#relayoutRaf = requestAnimationFrame(() => {
+      this.#relayoutRaf = 0;
+      if (!this.#destroyed && this.#slots.length) this.#relayoutAll();
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -252,8 +293,13 @@ export class ContinuousScroller extends HTMLElement {
   open(book: any): void {
     this.bookDir = book.dir;
     this.sections = book.sections || [];
-    book.transformTarget?.addEventListener('data', ({ detail }: any) => {
-      if (detail.type !== 'text/css') return;
+    if (this.#transformTarget && this.#onTransformData) {
+      this.#transformTarget.removeEventListener('data', this.#onTransformData);
+    }
+    this.#transformTarget = book.transformTarget ?? null;
+    this.#onTransformData = (ev: Event) => {
+      const { detail } = ev as CustomEvent;
+      if (!detail || detail.type !== 'text/css') return;
       const w = innerWidth;
       const h = innerHeight;
       detail.data = Promise.resolve(detail.data).then((data: string) =>
@@ -262,7 +308,8 @@ export class ContinuousScroller extends HTMLElement {
           .replace(/(\d*\.?\d+)vw/gi, (_: string, d: string) => (parseFloat(d) * w) / 100 + 'px')
           .replace(/(\d*\.?\d+)vh/gi, (_: string, d: string) => (parseFloat(d) * h) / 100 + 'px')
       );
-    });
+    };
+    this.#transformTarget?.addEventListener('data', this.#onTransformData);
     const linear = this.sections
       .map((s: any, index: number) => ({ s, index }))
       .filter(({ s }: any) => s && s.linear !== 'no');
@@ -301,6 +348,7 @@ export class ContinuousScroller extends HTMLElement {
     }
     this.#content.append(frag);
     this.#lastWidth = Math.round(this.#container.clientWidth);
+    this.#lastHeight = Math.round(this.#container.clientHeight);
   }
 
   #estimate(slot: Slot): number {
@@ -342,7 +390,7 @@ export class ContinuousScroller extends HTMLElement {
   }
 
   /** Run a layout change while keeping the text at the top of the screen where it is. */
-  #preserve(fn: () => void): void {
+  #preserve(fn: () => void, proportional = false): void {
     const c = this.#container;
     const anchor = this.#slotAt(this.#readingLine());
     if (!anchor) {
@@ -355,8 +403,10 @@ export class ContinuousScroller extends HTMLElement {
     fn();
     const after = anchor.top;
     let nextTop = after + offset;
-    if (anchor.height !== beforeH && beforeH > 0 && offset > 0) nextTop = after + offset * (anchor.height / beforeH);
-    if (Math.abs(nextTop - c.scrollTop) >= 1) c.scrollTop = nextTop;
+    if (proportional && anchor.height !== beforeH && beforeH > 0 && offset > 0) {
+      nextTop = after + offset * (anchor.height / beforeH);
+    }
+    if (Math.abs(nextTop - c.scrollTop) >= 1) c.scrollTop = Math.max(0, nextTop);
   }
 
   #setSlotHeight(slot: Slot, h: number): boolean {
@@ -371,6 +421,13 @@ export class ContinuousScroller extends HTMLElement {
   // Loading / unloading chapters
   // ---------------------------------------------------------------------------
   #onScroll = (): void => {
+    if (this.#wheelCheckTimer && Date.now() - this.#lastForwardedAt > 120) {
+      window.clearTimeout(this.#wheelCheckTimer);
+      this.#wheelCheckTimer = 0;
+      this.#wheelMode = 'native';
+      this.#wheelPendingDy = 0;
+      this.#wheelUnchainedCount = 0;
+    }
     if (!this.#raf) {
       this.#raf = requestAnimationFrame(() => {
         this.#raf = 0;
@@ -380,6 +437,65 @@ export class ContinuousScroller extends HTMLElement {
     if (this.#navigating) return;
     window.clearTimeout(this.#relocateTimer);
     this.#relocateTimer = window.setTimeout(() => this.#emitRelocate('scroll'), 160);
+  };
+
+  #canInnerScroll(target: EventTarget | null, dy: number): boolean {
+    let el = target as Element | null;
+    const doc = el?.ownerDocument;
+    if (!doc) return false;
+    while (el && el !== doc.body && el !== doc.documentElement) {
+      if (el instanceof HTMLElement) {
+        const oy = doc.defaultView?.getComputedStyle(el).overflowY;
+        if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 2) {
+          if (dy > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 1) return true;
+          if (dy < 0 && el.scrollTop > 1) return true;
+        }
+      }
+      el = el.parentElement;
+    }
+    return false;
+  }
+
+  // Chromium / WebView2 can drop wheel-event chaining from <iframe scrolling="no"> to a Shadow DOM
+  // scroll container. Keep 100% native scrolling whenever chaining works; forward only if dropped.
+  #onFrameWheel = (e: WheelEvent): void => {
+    if (this.#destroyed || e.ctrlKey || e.metaKey || e.defaultPrevented) return;
+    if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    const dy =
+      e.deltaMode === 1
+        ? e.deltaY * 20
+        : e.deltaMode === 2
+          ? e.deltaY * (this.#container.clientHeight || window.innerHeight)
+          : e.deltaY;
+    if (!dy || this.#canInnerScroll(e.target, dy)) return;
+    if ((dy > 0 && this.atEnd) || (dy < 0 && this.atStart)) return;
+    if (this.#wheelMode === 'native') return;
+    if (this.#wheelMode === 'forward') {
+      this.#lastForwardedAt = Date.now();
+      this.#container.scrollTop += dy;
+      return;
+    }
+    if (!this.#wheelCheckTimer) {
+      this.#wheelStartTop = this.#container.scrollTop;
+      this.#wheelPendingDy = 0;
+      this.#wheelCheckTimer = window.setTimeout(() => {
+        this.#wheelCheckTimer = 0;
+        if (this.#destroyed) return;
+        const delta = this.#wheelPendingDy;
+        this.#wheelPendingDy = 0;
+        if (Math.abs(this.#container.scrollTop - this.#wheelStartTop) >= 1) {
+          this.#wheelMode = 'native';
+          this.#wheelUnchainedCount = 0;
+          return;
+        }
+        if (Math.abs(delta) < 20) return;
+        this.#lastForwardedAt = Date.now();
+        this.#container.scrollTop += delta;
+        this.#wheelUnchainedCount += 1;
+        if (this.#wheelUnchainedCount >= 2) this.#wheelMode = 'forward';
+      }, 60);
+    }
+    this.#wheelPendingDy += dy;
   };
 
   #ensureWindow(): void {
@@ -415,6 +531,11 @@ export class ContinuousScroller extends HTMLElement {
     slot.ro = null;
     slot.overlayer?.element?.remove?.();
     slot.overlayer = null;
+    try {
+      slot.doc?.removeEventListener('wheel', this.#onFrameWheel);
+    } catch {
+      // ignore detached iframe document
+    }
     slot.frame?.remove();
     slot.frame = null;
     slot.doc = null;
@@ -437,17 +558,27 @@ export class ContinuousScroller extends HTMLElement {
     setImportant(doc.documentElement, {
       'box-sizing': 'border-box',
       padding: `0 ${gap}px`,
+      margin: '0',
+      border: '0',
+      position: 'static',
       'column-width': 'auto',
       height: 'auto',
+      'min-height': '0',
+      'max-height': 'none',
       width: 'auto',
-      overflow: 'hidden',
+      overflow: 'visible',
       'overflow-wrap': 'break-word',
     });
+    if (typeof CSS !== 'undefined' && CSS.supports?.('overflow-x', 'clip')) {
+      doc.documentElement.style.setProperty('overflow-x', 'clip', 'important');
+    }
     setImportant(doc.body, {
       'max-width': `${columnWidth}px`,
       margin: 'auto',
       height: 'auto',
       'min-height': '0',
+      'max-height': 'none',
+      overflow: 'visible',
     });
     for (const el of Array.from(doc.body.querySelectorAll('img, svg, video')) as HTMLElement[]) {
       const cs = doc.defaultView?.getComputedStyle(el);
@@ -460,19 +591,47 @@ export class ContinuousScroller extends HTMLElement {
     }
   }
 
+  #measureContentHeight(doc: Document): number {
+    const root = doc.documentElement;
+    const body = doc.body;
+    if (!root) return 0;
+    const rootRect = root.getBoundingClientRect();
+    let h = rootRect.height;
+    if (body) {
+      const bodyRect = body.getBoundingClientRect();
+      if (bodyRect.bottom - rootRect.top > h) h = bodyRect.bottom - rootRect.top;
+      try {
+        const range = doc.createRange();
+        range.selectNodeContents(body);
+        const r = range.getBoundingClientRect();
+        const cs = doc.defaultView?.getComputedStyle(body);
+        const mb = cs ? Math.max(0, parseFloat(cs.marginBottom) || 0) : 0;
+        if (r.height > 0 && r.bottom - rootRect.top + mb > h) {
+          h = r.bottom - rootRect.top + mb;
+        }
+      } catch {
+        // ignore detached range
+      }
+    }
+    return Math.ceil(h);
+  }
+
   #measure(slot: Slot): void {
     const doc = slot.doc;
     if (!doc?.documentElement || !slot.frame) return;
-    const h = Math.ceil(doc.documentElement.getBoundingClientRect().height);
+    const h = this.#measureContentHeight(doc);
     if (!h) return;
     const first = !slot.measured;
     slot.measured = h;
-    this.#preserve(() => {
-      slot.frame!.style.height = `${h}px`;
-      if (slot.overlayer) slot.overlayer.element.style.height = `${h}px`;
-      if (this.#setSlotHeight(slot, h + CHAPTER_GAP)) this.#recomputeTops(slot.pos + 1);
-      if (first) this.#learn(slot, h);
-    });
+    this.#preserve(
+      () => {
+        slot.frame!.style.height = `${h}px`;
+        if (slot.overlayer) slot.overlayer.element.style.height = `${h}px`;
+        if (this.#setSlotHeight(slot, h + CHAPTER_GAP)) this.#recomputeTops(slot.pos + 1);
+        if (first) this.#learn(slot, h);
+      },
+      first
+    );
     slot.overlayer?.redraw?.();
   }
 
@@ -554,67 +713,89 @@ export class ContinuousScroller extends HTMLElement {
         this.#unload(slot);
         return;
       }
-      const frame = document.createElement('iframe');
-      frame.setAttribute('sandbox', 'allow-same-origin allow-scripts');
-      frame.setAttribute('scrolling', 'no');
-      frame.setAttribute('part', 'filter');
-      frame.style.height = `${Math.max(120, slot.measured || slot.height - CHAPTER_GAP)}px`;
-      frame.style.visibility = 'hidden';
-      slot.el.prepend(frame);
-      slot.frame = frame;
-      await new Promise<void>((resolve) => {
-        frame.addEventListener('load', () => resolve(), { once: true });
-        frame.src = src;
-      });
-      if (token !== slot.token || this.#destroyed) return;
-      const doc = frame.contentDocument;
-      if (!doc) {
-        this.#unload(slot);
-        return;
-      }
-      slot.doc = doc;
-      if (doc.head) {
-        const before = doc.createElement('style');
-        doc.head.prepend(before);
-        const after = doc.createElement('style');
-        doc.head.append(after);
-        this.#styleMap.set(doc, [before, after]);
-      }
-      this.#writeStyles(doc);
-      // foliate's View sets lang/dir + link handling; the reader adds tap/selection + fonts
-      this.dispatchEvent(new CustomEvent('load', { detail: { doc, index: slot.index } }));
       try {
-        if (doc.body) doc.body.style.background = 'none';
-      } catch {
-        // ignore
-      }
-      this.#applyLayout(slot);
-      this.dispatchEvent(
-        new CustomEvent('create-overlayer', {
-          detail: {
-            doc,
-            index: slot.index,
-            attach: (overlayer: any) => {
-              slot.overlayer = overlayer;
-              slot.el.append(overlayer.element);
+        const frame = document.createElement('iframe');
+        frame.setAttribute('sandbox', 'allow-same-origin allow-scripts');
+        frame.setAttribute('scrolling', 'no');
+        frame.setAttribute('part', 'filter');
+        frame.style.height = `${Math.max(120, slot.measured || slot.height - CHAPTER_GAP)}px`;
+        frame.style.visibility = 'hidden';
+        slot.el.prepend(frame);
+        slot.frame = frame;
+        await new Promise<void>((resolve, reject) => {
+          const timer = window.setTimeout(() => reject(new Error('Chapter load timed out')), 10000);
+          frame.addEventListener(
+            'load',
+            () => {
+              window.clearTimeout(timer);
+              resolve();
             },
-          },
-        })
-      );
-      slot.state = 'ready';
-      slot.el.classList.remove('is-empty', 'is-loading');
-      frame.style.visibility = '';
-      this.#measure(slot);
-      const ro = new ResizeObserver(() => {
-        if (token === slot.token) this.#measure(slot);
-      });
-      ro.observe(doc.body || doc.documentElement);
-      slot.ro = ro;
-      doc.fonts?.ready?.then(() => {
-        if (token === slot.token) this.#measure(slot);
-      });
-      for (const img of Array.from(doc.images || [])) {
-        if (!img.complete) img.addEventListener('load', () => token === slot.token && this.#measure(slot), { once: true });
+            { once: true }
+          );
+          frame.addEventListener(
+            'error',
+            () => {
+              window.clearTimeout(timer);
+              reject(new Error('Chapter failed to load'));
+            },
+            { once: true }
+          );
+          frame.src = src;
+        });
+        if (token !== slot.token || this.#destroyed) return;
+        const doc = frame.contentDocument;
+        if (!doc) {
+          this.#unload(slot);
+          return;
+        }
+        slot.doc = doc;
+        doc.addEventListener('wheel', this.#onFrameWheel, { passive: true });
+        if (doc.head) {
+          const before = doc.createElement('style');
+          doc.head.prepend(before);
+          const after = doc.createElement('style');
+          doc.head.append(after);
+          this.#styleMap.set(doc, [before, after]);
+        }
+        this.#writeStyles(doc);
+        // foliate's View sets lang/dir + link handling; the reader adds tap/selection + fonts
+        this.dispatchEvent(new CustomEvent('load', { detail: { doc, index: slot.index } }));
+        try {
+          if (doc.body) doc.body.style.background = 'none';
+        } catch {
+          // ignore
+        }
+        this.#applyLayout(slot);
+        this.dispatchEvent(
+          new CustomEvent('create-overlayer', {
+            detail: {
+              doc,
+              index: slot.index,
+              attach: (overlayer: any) => {
+                slot.overlayer = overlayer;
+                slot.el.append(overlayer.element);
+              },
+            },
+          })
+        );
+        slot.state = 'ready';
+        slot.el.classList.remove('is-empty', 'is-loading');
+        frame.style.visibility = '';
+        this.#measure(slot);
+        const ro = new ResizeObserver(() => {
+          if (token === slot.token) this.#measure(slot);
+        });
+        ro.observe(doc.body || doc.documentElement);
+        slot.ro = ro;
+        doc.fonts?.ready?.then(() => {
+          if (token === slot.token) this.#measure(slot);
+        });
+        for (const img of Array.from(doc.images || [])) {
+          if (!img.complete) img.addEventListener('load', () => token === slot.token && this.#measure(slot), { once: true });
+        }
+      } catch (err) {
+        console.warn(err);
+        if (token === slot.token) this.#unload(slot);
       }
     })();
     return slot.loading;
@@ -669,7 +850,9 @@ export class ContinuousScroller extends HTMLElement {
     const slot = this.#slotAt(this.#readingLine());
     if (!slot) return;
     if (slot.state !== 'ready' || !slot.doc) {
-      void this.#load(slot).then(() => this.#emitRelocate(reason));
+      void this.#load(slot).then(() => {
+        if (!this.#destroyed && slot.state === 'ready' && slot.doc) this.#emitRelocate(reason);
+      });
       return;
     }
     const c = this.#container;
@@ -702,14 +885,21 @@ export class ContinuousScroller extends HTMLElement {
     this.#navigating += 1;
     try {
       await this.#load(slot);
-      if (!slot.doc) return;
+      if (this.#destroyed || !slot.doc) return;
       await Promise.race([slot.doc.fonts?.ready, new Promise((r) => setTimeout(r, 350))]);
+      if (this.#destroyed || !slot.doc) return;
       this.#measure(slot);
-      const target = typeof anchor === 'function' ? anchor(slot.doc) : anchor;
+      let target: any = null;
+      try {
+        target = typeof anchor === 'function' ? anchor(slot.doc) : anchor;
+      } catch {
+        target = null;
+      }
       this.#scrollToTarget(slot, target);
       this.#ensureWindow();
       // chapters above may load and resize now; #preserve keeps this spot steady
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      if (this.#destroyed) return;
       this.#scrollToTarget(slot, target);
     } finally {
       this.#navigating -= 1;
@@ -759,6 +949,10 @@ export class ContinuousScroller extends HTMLElement {
   }
 
   #scrollBy(dy: number): Promise<void> {
+    if (Math.abs(dy) < 200) {
+      this.#container.scrollBy({ top: dy, behavior: 'auto' });
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
       this.#container.scrollBy({ top: dy, behavior: 'smooth' });
       window.setTimeout(resolve, 320);
@@ -816,9 +1010,16 @@ export class ContinuousScroller extends HTMLElement {
     this.#destroyed = true;
     window.clearTimeout(this.#relocateTimer);
     window.clearTimeout(this.#learnTimer);
+    window.clearTimeout(this.#wheelCheckTimer);
     if (this.#raf) cancelAnimationFrame(this.#raf);
+    if (this.#relayoutRaf) cancelAnimationFrame(this.#relayoutRaf);
     this.#resizeObs.disconnect();
     this.#container.removeEventListener('scroll', this.#onScroll);
+    if (this.#transformTarget && this.#onTransformData) {
+      this.#transformTarget.removeEventListener('data', this.#onTransformData);
+      this.#transformTarget = null;
+      this.#onTransformData = null;
+    }
     for (const s of Array.from(this.#activeSlots)) this.#unload(s);
   }
 }
@@ -826,6 +1027,9 @@ export class ContinuousScroller extends HTMLElement {
 export function defineContinuousScroller(): void {
   if (!customElements.get(TAG)) customElements.define(TAG, ContinuousScroller);
 }
+
+let patchDepth = 0;
+let prevCreateElementDesc: PropertyDescriptor | undefined;
 
 /**
  * Open a book in a <foliate-view>, using the continuous scroller instead of foliate's paginator
@@ -839,17 +1043,26 @@ export async function openWithRenderer(view: any, book: any, continuous: boolean
   }
   defineContinuousScroller();
   const doc = document as Document & { createElement: Document['createElement'] };
-  const original = Document.prototype.createElement;
-  const patched = function (this: Document, tagName: string, options?: ElementCreationOptions) {
-    if (typeof tagName === 'string' && tagName.toLowerCase() === 'foliate-paginator') {
-      return original.call(this, TAG, options);
-    }
-    return original.call(this, tagName, options);
-  };
-  Object.defineProperty(doc, 'createElement', { value: patched, configurable: true, writable: true });
+  if (patchDepth === 0) {
+    prevCreateElementDesc = Object.getOwnPropertyDescriptor(doc, 'createElement');
+    const original = Document.prototype.createElement;
+    const patched = function (this: Document, tagName: string, options?: ElementCreationOptions) {
+      if (typeof tagName === 'string' && tagName.toLowerCase() === 'foliate-paginator') {
+        return original.call(this, TAG, options);
+      }
+      return original.call(this, tagName, options);
+    };
+    Object.defineProperty(doc, 'createElement', { value: patched, configurable: true, writable: true });
+  }
+  patchDepth += 1;
   try {
     await view.open(book);
   } finally {
-    delete (doc as unknown as Record<string, unknown>).createElement;
+    patchDepth -= 1;
+    if (patchDepth === 0) {
+      if (prevCreateElementDesc) Object.defineProperty(doc, 'createElement', prevCreateElementDesc);
+      else delete (doc as unknown as Record<string, unknown>).createElement;
+      prevCreateElementDesc = undefined;
+    }
   }
 }

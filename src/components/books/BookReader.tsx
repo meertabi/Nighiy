@@ -275,7 +275,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
     const t = resolveTheme(p, isAppDark());
     if (!view.isFixedLayout) {
       const m = MARGINS[Math.max(0, Math.min(3, p.margin))] || MARGINS[1];
-      r.setAttribute('flow', p.scroll ? 'scrolled' : 'paginated');
+      r.setAttribute('flow', continuousRef.current ? 'scrolled' : 'paginated');
       if (p.animated) r.setAttribute('animated', '');
       else r.removeAttribute('animated');
       r.setAttribute('gap', m.gap);
@@ -874,6 +874,7 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           doc.addEventListener('scroll', markScrolling, { capture: true, passive: true });
           doc.addEventListener('touchmove', markScrolling, { capture: true, passive: true });
           doc.addEventListener('keydown', onKey);
+          doc.addEventListener('wheel', markScrolling, { capture: true, passive: true });
           doc.addEventListener('wheel', onWheel, { passive: true });
           doc.addEventListener('selectionchange', () => checkSelection(doc));
           doc.addEventListener('pointerup', () => checkSelection(doc, 60));
@@ -951,30 +952,65 @@ export default function BookReader({ uid, book, coverUrl, originRect, onClose, s
           wire(view);
           applyPrefs();
           await view.init({ lastLocation, showTextStart: !lastLocation });
+          if (continuousRef.current && !view.renderer?.getContents?.()?.length) {
+            await view.renderer?.firstSection?.();
+          }
         };
         await mount(!isFxl && prefsRef.current.scroll, book.location || undefined);
         if (cancelled) return;
+        let remounting = false;
+        let desiredContinuous: boolean | null = null;
         remountRef.current = async (continuous: boolean) => {
-          const old = viewRef.current;
-          if (!old || cancelled || fixedRef.current || continuousRef.current === continuous) return;
-          const at = locRef.current?.cfi || book.location || undefined;
-          // let the old renderer finish the layout it started for the new settings, then swap
-          (old as HTMLElement).style.visibility = 'hidden';
-          await new Promise((r) => window.setTimeout(r, 60));
-          const oldDoc = old.renderer?.getContents?.()?.[0]?.doc as Document | undefined;
-          await Promise.race([oldDoc?.fonts?.ready, new Promise((r) => window.setTimeout(r, 500))]).catch(() => undefined);
-          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-          if (cancelled || viewRef.current !== old) return;
+          if (cancelled || fixedRef.current) return;
+          desiredContinuous = continuous;
+          if (remounting) return;
+          remounting = true;
           try {
-            old.close?.();
-            old.remove?.();
-          } catch {
-            // ignore
+            while (!cancelled && desiredContinuous !== null) {
+              const target = desiredContinuous;
+              desiredContinuous = null;
+              const old = viewRef.current;
+              if (!old || continuousRef.current === target) continue;
+              const at = locRef.current?.cfi || book.location || undefined;
+              (old as HTMLElement).style.visibility = 'hidden';
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              if (cancelled) break;
+              try {
+                old.close?.();
+                old.remove?.();
+              } catch {
+                // ignore
+              }
+              docIndexRef.current = new WeakMap();
+              selRangeRef.current = null;
+              setSel(null);
+              try {
+                await mount(target, at);
+              } catch (err) {
+                if (cancelled) break;
+                try {
+                  viewRef.current?.close?.();
+                  viewRef.current?.remove?.();
+                } catch {
+                  // ignore
+                }
+                if (at) {
+                  try {
+                    await mount(target, undefined);
+                  } catch (err2) {
+                    if (cancelled) break;
+                    setErrorMsg(err2 instanceof Error ? err2.message : 'Could not switch reading mode.');
+                    setPhase('error');
+                  }
+                } else {
+                  setErrorMsg(err instanceof Error ? err.message : 'Could not switch reading mode.');
+                  setPhase('error');
+                }
+              }
+            }
+          } finally {
+            remounting = false;
           }
-          docIndexRef.current = new WeakMap();
-          selRangeRef.current = null;
-          setSel(null);
-          await mount(continuous, at);
         };
         setToc((obj.toc as TocItem[]) || []);
         setPhase('ready');

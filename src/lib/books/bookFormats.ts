@@ -472,17 +472,22 @@ function sanitizeSections(book: any): any {
     const origUnload = typeof section.unload === 'function' ? section.unload.bind(section) : null;
     let cached: Promise<unknown> | null = null;
     let cleanUrl: string | null = null;
+    let gen = 0;
     section.load = () => {
       if (cached) return cached;
+      const myGen = ++gen;
       cached = (async () => {
         const src = await origLoad();
         if (typeof src !== 'string' || !src.startsWith('blob:')) return src;
         try {
           const blob = await (await fetch(src)).blob();
+          if (myGen !== gen) return src;
           if (!HTML_TYPES.test(blob.type)) return src;
           const cleaned = cleanMarkup(await blob.text(), blob.type);
-          cleanUrl = URL.createObjectURL(new Blob([cleaned], { type: blob.type }));
-          return cleanUrl;
+          if (myGen !== gen) return src;
+          const url = URL.createObjectURL(new Blob([cleaned], { type: blob.type }));
+          cleanUrl = url;
+          return url;
         } catch {
           return src;
         }
@@ -490,6 +495,7 @@ function sanitizeSections(book: any): any {
       return cached;
     };
     section.unload = () => {
+      gen += 1;
       if (cleanUrl) URL.revokeObjectURL(cleanUrl);
       cleanUrl = null;
       cached = null;
