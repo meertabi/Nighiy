@@ -1,11 +1,12 @@
 import { getAuthToken } from './api.ts';
 import { handleNativeBack } from './navigation.ts';
+import { nativeBridgeVersion, REQUIRED_BRIDGE_VERSION } from './nativeBridge.ts';
 
-export const MIN_BRIDGE_VERSION = 1;
+export const MIN_BRIDGE_VERSION = REQUIRED_BRIDGE_VERSION;
 
 export interface P2PNativeBridge {
-  /** Monotonic integer added post-2.3.0 to guard against web/APK version skew. */
-  bridgeVersion?: number;
+  /** Monotonic integer added in APK 2.3.1 (BRIDGE_VERSION = 2) to guard against version skew. */
+  bridgeVersion?: number | (() => number);
   isNativeApp?: () => string;
   getFcmToken?: () => string | null | undefined;
   getVersion?: () => string | null | undefined;
@@ -50,23 +51,18 @@ export interface P2PNativeBridge {
 const BRIDGE_WARN_SESSION_KEY = 'p2p:bridge-version-warned';
 
 export function getBridgeVersion(): number | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const v = window.P2PNative?.bridgeVersion;
-    return typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null;
-  } catch {
-    return null;
-  }
+  const v = nativeBridgeVersion();
+  return v > 0 ? v : null;
 }
 
 /**
  * Checks whether the installed Android APK bridge meets `minVersion`.
- * APK 2.3.0 predates `bridgeVersion`, so callers requiring a post-2.3.0 feature
- * should pass `requireExplicitVersion: true`.
+ * APK 2.3.0 predates `bridgeVersion` (reports 0 / missing), so callers requiring a
+ * post-2.3.0 feature can pass `requireExplicitVersion: true`.
  * Emits a one-time-per-session event (`p2p:bridge-outdated`) instead of spamming users.
  */
 export function checkBridgeVersion(
-  minVersion: number = MIN_BRIDGE_VERSION,
+  minVersion: number = REQUIRED_BRIDGE_VERSION,
   options: { requireExplicitVersion?: boolean; feature?: string } = {}
 ): boolean {
   if (typeof window === 'undefined' || !isNativeAndroid()) return true;
@@ -92,7 +88,7 @@ export function checkBridgeVersion(
         })
       );
       if (typeof window.P2PNative?.showToast === 'function') {
-        window.P2PNative.showToast('Update the app for this feature.');
+        window.P2PNative.showToast('Update the app to use this feature.');
       }
     }
   } catch {

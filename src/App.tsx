@@ -30,6 +30,7 @@ import {
   type NavigationSnapshot,
 } from './lib/navigation.ts';
 import { initNativeAndroidBridge } from './lib/nativeAndroid.ts';
+import { isNativeBridgeOutdated } from './lib/nativeBridge.ts';
 
 const ChatWorkspace = lazy(() =>
   import('./components/ChatWorkspace.tsx').then((m) => ({ default: m.ChatWorkspace }))
@@ -709,10 +710,66 @@ export default function App() {
               <CallOverlayMount />
               <BooksAutoSync />
               <OfflineWarmup />
+              <NativeBridgeNotice />
             </CallProvider>
           </AuthProvider>
         </ToastProvider>
       </LayoutInsetsProvider>
     </ThemeProvider>
+  );
+}
+
+const BRIDGE_NOTICE_DISMISSED_KEY = 'p2p:bridge-notice-dismissed';
+
+function NativeBridgeNotice() {
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    try {
+      if (sessionStorage.getItem(BRIDGE_NOTICE_DISMISSED_KEY) === '1') return;
+    } catch {
+      // Ignore storage errors
+    }
+    if (isNativeBridgeOutdated()) {
+      setVisible(true);
+    }
+    const onOutdated = () => {
+      try {
+        if (sessionStorage.getItem(BRIDGE_NOTICE_DISMISSED_KEY) === '1') return;
+      } catch {
+        // Ignore storage errors
+      }
+      setVisible(true);
+    };
+    window.addEventListener('p2p:bridge-outdated', onOutdated);
+    return () => window.removeEventListener('p2p:bridge-outdated', onOutdated);
+  }, []);
+
+  if (!visible) return null;
+
+  const dismiss = () => {
+    setVisible(false);
+    try {
+      sessionStorage.setItem(BRIDGE_NOTICE_DISMISSED_KEY, '1');
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  return (
+    <div
+      role="status"
+      className="fixed bottom-4 left-1/2 z-[9999] flex -translate-x-1/2 items-center gap-3 rounded-xl border border-amber-500/30 bg-neutral-900/95 px-4 py-2.5 text-sm text-white shadow-lg backdrop-blur-md"
+    >
+      <span>Update the app to use this feature.</span>
+      <button
+        type="button"
+        onClick={dismiss}
+        className="rounded-lg bg-white/10 px-2.5 py-1 text-xs font-medium text-white hover:bg-white/20"
+        aria-label="Dismiss update notice"
+      >
+        Dismiss
+      </button>
+    </div>
   );
 }

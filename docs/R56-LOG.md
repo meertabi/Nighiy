@@ -90,3 +90,5 @@
 - `npm run lint:report`: **Succeeded** (104 non-blocking unused-symbol baseline findings)
 - Deferred/APK-only items remain clearly documented above (`R56-04`, `R56-05`, `R56-11`, `R56-12`, and APK `bridgeVersion` injection).
 - On-device APK checklist (R56 §5) cannot be run in this web workspace and should be executed on a physical Android phone.
+- **Follow-up (`R56-APK-PATCH.md`):** Saved verbatim to `docs/R56-APK-PATCH.md`; implemented `src/lib/nativeBridge.ts` (`REQUIRED_BRIDGE_VERSION = 2`, `nativeBridgeVersion()`, `isNativeBridgeOutdated()`), aligned `src/lib/nativeAndroid.ts`, mounted `<NativeBridgeNotice />` in `src/App.tsx`, and updated `docs/ANDROID-BRIDGE.md` with the `Since` version table (`1` / `2`).
+
