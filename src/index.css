@@ -1516,104 +1516,295 @@ html.lg-on.dark .lg-lens-dock {
 }
 
 /* =====================================================================================================
-   Creator identity: gold name, "creator" chip and an animated avatar frame.
+   Creator identity: living gold name, "creator" chip, animated avatar frame.
 
-   Cost notes (Android WebView, mid-range phones):
-   - The name uses `background-clip: text` with an animated `background-position`. That repaints the
-     text box every frame, so the animation is opt-in (`--animate`): use it on the profile page, the
-     chat header and the chat list, never on a per-message sender label.
-   - The frame rotates a conic-gradient layer with `transform`, which stays on the compositor and
-     needs no `@property` support, so it also works on older WebViews.
+   Everything that runs continuously animates `transform`/`opacity` only, so the work stays on the
+   compositor and does not repaint on every frame. The single exception is the name shimmer, which
+   animates `background-position` on `background-clip: text`; that repaints the text box, so it is
+   opt-in (`--animate`) and stays off per-message sender labels in group chats.
    ===================================================================================================== */
 
-@keyframes p2p-creator-shine {
-  from { background-position: 200% 0; }
-  to { background-position: -200% 0; }
+/* ---------------------------------------------------------------- name */
+
+/* Liquid metallic gold, per the approved reference: the gradient lives on the name box and the
+   letters only translate, so the metal appears to flow through the glyphs as they drift. */
+
+@keyframes p2p-creator-float {
+  0%, 100% { transform: translateY(0); }
+  50%      { transform: translateY(-6px); }
+}
+
+/* Reduced motion keeps a drift, just a smaller one: the identity still reads as alive without the
+   faster travel that the setting is there to avoid. */
+@keyframes p2p-creator-float-soft {
+  0%, 100% { transform: translateY(0); }
+  50%      { transform: translateY(-2px); }
+}
+
+@keyframes p2p-creator-shimmer {
+  to { background-position: 200% center; }
 }
 
 .p2p-creator-name {
+  display: inline-flex;
+  align-items: center;
+  font-weight: 800;
+  letter-spacing: 0.18em;
   color: #b8860b;
-  font-weight: 600;
+  filter: drop-shadow(0 0 6px rgba(252, 246, 186, 0.26));
 }
 
 @supports ((-webkit-background-clip: text) or (background-clip: text)) {
   .p2p-creator-name {
     color: transparent;
     -webkit-text-fill-color: transparent;
-    /* Light surfaces need a deeper gold; the pale highlight only reads on dark backgrounds. */
+    /* Deeper metal for light surfaces; .dark swaps in the pale palette from the reference. */
     background-image: linear-gradient(
-      100deg,
-      #6b4f0a 0%,
-      #a8811d 18%,
-      #d4af37 36%,
-      #b8860b 58%,
-      #8a6a12 78%,
-      #6b4f0a 100%
+      90deg,
+      #7a5a10 0%,
+      #d4af37 25%,
+      #6b4f0a 50%,
+      #e8c86a 75%,
+      #8a6a12 100%
     );
-    background-size: 200% 100%;
-    background-position: 0% 0;
+    background-size: 200% auto;
     background-repeat: repeat;
     -webkit-background-clip: text;
     background-clip: text;
+    animation: p2p-creator-shimmer 6s linear infinite;
   }
 
   .dark .p2p-creator-name {
     background-image: linear-gradient(
-      100deg,
-      #8a6a12 0%,
-      #d4af37 18%,
-      #fdf3c0 34%,
-      #fffbe6 42%,
-      #f0cd68 56%,
-      #b8860b 74%,
-      #8a6a12 100%
+      90deg,
+      #bf953f 0%,
+      #fcf6ba 25%,
+      #b38728 50%,
+      #fbf5b7 75%,
+      #aa771c 100%
     );
   }
-
-  .p2p-creator-name--animate {
-    animation: p2p-creator-shine 4.2s linear infinite;
-  }
 }
 
-/* Avatar frame: a rotating conic gradient behind a padded, clipped wrapper. */
-.p2p-creator-frame {
-  position: relative;
-  isolation: isolate;
-  padding: 2.5px;
-  border-radius: 9999px;
-  overflow: hidden;
-  box-shadow: 0 0 0 1px rgba(212, 175, 55, 0.45), 0 0 12px rgba(212, 175, 55, 0.35);
+.p2p-creator-letter {
+  display: inline-block;
+  animation: p2p-creator-float 6.5s ease-in-out infinite;
+  animation-delay: calc(var(--p2p-i, 0) * 0.35s);
 }
 
-.p2p-creator-frame__spin {
-  position: absolute;
-  inset: -45%;
-  z-index: -1;
-  border-radius: 9999px;
-  /* One bright sweep against darker gold, so the rotation actually reads at 2-3px thickness. */
-  background: conic-gradient(
-    from 0deg,
-    #7a5c10 0deg,
-    #b8860b 50deg,
-    #fffbe6 80deg,
-    #f0cd68 105deg,
-    #8a6a12 150deg,
-    #5c4409 220deg,
-    #a8811d 290deg,
-    #f7e08a 325deg,
-    #7a5c10 360deg
-  );
-  will-change: transform;
-  animation: p2p-creator-spin 5s linear infinite;
+/* A gap is width, not a glyph. */
+.p2p-creator-letter--space {
+  animation: none;
 }
+
+/* Tight surfaces (chat rows, message bubbles): narrower tracking, and no drop-shadow filter,
+   which would re-render the whole name box on every frame of the letter drift. */
+.p2p-creator-name--compact {
+  letter-spacing: 0.06em;
+  font-weight: 700;
+  filter: none;
+}
+
+.p2p-creator-name--no-shine {
+  animation: none;
+}
+
+/* ---------------------------------------------------------------- avatar frame */
 
 @keyframes p2p-creator-spin {
   to { transform: rotate(360deg); }
 }
 
-/* The inner avatar must be opaque so the gradient only shows as a ring. */
-.p2p-creator-frame__inner {
+@keyframes p2p-creator-spin-reverse {
+  to { transform: rotate(-360deg); }
+}
+
+@keyframes p2p-creator-glow {
+  0%, 100% { opacity: 0.34; transform: scale(0.98); }
+  50%      { opacity: 0.8;  transform: scale(1.04); }
+}
+
+@keyframes p2p-creator-twinkle {
+  0%, 100% { opacity: 0.5; transform: scale(0.7); }
+  50%      { opacity: 1;   transform: scale(1.15); }
+}
+
+.p2p-creator-frame {
   position: relative;
+  isolation: isolate;
+  /* Scales with the avatar so a 22px chip and a 96px hero both get a sane band. */
+  --p2p-ring: clamp(1.5px, 3%, 3.5px);
+}
+
+.p2p-creator-frame__glow,
+.p2p-creator-frame__metal,
+.p2p-creator-frame__shimmer,
+.p2p-creator-frame__sweep,
+.p2p-creator-frame__orbit {
+  position: absolute;
+  display: block;
+  border-radius: 9999px;
+  pointer-events: none;
+  transform-origin: 50% 50%;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+}
+
+/* 0: pulsing halo. Shadow is painted once; only opacity/scale animate. */
+.p2p-creator-frame__glow {
+  inset: -2px;
+  z-index: 0;
+  opacity: 0.34;
+  box-shadow:
+    0 0 10px 1px rgba(255, 190, 90, 0.5),
+    0 0 22px 5px rgba(255, 150, 40, 0.25);
+  will-change: opacity, transform;
+  animation: p2p-creator-glow 2.9s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+/* 1: static anisotropic gold. This banding is what stops the ring reading as a flat border. */
+.p2p-creator-frame__metal {
+  inset: 0;
+  z-index: 1;
+  background-color: #c9a227;
+  background-image: linear-gradient(
+    150deg,
+    #fff3cf 0%, #e0b45c 22%, #8a611c 48%, #f4dda0 66%, #a8792a 84%, #6b4a12 100%
+  );
+  background-image: conic-gradient(
+    from 210deg,
+    #6b4a12 0deg,
+    #b8862f 26deg,
+    #f6dd9a 54deg,
+    #fff6d8 68deg,
+    #e8c266 92deg,
+    #9a6f22 128deg,
+    #5c3d0e 160deg,
+    #a8792a 196deg,
+    #f2d68f 226deg,
+    #fffaea 240deg,
+    #d9ae52 268deg,
+    #8a611c 306deg,
+    #6b4a12 360deg
+  );
+}
+
+/* 2: counter-rotating translucent sheen for a liquid feel. */
+.p2p-creator-frame__shimmer {
+  inset: 0;
+  z-index: 2;
+  opacity: 0.45;
+  background-image: conic-gradient(
+    from 120deg,
+    rgba(255, 196, 92, 0) 0deg,
+    rgba(255, 214, 130, 0.35) 46deg,
+    rgba(255, 255, 240, 0.5) 88deg,
+    rgba(214, 150, 52, 0.22) 132deg,
+    rgba(255, 196, 92, 0) 178deg,
+    rgba(255, 232, 170, 0.3) 224deg,
+    rgba(255, 255, 255, 0.42) 268deg,
+    rgba(198, 132, 40, 0.18) 312deg,
+    rgba(255, 196, 92, 0) 360deg
+  );
+  will-change: transform;
+  animation: p2p-creator-spin-reverse 6.3s linear infinite;
+}
+
+/* 3: the main specular sweep. */
+.p2p-creator-frame__sweep {
+  inset: 0;
+  z-index: 3;
+  background-image: conic-gradient(
+    from 0deg,
+    rgba(255, 255, 255, 0) 0deg,
+    rgba(255, 244, 214, 0) 40deg,
+    rgba(255, 248, 225, 0.55) 74deg,
+    rgba(255, 255, 255, 0.98) 92deg,
+    rgba(255, 246, 214, 0.6) 110deg,
+    rgba(255, 214, 120, 0.18) 140deg,
+    rgba(255, 255, 255, 0) 186deg,
+    rgba(255, 236, 180, 0) 250deg,
+    rgba(255, 240, 200, 0.28) 286deg,
+    rgba(255, 255, 255, 0) 320deg,
+    rgba(255, 255, 255, 0) 360deg
+  );
+  will-change: transform;
+  animation: p2p-creator-spin 3.8s linear infinite;
+}
+
+/* 4: a spark that rides the ring. Sits above the opaque avatar so the whole flare is visible on
+   the band instead of being half-buried by it. */
+.p2p-creator-frame__orbit {
+  inset: 0;
+  z-index: 6;
+  will-change: transform;
+  animation: p2p-creator-spin 4.7s linear infinite;
+}
+
+.p2p-creator-frame__spark {
+  position: absolute;
+  top: calc(var(--p2p-ring) / 2);
+  left: 50%;
+  width: 5px;
+  height: 5px;
+  margin: -2.5px 0 0 -2.5px;
+  border-radius: 9999px;
+  background: radial-gradient(
+    closest-side,
+    #ffffff 0%,
+    #fff6d5 40%,
+    rgba(255, 214, 130, 0.8) 65%,
+    rgba(255, 190, 90, 0) 100%
+  );
+  box-shadow: 0 0 6px 1px rgba(255, 226, 150, 0.9);
+  animation: p2p-creator-twinkle 1.5s ease-in-out infinite;
+}
+
+/* A short 4-point flare so the spark reads as a glint, not a dot. */
+.p2p-creator-frame__spark::before,
+.p2p-creator-frame__spark::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 13px;
+  height: 1.2px;
+  margin: -0.6px 0 0 -6.5px;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 247, 220, 0.95) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+}
+
+.p2p-creator-frame__spark::after {
+  transform: rotate(90deg);
+}
+
+/* 6: optional illustrated frame art. Square, transparent centre; it overhangs the avatar because
+   the decoration (characters, badges) sits outside the ring. */
+.p2p-creator-frame__art {
+  position: absolute;
+  /* The artwork's transparent centre is 60.4% of its width, so scaling it to 165.5% makes that
+     hole line up exactly with the avatar circle, centred by the -32.75% offset. */
+  top: -32.75%;
+  left: -32.75%;
+  /* Explicit size: an absolutely positioned replaced element with `width: auto` would take its
+     intrinsic pixel size and ignore the insets. */
+  width: 165.5%;
+  height: 165.5%;
+  z-index: 7;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* 5: the opaque avatar. It covers every layer except the ring band, so no clipping is needed. */
+.p2p-creator-frame__inner {
+  position: absolute;
+  inset: var(--p2p-ring);
+  z-index: 5;
   border-radius: 9999px;
   overflow: hidden;
   background: #ffffff;
@@ -1622,6 +1813,8 @@ html.lg-on.dark .lg-lens-dock {
 .dark .p2p-creator-frame__inner {
   background: #111b21;
 }
+
+/* ---------------------------------------------------------------- chip */
 
 .p2p-creator-chip {
   display: inline-flex;
@@ -1646,9 +1839,31 @@ html.lg-on.dark .lg-lens-dock {
   border-color: rgba(240, 205, 104, 0.5);
 }
 
+/* ---------------------------------------------------------------- reduced motion */
+
 @media (prefers-reduced-motion: reduce) {
-  .p2p-creator-name--animate,
-  .p2p-creator-frame__spin {
+  .p2p-creator-name {
     animation: none;
   }
+
+  .p2p-creator-letter {
+    animation: p2p-creator-float-soft 10s ease-in-out infinite;
+    animation-delay: calc(var(--p2p-i, 0) * 0.35s);
+  }
+
+  .p2p-creator-frame__glow,
+  .p2p-creator-frame__shimmer,
+  .p2p-creator-frame__sweep,
+  .p2p-creator-frame__orbit,
+  .p2p-creator-frame__spark {
+    animation: none;
+    will-change: auto;
+  }
+
+  /* Freeze into a deliberately lit still frame instead of a flat one. */
+  .p2p-creator-frame__glow { opacity: 0.55; transform: scale(1); }
+  .p2p-creator-frame__sweep { transform: rotate(-38deg); }
+  .p2p-creator-frame__shimmer { transform: rotate(24deg); opacity: 0.35; }
+  .p2p-creator-frame__orbit { transform: rotate(42deg); }
+  .p2p-creator-frame__spark { opacity: 0.95; transform: scale(1); }
 }

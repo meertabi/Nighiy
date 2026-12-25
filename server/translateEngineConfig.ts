@@ -70,6 +70,7 @@ export function getHonorificInstructions(targetLanguage: SupportedLanguage): str
       ].join('\n');
     case 'German':
     case 'French':
+    case 'Spanish':
     case 'English':
       return [
         'HONORIFICS PRESERVATION RULE (MANDATORY):',
@@ -118,12 +119,13 @@ export function getDefaultTranslationPrompt(tier: ConfigurableEngine | string): 
       '   Spanish, Arabic, etc.), work out from the context who is speaking and who is addressed, and make',
       '   the grammar agree. Female characters must never get masculine forms, and vice versa.',
       '5. Register: teenage dialogue is casual and spoken, not formal or literary. Polite forms only where',
-      '   the original is polite. Keep each character\'s speech style consistent: German du/Sie, French tu/vous, Urdu/Hindi tum/aap.',
+      '   the original is polite. Keep each character\'s speech style consistent: German du/Sie, French tu/vous, Spanish tú/usted, Urdu/Hindi tum/aap.',
       '6. Keep every number, name, URL, quote, and nuance faithfully. Always preserve line breaks (\\n or <br/>) between speakers, script/chat lines, verses, and list items — keep each "Speaker: dialogue" turn on its own line rather than merging speakers into one block. No translator notes or commentary.',
       '7. Language-specific style:',
       '   Urdu: modern Pakistani Urdu with everyday English words written in Urdu script (see URDU HOUSE STYLE), full stop "۔".',
       '   Hindi: everyday Devanagari Hindi, not overly Sanskritised.',
       '   German: „…“ quotation marks (the closing mark is “, never a plain "). French: « … » with correct spacing before ! ? : ;',
+      '   Spanish: neutral natural Spanish, opening ¿ and ¡ marks, consistent tú/usted and gender agreement.',
       '   English: published light-novel quality (Yen Press / Seven Seas level), honorifics kept.',
       '   {{targetLanguage}}: idiomatic, smooth prose.',
     ].join('\n');

@@ -55,6 +55,13 @@ const FRENCH_GUIDE = [
   '- Correct gender agreement for every character. « Guillemets » with a non-breaking space inside, and a space before ! ? : ; — tiret for dialogue changes where natural.',
 ].join('\n');
 
+const SPANISH_GUIDE = [
+  'SPANISH HOUSE STYLE (published light-novel quality, natural neutral Spanish):',
+  '- Natural, flowing Spanish prose, never word for word; neutral Spanish understood across Spain and Latin America; pretérito perfecto simple for past narration, natural spoken Spanish in dialogue; tú/usted per relationship, kept consistent.',
+  '- Faithful: nothing cut, condensed or added. Honorifics hyphenated on names (-san, -kun, -chan, -senpai, -sensei). Keep Japanese culture.',
+  '- Correct gender agreement for every character (el/la, -o/-a adjectives and participles). Always include opening ¿ and ¡ marks; «comillas angulares» or "comillas" consistently, and raya (—) for dialogue turns where natural.',
+].join('\n');
+
 const HINDI_GUIDE = [
   'HINDI HOUSE STYLE (published light-novel quality, modern everyday Hindi):',
   '- Natural spoken Hindustani in Devanagari, never Sanskrit-heavy or bookish. English words a young Indian reader would really say are written in Devanagari (स्टूडेंट, क्लास, एग्ज़ाम, टीचर, प्लान).',
@@ -86,6 +93,8 @@ export function getTargetStyleGuide(targetLanguage: SupportedLanguage | string):
       return GERMAN_GUIDE;
     case 'French':
       return FRENCH_GUIDE;
+    case 'Spanish':
+      return SPANISH_GUIDE;
     case 'Hindi':
       return HINDI_GUIDE;
     case 'Chinese':
@@ -123,6 +132,8 @@ export function getBookBrainTargetRules(targetLanguage: SupportedLanguage | stri
       return 'GERMAN RULES FOR THE BIBLE: give du/Sie per relationship for each character; honorifics kept (-san, -kun, -chan); natural German voice per character.';
     case 'French':
       return 'FRENCH RULES FOR THE BIBLE: give tu/vous per relationship for each character and gender agreement; honorifics kept (-san, -kun, -chan); natural French voice per character.';
+    case 'Spanish':
+      return 'SPANISH RULES FOR THE BIBLE: give tú/usted per relationship for each character and gender agreement; honorifics kept (-san, -kun, -chan); natural neutral Spanish voice per character.';
     default:
       return `${targetLanguage} RULES FOR THE BIBLE: consistent names in ${targetLanguage} script, honorifics policy, register/pronouns per relationship, gendered forms per character.`;
   }

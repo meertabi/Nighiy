@@ -18,3 +18,10 @@ export function isCreatorUser(
     .replace(/^@/, '');
   return CREATOR_USERNAMES.has(username);
 }
+
+/**
+ * Illustrated frame artwork drawn over the ring (PNG/WebP, square, transparent centre, the
+ * decoration bleeding past the edges). Point this at a file in `public/` to switch it on; `null`
+ * keeps the CSS gold ring only.
+ */
+export const CREATOR_FRAME_SRC: string | null = '/frames/creator.webp';

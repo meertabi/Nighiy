@@ -164,7 +164,9 @@ function ConversationRowInner({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
               {isCreator && !isSelf ? (
-                <CreatorName className="text-[15px] truncate">{displayName}</CreatorName>
+                <CreatorName compact className="text-[15px] truncate">
+                  {displayName}
+                </CreatorName>
               ) : (
                 <span className="font-semibold text-[15px] text-slate-900 dark:text-white truncate">
                   {isSelf ? 'Saved Messages' : displayName}

@@ -57,7 +57,8 @@ export type SupportedLanguage =
   | 'Japanese'
   | 'Chinese'
   | 'German'
-  | 'French';
+  | 'French'
+  | 'Spanish';
 
 /** Layout preview line in the chosen target language (it was always German before). */
 const LAYOUT_SAMPLE: Record<SupportedLanguage, string> = {
@@ -68,6 +69,7 @@ const LAYOUT_SAMPLE: Record<SupportedLanguage, string> = {
   Japanese: '港のそばでランタンが灯っていた。',
   Chinese: '灯笼在港口旁闪着光。',
   French: 'La lanterne brillait près du port.',
+  Spanish: 'La linterna brillaba junto al puerto.',
 };
 const LAYOUT_SOURCE_SAMPLE = 'The lantern glowed beside the harbor.';
 
@@ -79,6 +81,7 @@ const SUPPORTED_LANGUAGES: SupportedLanguage[] = [
   'Japanese',
   'Chinese',
   'French',
+  'Spanish',
 ];
 
 interface TranslateAccessState {

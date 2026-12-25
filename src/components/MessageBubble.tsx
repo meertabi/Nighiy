@@ -1807,7 +1807,7 @@ function MessageBubbleView({
           >
             {senderIsCreator ? (
               <>
-                <CreatorName animate={false} className="text-[12.5px] truncate">
+                <CreatorName animate={false} compact className="text-[12.5px] truncate">
                   {senderName}
                 </CreatorName>
                 <CreatorBadge />

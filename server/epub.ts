@@ -151,6 +151,7 @@ export const SUPPORTED_LANGUAGES = [
   'Chinese',
   'German',
   'French',
+  'Spanish',
 ] as const;
 
 export type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number];
@@ -214,6 +215,8 @@ export function getBcp47Code(lang: SupportedLanguage): string {
       return 'de';
     case 'French':
       return 'fr';
+    case 'Spanish':
+      return 'es';
     case 'English':
     default:
       return 'en';
@@ -397,11 +400,17 @@ export function detectLanguageFromTextAndMeta(opfLang: string, sampleText: strin
   if (metaLower.startsWith('zh')) return 'Chinese';
   if (metaLower.startsWith('de')) return 'German';
   if (metaLower.startsWith('fr')) return 'French';
+  if (metaLower.startsWith('es')) return 'Spanish';
 
   const lowerSample = ` ${sampleText.toLowerCase()} `;
   if (/[äöüß]/.test(lowerSample) || /\b(der|die|das|und|nicht|ein|eine|ich)\b/.test(lowerSample)) {
     const deHits = (lowerSample.match(/\b(der|die|das|und|nicht|ein|eine|ich|mit|ist)\b/g) || []).length;
     if (deHits >= 3) return 'German';
+  }
+  if (/[ñ¿¡]/.test(lowerSample) || /\b(el|la|los|las|que|por|para|con|una|pero|como)\b/.test(lowerSample)) {
+    const esHits = (lowerSample.match(/\b(el|la|los|las|del|que|por|para|con|una|pero|como|estoy|muy|no)\b/g) || []).length;
+    const hasSpanishPunct = /[ñ¿¡]/.test(lowerSample);
+    if (esHits >= 4 || (hasSpanishPunct && esHits >= 2)) return 'Spanish';
   }
   if (/[àâçéèêëîïôùûü]/.test(lowerSample) || /\b(le|la|les|des|est|une|dans|pour)\b/.test(lowerSample)) {
     const frHits = (lowerSample.match(/\b(le|la|les|des|est|une|dans|pour|avec|que)\b/g) || []).length;

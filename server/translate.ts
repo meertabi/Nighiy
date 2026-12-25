@@ -2064,6 +2064,8 @@ function mapTargetLanguageToDeepL(lang: SupportedLanguage): string {
       return 'ZH-HANS';
     case 'French':
       return 'FR';
+    case 'Spanish':
+      return 'ES';
     default:
       return 'DE';
   }
@@ -2085,6 +2087,8 @@ function mapSourceLanguageToDeepL(lang: string): string | undefined {
       return 'ZH';
     case 'French':
       return 'FR';
+    case 'Spanish':
+      return 'ES';
     default:
       return undefined;
   }

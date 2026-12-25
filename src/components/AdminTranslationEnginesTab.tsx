@@ -35,6 +35,7 @@ const TARGET_LANGUAGES = [
   'Japanese',
   'Chinese',
   'French',
+  'Spanish',
 ] as const;
 
 const SOURCE_LANGUAGES = [
@@ -43,6 +44,7 @@ const SOURCE_LANGUAGES = [
   'Chinese',
   'German',
   'French',
+  'Spanish',
   'Hindi',
   'Urdu',
 ] as const;

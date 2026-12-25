@@ -136,7 +136,7 @@ const SINDHI_SPECIFIC_RE = /[ٻڀٺٿٽڄڃڌڍڏڐڑڔڙڦڪڱڳ]/g;
 const PERSIAN_SPECIFIC_RE = /[گپچژ]/g;
 
 const LATIN_FUNCTION_WORDS: Record<string, Set<string>> = {
-  es: new Set(['hola', 'gracias', 'que', 'por', 'para', 'con', 'una', 'los', 'las', 'pero', 'como', 'estoy', 'esta', 'muy', 'buenas', 'buenos']),
+  es: new Set(['hola', 'gracias', 'que', 'qué', 'por', 'para', 'con', 'una', 'los', 'las', 'pero', 'como', 'cómo', 'estoy', 'esta', 'está', 'muy', 'buenas', 'buenos', 'el', 'quiero', 'tengo', 'bien', 'amigo', 'amiga', 'mucho', 'donde', 'dónde', 'cuando', 'cuándo', 'también', 'más', 'sí']),
   fr: new Set(['bonjour', 'merci', 'avec', 'pour', 'dans', 'une', 'des', 'les', 'pas', 'mais', 'nous', 'vous', 'suis', 'est', 'salut', 'tres', 'bien']),
   de: new Set(['hallo', 'danke', 'und', 'der', 'die', 'das', 'ich', 'ist', 'nicht', 'mit', 'auf', 'aber', 'wie', 'sehr', 'bitte', 'gute', 'guten']),
   tr: new Set(['merhaba', 'tesekkur', 'teşekkür', 'bir', 've', 'ama', 'degil', 'değil', 'nasil', 'nasıl', 'iyiyim', 'cok', 'çok', 'evet', 'hayir', 'hayır', 'ben', 'sen']),

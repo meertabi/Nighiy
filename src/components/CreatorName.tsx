@@ -4,20 +4,48 @@ import { Crown } from 'lucide-react';
 interface CreatorNameProps {
   children: React.ReactNode;
   /**
-   * Animate the gold shine. Animating a `background-clip: text` gradient repaints that text box
-   * every frame, so keep it on for the profile page, the chat header and the chat list, and off for
-   * per-message sender labels.
+   * Run the travelling shine. It animates `background-position` on the clipped name box, so keep it
+   * on one-off surfaces and off for per-message sender labels.
    */
   animate?: boolean;
+  /** Tighter tracking and no drop-shadow filter, for chat rows and message bubbles. */
+  compact?: boolean;
   className?: string;
 }
 
-export function CreatorName({ children, animate = true, className = '' }: CreatorNameProps) {
+export function CreatorName({
+  children,
+  animate = true,
+  compact = false,
+  className = '',
+}: CreatorNameProps) {
+  const classes = [
+    'p2p-creator-name',
+    animate ? '' : 'p2p-creator-name--no-shine',
+    compact ? 'p2p-creator-name--compact' : '',
+    className,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  if (typeof children !== 'string') {
+    return <span className={classes}>{children}</span>;
+  }
+
   return (
-    <span
-      className={`p2p-creator-name${animate ? ' p2p-creator-name--animate' : ''} ${className}`}
-    >
-      {children}
+    <span className={classes} aria-label={children}>
+      {Array.from(children).map((char, index) => (
+        <span
+          key={index}
+          aria-hidden="true"
+          className={
+            char === ' ' ? 'p2p-creator-letter p2p-creator-letter--space' : 'p2p-creator-letter'
+          }
+          style={{ '--p2p-i': index } as React.CSSProperties}
+        >
+          {char === ' ' ? '\u00a0' : char}
+        </span>
+      ))}
     </span>
   );
 }

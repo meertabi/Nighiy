@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { resolveCachedAvatarUrl } from '../lib/offlineStore.ts';
+import { CREATOR_FRAME_SRC } from '../lib/creator.ts';
 
 interface AvatarProps {
   src?: string | null;
@@ -9,6 +10,8 @@ interface AvatarProps {
   hideBorder?: boolean;
   /** Creator accounts get an animated gold ring. */
   creator?: boolean;
+  /** Overrides `CREATOR_FRAME_SRC` for a one-off illustrated frame. */
+  creatorFrameSrc?: string | null;
   className?: string;
 }
 
@@ -34,9 +37,15 @@ export function Avatar({
   isOnline,
   hideBorder = false,
   creator = false,
+  creatorFrameSrc,
   className = '',
 }: AvatarProps) {
   const [imgError, setImgError] = useState(false);
+  const [frameError, setFrameError] = useState(false);
+  const frameSrc = creator ? (creatorFrameSrc ?? CREATOR_FRAME_SRC) : null;
+  // The artwork overhangs the avatar by 33% a side, which would run into the text in a chat row.
+  // Small avatars keep the gold ring; the illustrated frame is for the roomier surfaces.
+  const frameArt = frameSrc && (creatorFrameSrc || size === 'lg' || size === 'xl') ? frameSrc : null;
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(src || null);
 
   useEffect(() => {
@@ -68,11 +77,31 @@ export function Avatar({
         creator ? 'p2p-creator-frame' : ''
       } ${className}`}
     >
-      {creator && <span className="p2p-creator-frame__spin" aria-hidden="true" />}
+      {creator && (
+        <>
+          <span className="p2p-creator-frame__glow" aria-hidden="true" />
+          <span className="p2p-creator-frame__metal" aria-hidden="true" />
+          <span className="p2p-creator-frame__shimmer" aria-hidden="true" />
+          <span className="p2p-creator-frame__sweep" aria-hidden="true" />
+          <span className="p2p-creator-frame__orbit" aria-hidden="true">
+            <span className="p2p-creator-frame__spark" />
+          </span>
+        </>
+      )}
+      {frameArt && !frameError && (
+        <img
+          src={frameArt}
+          alt=""
+          aria-hidden="true"
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => setFrameError(true)}
+          className="p2p-creator-frame__art"
+        />
+      )}
       <div
-        className={`w-full h-full rounded-full overflow-hidden flex items-center justify-center ${
-          creator ? 'p2p-creator-frame__inner' : ''
-        } ${
+        className={`${creator ? 'p2p-creator-frame__inner' : 'w-full h-full'} rounded-full overflow-hidden flex items-center justify-center ${
           hideBorder
             ? ''
             : 'ring-1 ring-inset ring-black/[0.08] dark:ring-white/[0.12]'
