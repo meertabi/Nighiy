@@ -51,7 +51,7 @@ interface EmojiPickerProps {
     onSendNoto: (cp: string) => void;
     onSendCustom: (blob: Blob) => void;
     onCreate: () => void;
-    onSendPack?: (packId: string, index: number, fmt: PackStickerFormat, emoji: string) => void;
+    onSendPack?: (packId: string, index: number, fmt: PackStickerFormat, emoji: string, uid?: string) => void;
   };
   /** R42: "sheet" = full-width bottom panel (phones, reactions); "popover" = floating card. */
   /** 'dock' (R49): Telegram-style panel that takes the keyboard's place under the composer on phones */

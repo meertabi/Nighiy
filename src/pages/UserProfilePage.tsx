@@ -181,7 +181,7 @@ export function UserProfilePage({
           <>
             {/* Hero Profile */}
             <div className="flex flex-col items-center text-center space-y-2.5 pt-2">
-              <div className="rounded-full shadow-md">
+              <div className={`rounded-full shadow-md ${profileIsCreator ? 'mt-6 mb-5' : ''}`}>
                 <Avatar
                   src={displayTarget.avatarUrl}
                   name={displayTarget.displayName}

@@ -64,19 +64,29 @@ function StickerCell({
 }
 
 function PackIcon({ pack }: { pack: ImportedPack }) {
-  const [thumb, setThumb] = useState<{ i: number; fmt: PackStickerFormat } | null>(
-    typeof pack.thumbI === 'number' ? { i: pack.thumbI, fmt: 'webp' } : null
-  );
+  const [thumb, setThumb] = useState<{ i: number; fmt: PackStickerFormat; u?: string } | null>(() => {
+    if (typeof pack.thumbI !== 'number') return null;
+    const cached = getCachedPackMeta(pack.id)?.stickers.find((s) => s.i === pack.thumbI);
+    const u = pack.thumbU || cached?.u;
+    return {
+      i: pack.thumbI,
+      fmt: pack.thumbFmt || cached?.fmt || 'webp',
+      ...(u ? { u } : {}),
+    };
+  });
   useEffect(() => {
-    if (thumb) return;
+    if (thumb?.u) return;
     let cancelled = false;
     void fetchPackMeta(pack.id).then((m) => {
-      if (!cancelled && m?.stickers[0]) setThumb({ i: m.stickers[0].i, fmt: m.stickers[0].fmt });
+      if (cancelled || !m?.stickers[0]) return;
+      const pick =
+        (typeof pack.thumbI === 'number' ? m.stickers.find((s) => s.i === pack.thumbI) : null) || m.stickers[0];
+      setThumb({ i: pick.i, fmt: pick.fmt, ...(pick.u ? { u: pick.u } : {}) });
     });
     return () => {
       cancelled = true;
     };
-  }, [pack.id, thumb]);
+  }, [pack.id, pack.thumbI, thumb?.u]);
   if (!thumb) {
     return (
       <span className="w-7 h-7 rounded-lg bg-[#00A884]/15 text-[#008069] dark:text-emerald-300 text-[11px] font-bold flex items-center justify-center">
@@ -84,7 +94,7 @@ function PackIcon({ pack }: { pack: ImportedPack }) {
       </span>
     );
   }
-  return <PackSticker packId={pack.id} index={thumb.i} fmt={thumb.fmt} size={28} variant="thumb" />;
+  return <PackSticker packId={pack.id} index={thumb.i} fmt={thumb.fmt} uid={thumb.u} size={28} variant="thumb" />;
 }
 
 export function StickerPanel({
@@ -101,7 +111,7 @@ export function StickerPanel({
   onSendCustom: (blob: Blob) => void;
   onCreate: () => void;
   /** Round 40: packs imported by asking Miko ("/add stickers <link>") or (R42) by tapping a sticker. */
-  onSendPack?: (packId: string, index: number, fmt: PackStickerFormat, emoji: string) => void;
+  onSendPack?: (packId: string, index: number, fmt: PackStickerFormat, emoji: string, uid?: string) => void;
 }) {
   const [mine, setMine] = useState<MySticker[]>([]);
   const [folder, setFolder] = useState<FolderId>(() => {
@@ -217,7 +227,7 @@ export function StickerPanel({
   const send = (r: StickerRef) => {
     pushRecentSticker(r, userId);
     if (r.k === 'noto') onSendNoto(r.cp);
-    else onSendPack?.(r.packId, r.i, r.fmt, r.emoji);
+    else onSendPack?.(r.packId, r.i, r.fmt, r.emoji, r.u);
   };
   const canSendRef = (r: StickerRef) => r.k === 'noto' || Boolean(onSendPack);
 
@@ -371,7 +381,19 @@ export function StickerPanel({
           </div>
         ) : importedId ? (
           meta ? (
-            refGrid(meta.stickers.map((st) => ({ k: 'pack', packId: meta.id, i: st.i, fmt: st.fmt, emoji: st.emoji }) as StickerRef))
+            refGrid(
+              meta.stickers.map(
+                (st) =>
+                  ({
+                    k: 'pack',
+                    packId: meta.id,
+                    i: st.i,
+                    fmt: st.fmt,
+                    emoji: st.emoji,
+                    ...(st.u ? { u: st.u } : {}),
+                  }) as StickerRef
+              )
+            )
           ) : (
             <p className="h-full flex items-center justify-center text-center text-[12px] text-slate-400 px-4">
               {metaState === 'error' ? 'This pack is not available right now. Try again later.' : 'Loading stickers…'}

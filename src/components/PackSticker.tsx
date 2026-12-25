@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { LottieSticker } from './LottieSticker.tsx';
 import { packFileUrl, type PackStickerFormat } from '../lib/stickers.ts';
 
@@ -19,6 +19,7 @@ export function PackSticker({
   emoji = '',
   variant = 'full',
   fallbackSrc,
+  uid,
 }: {
   packId: string;
   index: number;
@@ -27,8 +28,12 @@ export function PackSticker({
   emoji?: string;
   variant?: 'full' | 'thumb';
   fallbackSrc?: string | null;
+  uid?: string;
 }) {
   const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [packId, index, variant, uid]);
   const box: React.CSSProperties = { width: size, height: size };
   const label = emoji ? `${emoji} sticker` : 'Sticker';
 
@@ -69,7 +74,7 @@ export function PackSticker({
   if (variant === 'thumb') {
     return (
       <div className="relative" style={box} role="img" aria-label={label}>
-        {still(packFileUrl(packId, index, true), () => setFailed(true))}
+        {still(packFileUrl(packId, index, true, uid), () => setFailed(true))}
       </div>
     );
   }
@@ -77,9 +82,9 @@ export function PackSticker({
   if (fmt === 'tgs') {
     return (
       <LottieSticker
-        tgsUrl={packFileUrl(packId, index)}
+        tgsUrl={packFileUrl(packId, index, false, uid)}
         size={size}
-        fallback={still(fallbackSrc || packFileUrl(packId, index, true))}
+        fallback={still(fallbackSrc || packFileUrl(packId, index, true, uid))}
       />
     );
   }
@@ -88,15 +93,22 @@ export function PackSticker({
     // R43: animated getstickerpack sticker (512 px GIF, 1-4 MB). The light still (the encrypted copy
     // that came with the message, or the server's first-frame PNG) shows at once; the animation
     // fades in over it as soon as it has loaded, so there is never an empty box or a half-drawn GIF.
-    return <GifPackSticker src={packFileUrl(packId, index)} box={box} label={label} still={still(fallbackSrc || packFileUrl(packId, index, true), () => setFailed(true))} />;
+    return (
+      <GifPackSticker
+        src={packFileUrl(packId, index, false, uid)}
+        box={box}
+        label={label}
+        still={still(fallbackSrc || packFileUrl(packId, index, true, uid), () => setFailed(true))}
+      />
+    );
   }
 
   if (fmt === 'webm') {
     return (
       <div className="relative" style={box} role="img" aria-label={label}>
         <video
-          src={packFileUrl(packId, index)}
-          poster={fallbackSrc || packFileUrl(packId, index, true)}
+          src={packFileUrl(packId, index, false, uid)}
+          poster={fallbackSrc || packFileUrl(packId, index, true, uid)}
           autoPlay
           muted
           loop
@@ -121,7 +133,7 @@ export function PackSticker({
   if (fmt === 'webp') {
     return (
       <div className="relative" style={box} role="img" aria-label={label}>
-        {still(packFileUrl(packId, index, true), () => setFailed(true))}
+        {still(packFileUrl(packId, index, true, uid), () => setFailed(true))}
       </div>
     );
   }
@@ -130,10 +142,10 @@ export function PackSticker({
   // sticker panel on the sender's side, a few KB for the receiver); the sharp original fades in over it.
   return (
     <GifPackSticker
-      src={packFileUrl(packId, index)}
+      src={packFileUrl(packId, index, false, uid)}
       box={box}
       label={label}
-      still={still(packFileUrl(packId, index, true), () => setFailed(true))}
+      still={still(packFileUrl(packId, index, true, uid), () => setFailed(true))}
     />
   );
 }
@@ -153,6 +165,9 @@ function GifPackSticker({
   lowPriority?: boolean;
 }) {
   const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    setLoaded(false);
+  }, [src]);
   return (
     <div className="relative" style={box} role="img" aria-label={label}>
       {!loaded && still}

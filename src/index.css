@@ -1790,10 +1790,12 @@ html.lg-on.dark .lg-lens-dock {
      hole line up exactly with the avatar circle, centred by the -32.75% offset. */
   top: -32.75%;
   left: -32.75%;
-  /* Explicit size: an absolutely positioned replaced element with `width: auto` would take its
-     intrinsic pixel size and ignore the insets. */
+  /* Override Tailwind preflight (`img { max-width: 100%; height: auto; }`) which otherwise clamps
+     the frame width to 100% while keeping left: -32.75%, shifting it off-center to the left. */
   width: 165.5%;
   height: 165.5%;
+  max-width: none;
+  max-height: none;
   z-index: 7;
   object-fit: contain;
   pointer-events: none;

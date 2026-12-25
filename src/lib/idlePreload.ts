@@ -106,14 +106,14 @@ function stickerThumbUrls(owner: string): Promise<string[]> {
       }
     };
     const refs: StickerRef[] = [...listRecentStickers(owner), ...listFavStickers(owner)];
-    for (const r of refs) if (r.k === 'pack') push(packFileUrl(r.packId, r.i, true));
+    for (const r of refs) if (r.k === 'pack') push(packFileUrl(r.packId, r.i, true, r.u));
     const packs = listImportedPacks(owner);
     // pack icons first (the folder strip), then the first rows of every pack
-    for (const p of packs) if (typeof p.thumbI === 'number') push(packFileUrl(p.id, p.thumbI, true));
+    for (const p of packs) if (typeof p.thumbI === 'number' && p.thumbU) push(packFileUrl(p.id, p.thumbI, true, p.thumbU));
     for (const p of packs) {
       const meta = await fetchPackMeta(p.id); // device copy, or one server call that is then stored
       if (!meta) continue;
-      for (const st of meta.stickers.slice(0, THUMBS_PER_PACK)) push(packFileUrl(meta.id, st.i, true));
+      for (const st of meta.stickers.slice(0, THUMBS_PER_PACK)) push(packFileUrl(meta.id, st.i, true, st.u));
       await whenIdle(1500);
     }
     return urls.slice(0, MAX_THUMBS_PER_RUN);

@@ -23,7 +23,8 @@ import { isKnownNotoSticker, notoCpToChar, notoLottieCdnUrl } from './stickerCat
 const TAG_START = '\u2060\u2063\u2060';
 const TAG_END = '\u2060';
 const DIGITS = ['\u200B', '\u2061', '\u2062', '\u2064'];
-const TAG_RE = /\u2060\u2063\u2060([\u200B\u2061\u2062\u2064]{4,256})\u2060\s*$/;
+const TAG_RE = /\u2060\u2063\u2060([\u200B\u2061\u2062\u2064]{4,768})\u2060\s*$/;
+const STICKER_UID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 function encodeId(id: string): string {
   let out = '';
@@ -61,6 +62,8 @@ export type ParsedSticker =
       index: number;
       fmt: PackStickerFormat;
       char: string;
+      /** Immutable sticker identity (Telegram file_unique_id or getstickerpack sticker_N number). */
+      uid?: string;
     };
 
 const PACK_ID_RE = /^(tg\.[A-Za-z0-9_]{1,64}|gsp\.[a-z0-9][a-z0-9-]{0,99})$/;
@@ -77,9 +80,19 @@ function safePackEmoji(e: string | null | undefined): string {
   return PACK_EMOJI_RE.test(v) ? v : '⭐';
 }
 
-/** Message text for an imported-pack sticker: emoji + invisible "pk:<pack>:<index>:<fmt>" tag. */
-export function buildPackStickerText(packId: string, index: number, fmt: PackStickerFormat, emoji: string): string {
-  return `${safePackEmoji(emoji)}${TAG_START}${encodeId(`pk:${packId}:${index}:${FMT_CODE[fmt]}`)}${TAG_END}`;
+/** Message text for an imported-pack sticker: emoji + invisible "pk:<pack>:<index>:<fmt>[:<uid>]" tag. */
+export function buildPackStickerText(
+  packId: string,
+  index: number,
+  fmt: PackStickerFormat,
+  emoji: string,
+  uid?: string
+): string {
+  const cleanUid = typeof uid === 'string' && STICKER_UID_RE.test(uid) ? uid : '';
+  const payload = cleanUid
+    ? `pk:${packId}:${index}:${FMT_CODE[fmt]}:${cleanUid}`
+    : `pk:${packId}:${index}:${FMT_CODE[fmt]}`;
+  return `${safePackEmoji(emoji)}${TAG_START}${encodeId(payload)}${TAG_END}`;
 }
 
 /** Message text for a built-in sticker: "😂" + invisible id tag. */
@@ -89,15 +102,22 @@ export function buildNotoStickerText(cp: string): string {
 
 /** Returns the sticker carried by a (decrypted) message text, or null for normal text. */
 export function parseStickerText(text: string | null | undefined): ParsedSticker | null {
-  if (typeof text !== 'string' || text.length > 400 || text.indexOf(TAG_START) < 0) return null;
+  if (typeof text !== 'string' || text.length > 900 || text.indexOf(TAG_START) < 0) return null;
   const m = TAG_RE.exec(text);
   if (!m) return null;
   const id = decodeId(m[1]);
   const before = text.slice(0, m.index).replace(/^\u2063\u2064{1,9}\u2063/, '');
   if (id.startsWith('pk:')) {
-    const pm = /^pk:([A-Za-z0-9_.-]{4,110}):(\d{1,3}):([wptvg])$/.exec(id);
+    const pm = /^pk:([A-Za-z0-9_.-]{4,110}):(\d{1,3}):([wptvg])(?::([A-Za-z0-9_-]{1,64}))?$/.exec(id);
     if (!pm || !isValidPackId(pm[1]) || !PACK_EMOJI_RE.test(before)) return null;
-    return { kind: 'pack', packId: pm[1], index: Number(pm[2]), fmt: CODE_FMT[pm[3]], char: before };
+    return {
+      kind: 'pack',
+      packId: pm[1],
+      index: Number(pm[2]),
+      fmt: CODE_FMT[pm[3]],
+      char: before,
+      ...(pm[4] ? { uid: pm[4] } : {}),
+    };
   }
   if (!id.startsWith('noto:')) return null;
   const cp = id.slice(5);
@@ -310,6 +330,8 @@ export interface ImportedPack {
   addedAt: number;
   /** R42: index of the sticker used as the pack's icon in the sticker panel. */
   thumbI?: number;
+  thumbFmt?: PackStickerFormat;
+  thumbU?: string;
 }
 
 export interface PackMetaPublic {
@@ -317,7 +339,7 @@ export interface PackMetaPublic {
   title: string;
   source: 'telegram' | 'getstickerpack';
   count: number;
-  stickers: { i: number; fmt: PackStickerFormat; emoji: string }[];
+  stickers: { i: number; fmt: PackStickerFormat; emoji: string; u?: string }[];
 }
 
 const PACKS_KEY = (owner: string) => `p2p_sticker_packs_v1:${owner}`;
@@ -385,7 +407,7 @@ const META_STORE_PREFIX = 'p2p_sticker_meta_v1:';
 const META_REFRESH_MS = 24 * 60 * 60 * 1000;
 const metaSavedAt = new Map<string, number>();
 
-type StoredMeta = { at: number; m: [string, string, string, number, [number, PackStickerFormat, string][]] };
+type StoredMeta = { at: number; m: [string, string, string, number, [number, PackStickerFormat, string, string?][]] };
 
 function readStoredMeta(id: string): PackMetaPublic | null {
   try {
@@ -400,7 +422,12 @@ function readStoredMeta(id: string): PackMetaPublic | null {
       title: String(title),
       source: source === 'telegram' ? 'telegram' : 'getstickerpack',
       count: Number(count) || list.length,
-      stickers: list.map(([i, fmt, emoji]) => ({ i, fmt, emoji })),
+      stickers: list.map(([i, fmt, emoji, u]) => ({
+        i,
+        fmt,
+        emoji,
+        ...(typeof u === 'string' && STICKER_UID_RE.test(u) ? { u } : {}),
+      })),
     };
   } catch {
     return null;
@@ -410,7 +437,13 @@ function readStoredMeta(id: string): PackMetaPublic | null {
 function writeStoredMeta(meta: PackMetaPublic): void {
   const st: StoredMeta = {
     at: Date.now(),
-    m: [meta.id, meta.title, meta.source, meta.count, meta.stickers.map((x) => [x.i, x.fmt, x.emoji])],
+    m: [
+      meta.id,
+      meta.title,
+      meta.source,
+      meta.count,
+      meta.stickers.map((x) => (x.u ? [x.i, x.fmt, x.emoji, x.u] : [x.i, x.fmt, x.emoji])),
+    ],
   };
   const body = JSON.stringify(st);
   metaSavedAt.set(meta.id, st.at);
@@ -488,6 +521,8 @@ export function fetchPackMeta(id: string): Promise<PackMetaPublic | null> {
   if (!isValidPackId(id)) return Promise.resolve(null);
   const local = getCachedPackMeta(id);
   if (local) {
+    const missingUid = local.stickers.length > 0 && local.stickers.some((s) => !s.u);
+    if (missingUid) return fetchPackMetaFromServer(id).then((fresh) => fresh || local);
     if (Date.now() - (metaSavedAt.get(id) || 0) > META_REFRESH_MS) void fetchPackMetaFromServer(id);
     return Promise.resolve(local);
   }
@@ -499,14 +534,25 @@ export async function addImportedPack(id: string, owner: string = currentSticker
   if (!owner || !isValidPackId(id)) return null;
   const meta = await fetchPackMeta(id);
   if (!meta) return null;
+  const first = meta.stickers[0];
   const list = listImportedPacks(owner).filter((p) => p.id !== id);
-  list.unshift({ id, title: meta.title, count: meta.count, addedAt: Date.now(), thumbI: meta.stickers[0]?.i ?? 0 });
+  list.unshift({
+    id,
+    title: meta.title,
+    count: meta.count,
+    addedAt: Date.now(),
+    thumbI: first?.i ?? 0,
+    ...(first?.fmt ? { thumbFmt: first.fmt } : {}),
+    ...(first?.u ? { thumbU: first.u } : {}),
+  });
   savePacks(owner, list);
   return meta;
 }
 
-export function packFileUrl(id: string, index: number, thumb = false): string {
-  return `/api/stickers/pack/${encodeURIComponent(id)}/${index}${thumb ? 't' : ''}`;
+export function packFileUrl(id: string, index: number, thumb = false, uid?: string): string {
+  const cleanUid = typeof uid === 'string' && STICKER_UID_RE.test(uid) ? uid : '';
+  const qs = cleanUid ? `?u=${encodeURIComponent(cleanUid)}` : '';
+  return `/api/stickers/pack/${encodeURIComponent(id)}/${index}${thumb ? 't' : ''}${qs}`;
 }
 
 /** Miko's "pkadd:/pkdel:" tag inside a message text (anywhere at the end of normal text). */
@@ -624,15 +670,21 @@ export function loadTgsText(url: string): Promise<string | null> {
 /** Pack reference carried inside an (encrypted) sticker upload's details. */
 export function parseStickerPackRef(
   ref: unknown
-): { packId: string; index: number; fmt: PackStickerFormat } | null {
-  if (typeof ref !== 'string' || ref.length > 130) return null;
-  const m = /^([A-Za-z0-9_.-]{4,110}):(\d{1,3}):(webp|png|tgs|webm|gif)$/.exec(ref);
+): { packId: string; index: number; fmt: PackStickerFormat; uid?: string } | null {
+  if (typeof ref !== 'string' || ref.length > 200) return null;
+  const m = /^([A-Za-z0-9_.-]{4,110}):(\d{1,3}):(webp|png|tgs|webm|gif)(?::([A-Za-z0-9_-]{1,64}))?$/.exec(ref);
   if (!m || !isValidPackId(m[1])) return null;
-  return { packId: m[1], index: Number(m[2]), fmt: m[3] as PackStickerFormat };
+  return {
+    packId: m[1],
+    index: Number(m[2]),
+    fmt: m[3] as PackStickerFormat,
+    ...(m[4] ? { uid: m[4] } : {}),
+  };
 }
 
-export function packStickerRef(packId: string, index: number, fmt: PackStickerFormat): string {
-  return `${packId}:${index}:${fmt}`;
+export function packStickerRef(packId: string, index: number, fmt: PackStickerFormat, uid?: string): string {
+  const cleanUid = typeof uid === 'string' && STICKER_UID_RE.test(uid) ? uid : '';
+  return cleanUid ? `${packId}:${index}:${fmt}:${cleanUid}` : `${packId}:${index}:${fmt}`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -641,7 +693,7 @@ export function packStickerRef(packId: string, index: number, fmt: PackStickerFo
 // ---------------------------------------------------------------------------------------------
 export type StickerRef =
   | { k: 'noto'; cp: string }
-  | { k: 'pack'; packId: string; i: number; fmt: PackStickerFormat; emoji: string };
+  | { k: 'pack'; packId: string; i: number; fmt: PackStickerFormat; emoji: string; u?: string };
 
 export const STICKER_FAVS_CHANGED_EVENT = 'p2p-sticker-favs-changed';
 const FAVS_KEY = (owner: string) => `p2p_sticker_favs_v1:${owner}`;
@@ -651,7 +703,8 @@ const MAX_RECENT_STICKERS = 24;
 const FMTS: PackStickerFormat[] = ['webp', 'png', 'tgs', 'webm', 'gif'];
 
 export function stickerRefKey(r: StickerRef): string {
-  return r.k === 'noto' ? `n:${r.cp}` : `p:${r.packId}:${r.i}`;
+  if (r.k === 'noto') return `n:${r.cp}`;
+  return r.u ? `p:${r.packId}:u:${r.u}` : `p:${r.packId}:${r.i}`;
 }
 
 function cleanRef(x: unknown): StickerRef | null {
@@ -666,7 +719,15 @@ function cleanRef(x: unknown): StickerRef | null {
     (o.i as number) < 1000 &&
     FMTS.includes(o.fmt as PackStickerFormat)
   ) {
-    return { k: 'pack', packId: o.packId, i: o.i as number, fmt: o.fmt as PackStickerFormat, emoji: safePackEmoji(o.emoji as string) };
+    const u = typeof o.u === 'string' && STICKER_UID_RE.test(o.u) ? o.u : undefined;
+    return {
+      k: 'pack',
+      packId: o.packId,
+      i: o.i as number,
+      fmt: o.fmt as PackStickerFormat,
+      emoji: safePackEmoji(o.emoji as string),
+      ...(u ? { u } : {}),
+    };
   }
   return null;
 }

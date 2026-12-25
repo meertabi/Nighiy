@@ -51,7 +51,7 @@ export function StickerPackSheetHost({
 }: {
   userId: string;
   onSendNoto?: (cp: string) => void;
-  onSendPack?: (packId: string, index: number, fmt: PackStickerFormat, emoji: string) => void;
+  onSendPack?: (packId: string, index: number, fmt: PackStickerFormat, emoji: string, uid?: string) => void;
 }) {
   const [target, setTarget] = useState<OpenStickerPackDetail | null>(null);
   const [meta, setMeta] = useState<PackMetaPublic | null>(null);
@@ -117,7 +117,14 @@ export function StickerPackSheetHost({
   const refs: StickerRef[] = noto
     ? noto.items.map((cp) => ({ k: 'noto', cp }))
     : meta
-      ? meta.stickers.map((st) => ({ k: 'pack', packId: meta.id, i: st.i, fmt: st.fmt, emoji: st.emoji }))
+      ? meta.stickers.map((st) => ({
+          k: 'pack',
+          packId: meta.id,
+          i: st.i,
+          fmt: st.fmt,
+          emoji: st.emoji,
+          ...(st.u ? { u: st.u } : {}),
+        }))
       : [];
   const title = noto ? noto.title : meta?.title || (state === 'error' ? 'Sticker pack' : 'Loading…');
   const count = refs.length;
@@ -125,7 +132,7 @@ export function StickerPackSheetHost({
   const send = (r: StickerRef) => {
     pushRecentSticker(r, userId);
     if (r.k === 'noto') onSendNoto?.(r.cp);
-    else onSendPack?.(r.packId, r.i, r.fmt, r.emoji);
+    else onSendPack?.(r.packId, r.i, r.fmt, r.emoji, r.u);
     close();
   };
   const canSend = (r: StickerRef) => (r.k === 'noto' ? Boolean(onSendNoto) : Boolean(onSendPack));

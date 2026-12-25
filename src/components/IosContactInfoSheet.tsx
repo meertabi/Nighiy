@@ -200,7 +200,7 @@ export function IosContactInfoSheet({
                 <button
                   type="button"
                   onClick={() => effectivePeer?.avatarUrl && setPhotoOpen(true)}
-                  className="rounded-full shadow-md active:scale-95 transition-transform focus:outline-none"
+                  className={`rounded-full shadow-md active:scale-95 transition-transform focus:outline-none ${peerIsCreator ? 'mt-6 mb-5' : ''}`}
                   aria-label="View contact photo"
                 >
                   <Avatar

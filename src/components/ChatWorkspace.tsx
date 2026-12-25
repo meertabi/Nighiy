@@ -4402,10 +4402,17 @@ export function ChatWorkspace({
   // still preview first, then the animation) - nothing is downloaded, re-encoded or uploaded on send.
   // (R40-R44 fetched the sticker, encrypted it and uploaded it before it could be delivered: 2-15 s on a
   // mobile network.) Own stickers (made in the app, not from a pack) still go as an encrypted upload.
-  const handleSendPackSticker = async (packId: string, index: number, fmt: PackStickerFormat, emoji: string) => {
+  const handleSendPackSticker = async (
+    packId: string,
+    index: number,
+    fmt: PackStickerFormat,
+    emoji: string,
+    uid?: string
+  ) => {
     // R47: tell the server to load this sticker NOW, so it is already in memory when the receiver's app
     // asks for it (fire-and-forget, never delays the send).
-    void apiRequest(`/stickers/pack/${encodeURIComponent(packId)}/${index}/warm`, {
+    const warmQs = uid ? `?u=${encodeURIComponent(uid)}` : '';
+    void apiRequest(`/stickers/pack/${encodeURIComponent(packId)}/${index}/warm${warmQs}`, {
       method: 'POST',
       priority: 'low',
     } as RequestInit).catch(() => {});
@@ -4416,7 +4423,7 @@ export function ChatWorkspace({
     setEmojiOpen(false);
     await sendEncryptedTextPayload(
       prep.convId,
-      buildPackStickerText(packId, index, fmt, emoji),
+      buildPackStickerText(packId, index, fmt, emoji, uid),
       prep.peerPubKey,
       crypto.randomUUID(),
       replyId
@@ -8521,8 +8528,8 @@ export function ChatWorkspace({
                               onSendNoto: (cp) => void handleSendNotoSticker(cp),
                               onSendCustom: (blob) => void handleSendCustomSticker(blob),
                               onCreate: () => setStickerMakerOpen(true),
-                              onSendPack: (packId, index, fmt, emoji) =>
-                                void handleSendPackSticker(packId, index, fmt, emoji),
+                              onSendPack: (packId, index, fmt, emoji, uid) =>
+                                void handleSendPackSticker(packId, index, fmt, emoji, uid),
                             }
                           : undefined
                       }
@@ -8539,7 +8546,9 @@ export function ChatWorkspace({
                   <StickerPackSheetHost
                     userId={user.id}
                     onSendNoto={(cp) => void handleSendNotoSticker(cp)}
-                    onSendPack={(packId, index, fmt, emoji) => void handleSendPackSticker(packId, index, fmt, emoji)}
+                    onSendPack={(packId, index, fmt, emoji, uid) =>
+                      void handleSendPackSticker(packId, index, fmt, emoji, uid)
+                    }
                   />
                 )}
 
@@ -8947,8 +8956,8 @@ export function ChatWorkspace({
                             onSendNoto: (cp) => void handleSendNotoSticker(cp),
                             onSendCustom: (blob) => void handleSendCustomSticker(blob),
                             onCreate: () => setStickerMakerOpen(true),
-                            onSendPack: (packId, index, fmt, emoji) =>
-                              void handleSendPackSticker(packId, index, fmt, emoji),
+                            onSendPack: (packId, index, fmt, emoji, uid) =>
+                              void handleSendPackSticker(packId, index, fmt, emoji, uid),
                           }
                         : undefined
                     }

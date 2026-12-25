@@ -7,7 +7,7 @@ import express from 'express';
 import multer from 'multer';
 import { AVATARS_DIR, UPLOADS_DIR, db } from './db.ts';
 import { isKnownNotoSticker, notoLottieCdnUrl } from '../src/lib/stickerCatalog.ts';
-import { getPackStickerFile, isValidPackId, resolvePack, StickerPackError, toPublicMeta, warmPackSticker } from './stickerPacks.ts';
+import { getPackStickerFile, isValidPackId, resolvePack, sanitizeStickerUid, StickerPackError, toPublicMeta, warmPackSticker } from './stickerPacks.ts';
 import { VALID_LANGUAGE_CODES } from '../shared/languages.ts';
 
 // Round 39: in-memory cache for the built-in sticker animations (allow-listed ids only)
@@ -814,7 +814,8 @@ export function createApiRouter(): express.Router {
   router.post('/stickers/pack/:packId/:file/warm', requireAuth, rateLimit('sticker_pack_warm', 120, 60 * 1000), (req, res) => {
     const id = String(req.params.packId || '');
     const m = /^(\d{1,3})$/.exec(String(req.params.file || ''));
-    if (isValidPackId(id) && m) warmPackSticker(id, Number(m[1]));
+    const uid = sanitizeStickerUid(req.query.u);
+    if (isValidPackId(id) && m) warmPackSticker(id, Number(m[1]), uid);
     res.status(204).end();
   });
   router.get('/stickers/pack/:packId/:file', rateLimit('sticker_pack_file', 900, 60 * 1000), async (req, res) => {
@@ -825,11 +826,15 @@ export function createApiRouter(): express.Router {
       return;
     }
     try {
-      const out = await getPackStickerFile(id, Number(m[1]), m[2] === 't');
+      const uid = sanitizeStickerUid(req.query.u);
+      const out = await getPackStickerFile(id, Number(m[1]), m[2] === 't', uid);
       res.setHeader('Content-Type', out.type);
-      // R45: a pack sticker file never changes (pack id + number), so browsers / WebViews / CDNs may keep
-      // it for a year without asking again - stickers sent by reference then show instantly.
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      // Only URLs pinned with the sticker's immutable identity (?u=) are safe to cache as immutable;
+      // index-only legacy URLs revalidate periodically in case a pack changes upstream.
+      res.setHeader(
+        'Cache-Control',
+        uid ? 'public, max-age=31536000, immutable' : 'public, max-age=3600, must-revalidate'
+      );
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
       res.send(out.buf);

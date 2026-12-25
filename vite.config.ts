@@ -387,7 +387,7 @@ export default defineConfig(() => {
               urlPattern: ({ url }) => /^\/api\/stickers\/pack\/[^/]+\/\d{1,3}t$/.test(url.pathname),
               handler: 'CacheFirst',
               options: {
-                cacheName: 'p2p-sticker-thumbs-v1',
+                cacheName: 'p2p-sticker-thumbs-v2',
                 expiration: { maxEntries: 6000, maxAgeSeconds: 60 * 60 * 24 * 365, purgeOnQuotaError: true },
                 cacheableResponse: { statuses: [200] },
               },
@@ -397,7 +397,7 @@ export default defineConfig(() => {
               urlPattern: ({ url }) => /^\/api\/stickers\/pack\/[^/]+\/\d{1,3}$/.test(url.pathname),
               handler: 'CacheFirst',
               options: {
-                cacheName: 'p2p-sticker-files-v1',
+                cacheName: 'p2p-sticker-files-v2',
                 // animated GIF stickers can be 1-4 MB each: keep the most recent ones only
                 expiration: { maxEntries: 150, maxAgeSeconds: 60 * 60 * 24 * 90, purgeOnQuotaError: true },
                 cacheableResponse: { statuses: [200] },

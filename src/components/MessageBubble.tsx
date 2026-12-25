@@ -1929,6 +1929,7 @@ function MessageBubbleView({
                   index={refSticker.index}
                   fmt={refSticker.fmt}
                   emoji={refSticker.char}
+                  uid={refSticker.uid}
                   size={152}
                 />
                 <div className={`absolute bottom-0 ${isMine ? 'right-0' : 'left-0'} pointer-events-none`}>{renderFooter(true)}</div>
@@ -1957,6 +1958,7 @@ function MessageBubbleView({
                     packId={customPackRef.packId}
                     index={customPackRef.index}
                     fmt={customPackRef.fmt}
+                    uid={customPackRef.uid}
                     size={152}
                     fallbackSrc={previewUrl}
                   />

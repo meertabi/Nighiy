@@ -99,7 +99,7 @@ export function IosYouTab({
                   <button
                     type="button"
                     onClick={() => onSetInProfileEditView(true)}
-                    className="mb-2 max-w-[230px] px-3.5 py-1.5 rounded-2xl ios-glass-pill text-xs font-medium text-slate-700 dark:text-zinc-200 truncate shadow-sm active:scale-97 transition-transform"
+                    className={`${selfIsCreator ? 'mb-9' : 'mb-2'} max-w-[230px] px-3.5 py-1.5 rounded-2xl ios-glass-pill text-xs font-medium text-slate-700 dark:text-zinc-200 truncate shadow-sm active:scale-97 transition-transform`}
                     title={bio}
                   >
                     {bio}
@@ -109,7 +109,7 @@ export function IosYouTab({
                   type="button"
                   onClick={() => onSetInProfileEditView(true)}
                   aria-label="Edit profile"
-                  className="rounded-full shadow-md active:scale-95 transition-transform focus:outline-none"
+                  className={`rounded-full shadow-md active:scale-95 transition-transform focus:outline-none ${selfIsCreator ? 'mb-5' : ''}`}
                 >
                   <Avatar
                     src={user?.avatarUrl}

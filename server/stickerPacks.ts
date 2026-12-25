@@ -23,6 +23,8 @@ export type StickerFormat = 'webp' | 'png' | 'tgs' | 'webm' | 'gif';
 export interface PackSticker {
   fmt: StickerFormat;
   emoji: string;
+  /** Immutable per-sticker identity (Telegram file_unique_id or getstickerpack sticker_N number). */
+  uid?: string;
   /** Telegram file ids (server side only, never sent to clients) */
   tgFile?: string;
   tgThumb?: string;
@@ -42,7 +44,7 @@ export interface PublicPackMeta {
   title: string;
   source: PackMeta['source'];
   count: number;
-  stickers: { i: number; fmt: StickerFormat; emoji: string }[];
+  stickers: { i: number; fmt: StickerFormat; emoji: string; u?: string }[];
 }
 
 export class StickerPackError extends Error {
@@ -65,9 +67,17 @@ const GIF_MAX_BYTES = 8 * 1024 * 1024;
 const TG_PATH_TTL_MS = 50 * 60 * 1000;
 
 const PACK_ID_RE = /^(tg\.[A-Za-z0-9_]{1,64}|gsp\.[a-z0-9][a-z0-9-]{0,99})$/;
+const STICKER_UID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const FORCE_REFRESH_COOLDOWN_MS = 30_000;
 
 export function isValidPackId(id: unknown): id is string {
   return typeof id === 'string' && PACK_ID_RE.test(id);
+}
+
+export function sanitizeStickerUid(uid: unknown): string | undefined {
+  if (typeof uid !== 'string') return undefined;
+  const trimmed = uid.trim();
+  return STICKER_UID_RE.test(trimmed) ? trimmed : undefined;
 }
 
 /** Finds a supported sticker pack link inside free text. Returns the pack id or null. */
@@ -125,6 +135,7 @@ async function resolveTelegram(name: string, id: string): Promise<PackMeta> {
           title?: string;
           stickers?: {
             file_id: string;
+            file_unique_id?: string;
             emoji?: string;
             is_animated?: boolean;
             is_video?: boolean;
@@ -140,6 +151,7 @@ async function resolveTelegram(name: string, id: string): Promise<PackMeta> {
   const stickers: PackSticker[] = (json.result.stickers || []).slice(0, MAX_STICKERS).map((s) => ({
     fmt: s.is_animated ? 'tgs' : s.is_video ? 'webm' : 'webp',
     emoji: String(s.emoji || '').slice(0, 8) || '⭐',
+    uid: sanitizeStickerUid(s.file_unique_id),
     tgFile: s.file_id,
     tgThumb: (s.thumbnail || s.thumb)?.file_id,
   }));
@@ -224,7 +236,8 @@ async function probeGetStickerPack(slug: string, id: string): Promise<PackMeta> 
     source: 'getstickerpack',
     stickers: Array.from({ length: count }, (_v, k) => {
       const e = exts[k] || ext;
-      return { fmt: e as StickerFormat, emoji: '⭐', url: gspImageUrl(slug, k + 1, e) };
+      const num = k + 1;
+      return { fmt: e as StickerFormat, emoji: '⭐', uid: String(num), url: gspImageUrl(slug, num, e) };
     }),
   };
 }
@@ -244,16 +257,18 @@ async function resolveGetStickerPack(slug: string, id: string): Promise<PackMeta
   const esc = slug.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
   const re = new RegExp(
     `https://s3\\.getstickerpack\\.com/storage/uploads/sticker-pack/${esc}/sticker_(\\d{1,3})\\.(png|webp|gif)`,
-    'g'
+    'gi'
   );
   const seen = new Map<number, PackSticker>();
   for (const m of html.matchAll(re)) {
     const n = Number(m[1]);
     if (seen.has(n)) continue;
+    const ext = m[2].toLowerCase() as GspExt;
     seen.set(n, {
-      fmt: m[2] === 'webp' ? 'webp' : m[2] === 'gif' ? 'gif' : 'png',
+      fmt: ext,
       emoji: '⭐',
-      url: `https://s3.getstickerpack.com/storage/uploads/sticker-pack/${slug}/sticker_${n}.${m[2]}`,
+      uid: String(n),
+      url: `https://s3.getstickerpack.com/storage/uploads/sticker-pack/${slug}/sticker_${n}.${ext}`,
     });
   }
   const stickers = [...seen.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]).slice(0, MAX_STICKERS);
@@ -269,10 +284,11 @@ async function resolveGetStickerPack(slug: string, id: string): Promise<PackMeta
   };
 }
 
-export async function resolvePack(id: string): Promise<PackMeta> {
+export async function resolvePack(id: string, forceRefresh = false): Promise<PackMeta> {
   if (!isValidPackId(id)) throw new StickerPackError('Invalid sticker pack.', 400);
   const hit = metaCache.get(id);
-  if (hit && Date.now() - hit.at < META_TTL_MS) {
+  const age = hit ? Date.now() - hit.at : Infinity;
+  if (hit && age < (forceRefresh ? FORCE_REFRESH_COOLDOWN_MS : META_TTL_MS)) {
     metaCache.delete(id);
     metaCache.set(id, hit); // LRU touch
     return hit.meta;
@@ -299,7 +315,12 @@ export function toPublicMeta(meta: PackMeta): PublicPackMeta {
     title: meta.title,
     source: meta.source,
     count: meta.stickers.length,
-    stickers: meta.stickers.map((s, i) => ({ i, fmt: s.fmt, emoji: s.emoji })),
+    stickers: meta.stickers.map((s, i) => ({
+      i,
+      fmt: s.fmt,
+      emoji: s.emoji,
+      ...(s.uid ? { u: s.uid } : {}),
+    })),
   };
 }
 
@@ -409,7 +430,7 @@ async function readLimitedProgressive(res: Response, max: number, onProgress: (s
 
 async function fetchGspOriginal(
   id: string,
-  index: number,
+  stickerNumber: number,
   knownUrl?: string,
   knownFmt?: StickerFormat,
   onProgress?: (sofar: Buffer) => boolean
@@ -420,7 +441,9 @@ async function fetchGspOriginal(
     tries.push({ url: knownUrl, fmt: (knownFmt === 'gif' || knownFmt === 'webp' ? knownFmt : 'png') as GspExt });
   } else {
     const first = gspExtByPack.get(id) || 'png';
-    for (const ext of [first, ...GSP_EXTS.filter((e) => e !== first)]) tries.push({ url: gspImageUrl(slug, index + 1, ext), fmt: ext });
+    for (const ext of [first, ...GSP_EXTS.filter((e) => e !== first)]) {
+      tries.push({ url: gspImageUrl(slug, stickerNumber, ext), fmt: ext });
+    }
   }
   for (const t of tries) {
     let res: Response;
@@ -459,13 +482,22 @@ async function fetchGspOriginal(
  *   animation are served from memory;
  * - static PNG stickers get a real ~192 px still (was the full 512 px original, 100-500 KB).
  */
-export async function getPackStickerFile(id: string, index: number, thumb: boolean): Promise<StickerFile> {
+export async function getPackStickerFile(
+  id: string,
+  index: number,
+  thumb: boolean,
+  expectedUid?: string
+): Promise<StickerFile> {
   if (!isValidPackId(id)) throw new StickerPackError('Invalid sticker pack.', 400);
   if (!Number.isInteger(index) || index < 0 || index >= MAX_STICKERS) {
     throw new StickerPackError('Sticker not found.', 404);
   }
+  const uid = sanitizeStickerUid(expectedUid);
   const isTg = id.startsWith('tg.');
-  const key = `${id}/${index}${thumb ? 't' : ''}`;
+  const baseKey = uid ? `${id}/u:${uid}` : `${id}/${index}`;
+  const fullKey = baseKey;
+  const thumbKey = `${baseKey}t`;
+  const key = thumb ? thumbKey : fullKey;
   const hit = fileCache.get(key);
   if (hit) {
     fileCache.delete(key);
@@ -475,23 +507,42 @@ export async function getPackStickerFile(id: string, index: number, thumb: boole
   const running = fileInflight.get(key);
   if (running) return running;
 
-  // Telegram packs need the file ids (one getStickerSet call); getstickerpack packs don't.
+  const isNumericGspUid = !isTg && Boolean(uid && /^\d{1,3}$/.test(uid));
   const cachedMeta = metaCache.get(id);
   if (cachedMeta && Date.now() - cachedMeta.at >= META_TTL_MS) void resolvePack(id).catch(() => {});
-  const meta = cachedMeta?.meta || (isTg ? await resolvePack(id) : null);
-  if (!cachedMeta && !isTg) void resolvePack(id).catch(() => {}); // fill the metadata for later, in the background
-  if (meta && index >= meta.stickers.length && (isTg || Date.now() - (cachedMeta?.at || 0) < META_TTL_MS)) {
-    throw new StickerPackError('Sticker not found.', 404);
+
+  // Only allow skipping metadata lookup for getstickerpack when we already have the exact immutable
+  // upstream sticker file number (?u=<N>). For index-only requests (or any Telegram pack), resolve
+  // metadata first so skipped sticker numbers / 0-based packs / reordered packs never serve the wrong sticker.
+  let meta: PackMeta | null = cachedMeta?.meta || (isNumericGspUid ? null : await resolvePack(id));
+  if (!cachedMeta && isNumericGspUid) void resolvePack(id).catch(() => {});
+
+  let sticker: PackSticker | undefined;
+  if (uid) {
+    sticker = meta?.stickers.find((x) => x.uid === uid);
+    if (!sticker && meta && isTg) {
+      const fresh = await resolvePack(id, true);
+      meta = fresh;
+      sticker = fresh.stickers.find((x) => x.uid === uid);
+    }
+    if (!sticker && isTg) {
+      throw new StickerPackError('Sticker not found.', 404);
+    }
+    if (!sticker && meta && !isNumericGspUid) {
+      throw new StickerPackError('Sticker not found.', 404);
+    }
+  } else {
+    if (!meta || index >= meta.stickers.length) {
+      throw new StickerPackError('Sticker not found.', 404);
+    }
+    sticker = meta.stickers[index];
   }
 
-  const fullKey = `${id}/${index}`;
-  const thumbKey = `${id}/${index}t`;
-
   if (isTg) {
+    const target = sticker!;
     const job = (async (): Promise<StickerFile> => {
-      const s = meta!.stickers[index];
-      if (thumb && s.fmt !== 'webp' && s.tgThumb) {
-        const buf = await tgDownload(s.tgThumb);
+      if (thumb && target.fmt !== 'webp' && target.tgThumb) {
+        const buf = await tgDownload(target.tgThumb);
         // Telegram thumbnails are webp or jpeg
         const isWebp = buf.toString('ascii', 0, 4) === 'RIFF';
         const isJpeg = buf[0] === 0xff && buf[1] === 0xd8;
@@ -500,11 +551,11 @@ export async function getPackStickerFile(id: string, index: number, thumb: boole
         cacheFile(thumbKey, out);
         return out;
       }
-      const buf = await tgDownload(String(s.tgFile));
-      if (!sniffOk(buf, s.fmt)) throw new StickerPackError('Sticker file is not valid.', 502);
-      const out = { buf, type: MIME[s.fmt] };
+      const buf = await tgDownload(String(target.tgFile));
+      if (!sniffOk(buf, target.fmt)) throw new StickerPackError('Sticker file is not valid.', 502);
+      const out = { buf, type: MIME[target.fmt] };
       cacheFile(fullKey, out);
-      if (s.fmt === 'webp') cacheFile(thumbKey, out); // a webp sticker is its own preview
+      if (target.fmt === 'webp') cacheFile(thumbKey, out); // a webp sticker is its own preview
       return out;
     })().finally(() => fileInflight.delete(key));
     fileInflight.set(key, job);
@@ -514,14 +565,14 @@ export async function getPackStickerFile(id: string, index: number, thumb: boole
   // getstickerpack: ONE upstream download fills both the original and the still. For an animated GIF
   // (1.5-6 MB) the still is cut from the FIRST frame as soon as that frame has arrived (usually within
   // the first 5-10 % of the file), so the receiver's sticker paints long before the whole GIF is here.
+  const gspStickerNumber = isNumericGspUid ? Number(uid) : sticker?.uid ? Number(sticker.uid) : index + 1;
   let stillReady: StickerFile | null = null;
   let resolveEarly: (v: StickerFile) => void = () => {};
   const early = new Promise<StickerFile>((r) => {
     resolveEarly = r;
   });
   const both = (async (): Promise<{ full: StickerFile; still: StickerFile }> => {
-    const s = meta?.stickers[index];
-    const buf = await fetchGspOriginal(id, index, s?.url, s?.fmt, (sofar) => {
+    const buf = await fetchGspOriginal(id, gspStickerNumber, sticker?.url, sticker?.fmt, (sofar) => {
       if (stillReady) return true;
       if (!isGif(sofar)) return true;
       try {
@@ -585,10 +636,11 @@ export async function getPackStickerFile(id: string, index: number, thumb: boole
 }
 
 /** R47: start loading a sticker on the server (sender taps it -> the receiver's request hits memory). */
-export function warmPackSticker(id: string, index: number): void {
+export function warmPackSticker(id: string, index: number, expectedUid?: string): void {
   if (!isValidPackId(id) || !Number.isInteger(index) || index < 0 || index >= MAX_STICKERS) return;
-  void getPackStickerFile(id, index, true).catch(() => {});
-  if (id.startsWith('tg.')) void getPackStickerFile(id, index, false).catch(() => {});
+  const uid = sanitizeStickerUid(expectedUid);
+  void getPackStickerFile(id, index, true, uid).catch(() => {});
+  if (id.startsWith('tg.')) void getPackStickerFile(id, index, false, uid).catch(() => {});
 }
 
 // ---------------------------------------------------------------------------------------------

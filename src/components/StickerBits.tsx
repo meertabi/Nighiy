@@ -22,7 +22,15 @@ import {
 export function StickerRefView({ sref, size, still = true }: { sref: StickerRef; size: number; still?: boolean }) {
   if (sref.k === 'noto') return <LottieSticker cp={sref.cp} size={size} mode={still ? 'hover' : 'loop'} />;
   return (
-    <PackSticker packId={sref.packId} index={sref.i} fmt={sref.fmt} emoji={sref.emoji} size={size} variant={still ? 'thumb' : 'full'} />
+    <PackSticker
+      packId={sref.packId}
+      index={sref.i}
+      fmt={sref.fmt}
+      emoji={sref.emoji}
+      uid={sref.u}
+      size={size}
+      variant={still ? 'thumb' : 'full'}
+    />
   );
 }
 
