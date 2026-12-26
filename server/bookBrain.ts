@@ -53,6 +53,23 @@ export interface BrainContext {
 }
 
 export const BOOK_BRAIN_VERSION = 1;
+export const BOOK_BRAIN_REVIEW_MILESTONES = [20, 40, 60, 80] as const;
+export const BOOK_BRAIN_TOTAL_RUNS = 1 + BOOK_BRAIN_REVIEW_MILESTONES.length; // 0% initial + 20/40/60/80% reviews = 5 runs
+
+export interface BrainReviewPair {
+  id: string;
+  source: string;
+  translated: string;
+}
+
+export interface BrainReviewResult {
+  context: BrainContext;
+  fixes: { id: string; text: string }[];
+  updatedChars: number;
+  updatedTerms: number;
+  fixedCount: number;
+  styleUpdated: boolean;
+}
 
 interface SegmentLike {
   plainText: string;
@@ -393,58 +410,80 @@ function str(v: unknown, max = 200): string {
   return typeof v === 'string' ? clip(v, max) : '';
 }
 
+function parseCharacterRow(row: unknown): BrainCharacter | null {
+  let name = '';
+  let aliases: string[] = [];
+  let tn = '';
+  let g: BrainGender = 'u';
+  let role = '';
+  let voice = '';
+  let addressing = '';
+  if (Array.isArray(row)) {
+    name = str(row[0], 60);
+    aliases = str(row[1], 160).split('|').map((a) => a.trim()).filter(Boolean).slice(0, 6);
+    tn = str(row[2], 60);
+    const gs = str(row[3], 4).toLowerCase();
+    g = gs.startsWith('f') ? 'f' : gs.startsWith('m') ? 'm' : 'u';
+    role = str(row[4], 80);
+    voice = str(row[5], 200);
+    addressing = str(row[6], 160);
+  } else if (row && typeof row === 'object') {
+    const o = row as Record<string, unknown>;
+    name = str(o.name, 60);
+    tn = str(o.translatedName, 60);
+    role = str(o.role, 80);
+    voice = str(o.voice || o.speechStyle, 200);
+    addressing = str(o.addressing, 160);
+    aliases = Array.isArray(o.aliases) ? o.aliases.map((a) => str(a, 60)).filter(Boolean).slice(0, 6) : [];
+    const gs = str(o.gender, 8).toLowerCase();
+    g = gs.startsWith('f') ? 'f' : gs.startsWith('m') ? 'm' : 'u';
+  }
+  if (!name) return null;
+  return {
+    name,
+    translatedName: tn || name,
+    gender: g,
+    aliases,
+    role,
+    voice,
+    addressing,
+    speechStyle: [g === 'f' ? 'female' : g === 'm' ? 'male' : '', voice].filter(Boolean).join('; '),
+  };
+}
+
+function parseGlossaryRow(row: unknown): BrainGlossaryEntry | null {
+  const r = Array.isArray(row)
+    ? row
+    : row && typeof row === 'object'
+      ? [
+          (row as Record<string, unknown>).source,
+          (row as Record<string, unknown>).target,
+          (row as Record<string, unknown>).note,
+        ]
+      : [];
+  const source = str(r[0], 80);
+  const target = str(r[1], 80);
+  if (!source || !target) return null;
+  return { source, target, note: str(r[2], 60) };
+}
+
 /** Turns the model's reply into the book context, adding mention counts from the local scan. */
 export function parseBookBrainResponse(raw: string, fallbackTitle: string, chapters: ChapterLike[]): BrainContext {
   const j = parseLooseJson(raw) as Record<string, unknown>;
   const chars: BrainCharacter[] = [];
   const seen = new Set<string>();
   for (const row of Array.isArray(j.chars) ? j.chars : []) {
-    let name = '';
-    let aliases: string[] = [];
-    let tn = '';
-    let g: BrainGender = 'u';
-    let role = '';
-    let voice = '';
-    let addressing = '';
-    if (Array.isArray(row)) {
-      name = str(row[0], 60);
-      aliases = str(row[1], 160).split('|').map((a) => a.trim()).filter(Boolean).slice(0, 6);
-      tn = str(row[2], 60);
-      const gs = str(row[3], 4).toLowerCase();
-      g = gs.startsWith('f') ? 'f' : gs.startsWith('m') ? 'm' : 'u';
-      role = str(row[4], 80);
-      voice = str(row[5], 200);
-      addressing = str(row[6], 160);
-    } else if (row && typeof row === 'object') {
-      const o = row as Record<string, unknown>;
-      name = str(o.name, 60);
-      tn = str(o.translatedName, 60);
-      role = str(o.role, 80);
-      voice = str(o.voice || o.speechStyle, 200);
-      const gs = str(o.gender, 8).toLowerCase();
-      g = gs.startsWith('f') ? 'f' : gs.startsWith('m') ? 'm' : 'u';
-    }
-    if (!name || seen.has(name.toLowerCase())) continue;
-    seen.add(name.toLowerCase());
-    chars.push({
-      name,
-      translatedName: tn || name,
-      gender: g,
-      aliases,
-      role,
-      voice,
-      addressing,
-      speechStyle: [g === 'f' ? 'female' : g === 'm' ? 'male' : '', voice].filter(Boolean).join('; '),
-    });
+    const parsed = parseCharacterRow(row);
+    if (!parsed || seen.has(parsed.name.toLowerCase())) continue;
+    seen.add(parsed.name.toLowerCase());
+    chars.push(parsed);
     if (chars.length >= 45) break;
   }
   const glossary: BrainGlossaryEntry[] = [];
   for (const row of Array.isArray(j.terms) ? j.terms : []) {
-    const r = Array.isArray(row) ? row : row && typeof row === 'object' ? [(row as Record<string, unknown>).source, (row as Record<string, unknown>).target, (row as Record<string, unknown>).note] : [];
-    const source = str(r[0], 80);
-    const target = str(r[1], 80);
-    if (!source || !target) continue;
-    glossary.push({ source, target, note: str(r[2], 60) });
+    const parsed = parseGlossaryRow(row);
+    if (!parsed) continue;
+    glossary.push(parsed);
     if (glossary.length >= 50) break;
   }
   if (chars.length === 0 && glossary.length === 0) throw new Error('Empty Book Brain result');
@@ -544,4 +583,275 @@ export function buildSceneCastBlock(ctx: BrainContext, passageText: string): str
   for (const c of cast.slice(0, 12)) lines.push(charLine(c));
   for (const g of terms.slice(0, 15)) lines.push(`${g.source} → ${g.target}${g.note ? ` [${g.note}]` : ''}`);
   return lines.join('\n');
+}
+
+/**
+ * Selects a balanced, high-signal sample of translated paragraphs from a 20% milestone band:
+ * prioritizes dialogue, character names, glossary terms, and suspicious outliers while spreading
+ * picks evenly across the band so the agent catches errors anywhere in that section.
+ */
+export function selectReviewPairs<T extends BrainReviewPair>(
+  pairs: T[],
+  ctx: BrainContext,
+  size: 'small' | 'medium' | 'large' = 'medium'
+): T[] {
+  if (pairs.length === 0) return [];
+  const maxPairs = size === 'large' ? 50 : size === 'medium' ? 32 : 18;
+  const latinBudget = size === 'large' ? 20_000 : size === 'medium' ? 12_000 : 6_000;
+  const sampleText = pairs.slice(0, 15).map((p) => p.source).join('');
+  const cjkHits = sampleText.match(new RegExp(CJK_RE.source, 'g'))?.length || 0;
+  const isCjk = sampleText.length > 0 && cjkHits / sampleText.length > 0.3;
+  const charBudget = isCjk ? Math.round(latinBudget / 2.2) : latinBudget;
+
+  if (pairs.length <= maxPairs) {
+    const out: T[] = [];
+    let used = 0;
+    for (const p of pairs) {
+      const cost = p.source.length + p.translated.length + 24;
+      if (out.length > 0 && used + cost > charBudget) break;
+      out.push(p);
+      used += cost;
+    }
+    return out;
+  }
+
+  const keyNames = ctx.characters.slice(0, 20).flatMap((c) => [c.name, ...(c.aliases || [])]).filter((n) => n.length >= 2);
+  const keyTerms = ctx.glossary.slice(0, 25).map((g) => g.source).filter((s) => s.length >= 2);
+  const scorePair = (p: T): number => {
+    let score = 0;
+    const src = p.source;
+    const tr = p.translated;
+    if (/["“「『]/.test(src)) score += 2;
+    const ratio = src.length > 0 ? tr.length / src.length : 1;
+    if (ratio < 0.35 || ratio > 3.2) score += 5;
+    if (isCjk && CJK_RE.test(tr)) score += 6;
+    const lower = src.toLowerCase();
+    for (const n of keyNames) {
+      if (appears(src, lower, n)) {
+        score += 1.5;
+        break;
+      }
+    }
+    for (const t of keyTerms) {
+      if (appears(src, lower, t)) {
+        score += 1.2;
+        break;
+      }
+    }
+    return score;
+  };
+
+  // Partition band into even buckets and pick the highest-signal paragraph from each bucket.
+  const bucketCount = maxPairs;
+  const selected: T[] = [];
+  let used = 0;
+  for (let b = 0; b < bucketCount; b += 1) {
+    const start = Math.floor((pairs.length * b) / bucketCount);
+    const end = Math.max(start + 1, Math.floor((pairs.length * (b + 1)) / bucketCount));
+    let best = pairs[start];
+    let bestScore = scorePair(best);
+    for (let i = start + 1; i < Math.min(end, pairs.length); i += 1) {
+      const sc = scorePair(pairs[i]);
+      if (sc > bestScore) {
+        best = pairs[i];
+        bestScore = sc;
+      }
+    }
+    const cost = best.source.length + best.translated.length + 24;
+    if (selected.length > 0 && used + cost > charBudget) continue;
+    selected.push(best);
+    used += cost;
+  }
+  return selected;
+}
+
+/** Prompt for a 20% milestone Book Brain accuracy review pass (runs at 20%, 40%, 60%, 80%). */
+export function buildBookBrainReviewPrompt(params: {
+  existingContext: BrainContext;
+  pairs: BrainReviewPair[];
+  milestonePct: number;
+  runNumber: number;
+  totalRuns?: number;
+  title: string;
+  author: string;
+  sourceLanguage: string;
+  targetLanguage: string;
+}): { system: string; user: string } {
+  const totalRuns = params.totalRuns ?? BOOK_BRAIN_TOTAL_RUNS;
+  const system = [
+    `You are the senior localisation editor reviewing a ${params.sourceLanguage} -> ${params.targetLanguage} light-novel translation at the ${params.milestonePct}% milestone (agent check ${params.runNumber}/${totalRuns}).`,
+    'Compare each translated paragraph against its source and the current book bible.',
+    'Find and fix:',
+    '1. Character errors: wrong gender/pronoun/verb agreement, wrong target spelling, inconsistent voice or addressing, or newly introduced characters.',
+    '2. Glossary errors: inconsistent term/place/skill translations or newly introduced recurring terms.',
+    '3. Narration/style drift: POV, tense, narrator gender, honorific consistency, or unnatural register.',
+    '4. Paragraph translation errors: mistranslated meaning, dropped or added sentences, untranslated source-language remnants, wrong character names/terms, or wrong gender agreement.',
+    getBookBrainTargetRules(params.targetLanguage),
+    'Return ONLY valid compact JSON, no markdown.',
+  ].join('\n');
+
+  const charLines = params.existingContext.characters.slice(0, 45).map((c) => charLine(c)).join('\n') || 'none';
+  const termLines = params.existingContext.glossary
+    .slice(0, 50)
+    .map((g) => `${g.source} → ${g.target}${g.note ? ` [${g.note}]` : ''}`)
+    .join('\n') || 'none';
+
+  const pairBlocks = params.pairs.map((p) => `[${p.id}]\nSRC: ${clip(p.source, 650)}\nTR:  ${clip(p.translated, 750)}`);
+
+  const user = [
+    `BOOK: "${params.title}" by ${params.author} (${params.milestonePct}% milestone review, run ${params.runNumber}/${totalRuns})`,
+    '',
+    'CURRENT BOOK BIBLE:',
+    params.existingContext.narration ? `NARRATION: ${params.existingContext.narration}` : '',
+    params.existingContext.styleGuidelines ? `STYLE GUIDE: ${params.existingContext.styleGuidelines}` : '',
+    'CHARACTERS:',
+    charLines,
+    'GLOSSARY:',
+    termLines,
+    '',
+    `RECENTLY TRANSLATED SAMPLE (${params.pairs.length} paragraphs):`,
+    pairBlocks.join('\n\n'),
+    '',
+    'Return ONLY JSON in this exact compact shape. Leave arrays/strings empty when no change is needed:',
+    '{',
+    '  "narration": "corrected narration line ONLY if wrong/incomplete, else empty string",',
+    '  "style": "updated complete style guide ONLY if a rule needs fixing/adding, else empty string",',
+    '  "chars": [["original name", "aliases|...", "name in target script", "f|m|u", "role", "voice", "addressing"]],',
+    '  "terms": [["source term", "target term", "note"]],',
+    '  "fixes": [["exact paragraph id from brackets above", "full corrected target translation preserving any inline HTML tags"]]',
+    '}',
+    'Include ONLY characters/terms that need correction or are newly introduced, and ONLY paragraph ids that genuinely have an error.',
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+
+  return { system, user };
+}
+
+/** Merges a milestone review JSON response into BookContext and returns validated paragraph fixes. */
+export function applyBookBrainReviewResponse(
+  raw: string,
+  existingContext: BrainContext,
+  pairs: BrainReviewPair[]
+): BrainReviewResult {
+  const j = parseLooseJson(raw) as Record<string, unknown>;
+  const nextChars = existingContext.characters.map((c) => ({ ...c, ...(c.aliases ? { aliases: [...c.aliases] } : {}) }));
+  const nextGlossary = existingContext.glossary.map((g) => ({ ...g }));
+
+  const findCharIdx = (candidate: BrainCharacter): number => {
+    const key = candidate.name.toLowerCase();
+    return nextChars.findIndex(
+      (c) =>
+        c.name.toLowerCase() === key ||
+        (c.aliases || []).some((a) => a.toLowerCase() === key) ||
+        (candidate.aliases || []).some((a) => a.toLowerCase() === c.name.toLowerCase())
+    );
+  };
+
+  let updatedChars = 0;
+  for (const row of Array.isArray(j.chars) ? j.chars : []) {
+    const parsed = parseCharacterRow(row);
+    if (!parsed) continue;
+    const idx = findCharIdx(parsed);
+    if (idx >= 0) {
+      const prev = nextChars[idx];
+      const mergedAliases = [...new Set([...(prev.aliases || []), ...(parsed.aliases || [])])].slice(0, 8);
+      const nextGender: BrainGender = parsed.gender === 'f' || parsed.gender === 'm' ? parsed.gender : prev.gender || 'u';
+      const nextTranslated = parsed.translatedName && parsed.translatedName !== parsed.name ? parsed.translatedName : prev.translatedName;
+      const nextRole = parsed.role || prev.role;
+      const nextVoice = parsed.voice || prev.voice || '';
+      const nextAddr = parsed.addressing || prev.addressing || '';
+      const nextSpeech = [nextGender === 'f' ? 'female' : nextGender === 'm' ? 'male' : '', nextVoice].filter(Boolean).join('; ') || prev.speechStyle;
+      const changed =
+        nextTranslated !== prev.translatedName ||
+        nextGender !== (prev.gender || 'u') ||
+        nextVoice !== (prev.voice || '') ||
+        nextAddr !== (prev.addressing || '') ||
+        nextRole !== prev.role ||
+        mergedAliases.length !== (prev.aliases || []).length;
+      if (changed) {
+        nextChars[idx] = {
+          ...prev,
+          translatedName: nextTranslated,
+          gender: nextGender,
+          aliases: mergedAliases,
+          role: nextRole,
+          voice: nextVoice,
+          addressing: nextAddr,
+          speechStyle: nextSpeech,
+        };
+        updatedChars += 1;
+      }
+    } else if (nextChars.length < 80) {
+      nextChars.push({ ...parsed, mentions: 1 });
+      updatedChars += 1;
+    }
+  }
+
+  let updatedTerms = 0;
+  for (const row of Array.isArray(j.terms) ? j.terms : []) {
+    const parsed = parseGlossaryRow(row);
+    if (!parsed) continue;
+    const idx = nextGlossary.findIndex((g) => g.source.toLowerCase() === parsed.source.toLowerCase());
+    if (idx >= 0) {
+      const prev = nextGlossary[idx];
+      if (parsed.target !== prev.target || (parsed.note && parsed.note !== prev.note)) {
+        nextGlossary[idx] = { source: prev.source, target: parsed.target, note: parsed.note || prev.note };
+        updatedTerms += 1;
+      }
+    } else if (nextGlossary.length < 80) {
+      nextGlossary.push(parsed);
+      updatedTerms += 1;
+    }
+  }
+
+  let styleUpdated = false;
+  let nextNarration = existingContext.narration || '';
+  const candNarration = str(j.narration, 260);
+  if (candNarration && candNarration !== nextNarration) {
+    nextNarration = candNarration;
+    styleUpdated = true;
+  }
+  let nextStyle = existingContext.styleGuidelines || '';
+  const candStyle = str(j.style, 1200);
+  if (candStyle && candStyle !== nextStyle) {
+    nextStyle = candStyle;
+    styleUpdated = true;
+  }
+
+  const pairMap = new Map<string, BrainReviewPair>();
+  for (const p of pairs) pairMap.set(p.id, p);
+  const fixes: { id: string; text: string }[] = [];
+  const seenFix = new Set<string>();
+  for (const row of Array.isArray(j.fixes) ? j.fixes : []) {
+    if (!Array.isArray(row)) continue;
+    const id = typeof row[0] === 'string' ? row[0].trim() : '';
+    const text = typeof row[1] === 'string' ? row[1].trim() : '';
+    if (!id || !text || seenFix.has(id)) continue;
+    const orig = pairMap.get(id);
+    if (!orig) continue;
+    if (text === orig.translated.trim()) continue;
+    // Guard against truncated/degenerate replacements
+    if (orig.translated.length > 24 && text.length < Math.floor(orig.translated.length * 0.25)) continue;
+    if (text.length > Math.max(4000, orig.translated.length * 4)) continue;
+    seenFix.add(id);
+    fixes.push({ id, text });
+    if (fixes.length >= pairs.length) break;
+  }
+
+  return {
+    context: {
+      ...existingContext,
+      characters: nextChars,
+      glossary: nextGlossary,
+      styleGuidelines: nextStyle,
+      ...(nextNarration ? { narration: nextNarration } : {}),
+      brainVersion: existingContext.brainVersion || BOOK_BRAIN_VERSION,
+    },
+    fixes,
+    updatedChars,
+    updatedTerms,
+    fixedCount: fixes.length,
+    styleUpdated,
+  };
 }

@@ -79,10 +79,16 @@ import {
 } from './cloudSync.ts';
 import { isCloudSqlConfigured } from '../src/db/index.ts';
 import {
+  BOOK_BRAIN_REVIEW_MILESTONES,
+  BOOK_BRAIN_TOTAL_RUNS,
+  applyBookBrainReviewResponse,
   buildBookBrainPrompt,
+  buildBookBrainReviewPrompt,
   parseBookBrainResponse,
   buildCoreGlossaryBlock,
   buildSceneCastBlock,
+  selectReviewPairs,
+  type BrainReviewPair,
 } from './bookBrain.ts';
 import {
   buildSampleJapaneseNovelEpub,
@@ -318,6 +324,12 @@ interface CheckpointFile {
   contextReady: boolean;
   /** Round 33: set when the book was parsed on the user's device; the original EPUB is uploaded to B2 by the device. */
   deviceOriginal?: DeviceOriginalInfo;
+  /** Completed 20% milestone reviews ([20, 40, 60, 80]). Initial 0% run + 4 reviews = 5 total agent runs. */
+  completedReviewMilestones?: number[];
+  /** Currently executing milestone review percentage (e.g. 20, 40, 60, 80) while phase === 'reviewing'. */
+  activeReviewMilestone?: number | null;
+  /** Short summary of the most recent milestone review pass. */
+  lastReviewNote?: string | null;
 }
 
 export const TRANSLATE_DIR = path.resolve(DATA_DIR, 'translate');
@@ -916,6 +928,15 @@ function serializeJobSummary(row: TranslateJobRow, checkpoint?: CheckpointFile |
     hasCover: Boolean(row.cover_href),
     coverUrl: row.cover_href ? `/api/translate/jobs/${row.id}/cover` : null,
     bookContext,
+    brainRunsCompleted: checkpoint
+      ? Math.min(
+          BOOK_BRAIN_TOTAL_RUNS,
+          (checkpoint.contextReady ? 1 : 0) + (checkpoint.completedReviewMilestones?.length || 0)
+        )
+      : undefined,
+    brainRunsTotal: BOOK_BRAIN_TOTAL_RUNS,
+    reviewMilestone: checkpoint?.activeReviewMilestone ?? null,
+    lastReviewNote: checkpoint?.lastReviewNote || null,
     errorMessage: row.error_message,
     cloudBackup: {
       status: isCloudExpired ? 'expired' : row.b2_cloud_status || 'none',
@@ -2484,6 +2505,205 @@ async function callBookBrainOverrideModel(
   return text;
 }
 
+/**
+ * Milestone Book Brain accuracy review pass (runs at 20%, 40%, 60%, 80% — combined with the initial
+ * 0% pass, the translation agent runs 5 times across a full 100% translation).
+ * Checks sampled translated paragraphs against the source and book bible, fixes character/glossary/
+ * style drift for the remaining chapters, and repairs mistranslated paragraphs in the sample.
+ */
+async function runBookBrainMilestoneReview(params: {
+  jobId: string;
+  tier: EngineTier;
+  title: string;
+  author: string;
+  sourceLanguage: string;
+  targetLanguage: SupportedLanguage;
+  checkpoint: CheckpointFile;
+  milestonePct: number;
+  rangeStartFlatIdx: number;
+  rangeEndFlatIdx: number;
+  allPtrs: { chIdx: number; segIdx: number }[];
+  controller: { paused: boolean; cancelled: boolean };
+  persistAndBroadcast: (phase: string, eventName: 'progress' | 'context') => void;
+}): Promise<boolean> {
+  const { jobId, tier, checkpoint, milestonePct, allPtrs, controller, persistAndBroadcast } = params;
+  if (tier === 'lite_max') return false;
+
+  const done = new Set<number>(checkpoint.completedReviewMilestones || []);
+  if (done.has(milestonePct)) return false;
+
+  const markMilestonesDone = () => {
+    for (const m of BOOK_BRAIN_REVIEW_MILESTONES) {
+      if (m <= milestonePct) done.add(m);
+    }
+    checkpoint.completedReviewMilestones = Array.from(done).sort((a, b) => a - b);
+  };
+
+  // Collect translated paragraphs inside the reviewed window
+  const candidates: (BrainReviewPair & { chIdx: number; segIdx: number })[] = [];
+  const start = Math.max(0, params.rangeStartFlatIdx);
+  const end = Math.min(allPtrs.length, params.rangeEndFlatIdx);
+  for (let i = start; i < end; i += 1) {
+    const ptr = allPtrs[i];
+    const seg = checkpoint.chapters[ptr.chIdx]?.segments[ptr.segIdx];
+    if (!seg || !seg.translatedHtml) continue;
+    const source = stripTagsPreservingBreaks(stripRubyFurigana(seg.plainText || seg.sourceHtml)).trim();
+    const translated = seg.translatedHtml.trim();
+    if (!source || !translated || !/\p{L}/u.test(source)) continue;
+    candidates.push({
+      id: `${ptr.chIdx}_${seg.index}`,
+      chIdx: ptr.chIdx,
+      segIdx: ptr.segIdx,
+      source,
+      translated,
+    });
+  }
+
+  if (candidates.length === 0) {
+    markMilestonesDone();
+    return false;
+  }
+
+  const runNumber = Math.min(
+    BOOK_BRAIN_TOTAL_RUNS,
+    1 + (checkpoint.completedReviewMilestones?.length || 0) + 1
+  );
+  const isJson = isJsonPipelineTier(tier);
+  const override = getBookBrainModelConfig();
+  const baseSize: 'small' | 'medium' | 'large' =
+    tier === 'spitze' ? 'small' : tier === 'pro' || tier === 'lite_pro' || tier === 'bunny' ? 'large' : 'medium';
+
+  const invokeReview = async (size: 'small' | 'medium' | 'large', useOverride: boolean): Promise<string> => {
+    const sampled = selectReviewPairs(candidates, checkpoint.bookContext, size);
+    if (sampled.length === 0) throw new Error('No reviewable pairs');
+    const { system, user } = buildBookBrainReviewPrompt({
+      existingContext: checkpoint.bookContext,
+      pairs: sampled,
+      milestonePct,
+      runNumber,
+      totalRuns: BOOK_BRAIN_TOTAL_RUNS,
+      title: params.title,
+      author: params.author,
+      sourceLanguage: params.sourceLanguage,
+      targetLanguage: params.targetLanguage,
+    });
+    if (useOverride) {
+      return callBookBrainOverrideModel(override, system, user, controller);
+    }
+    if (isJson) {
+      const runtime = getJsonRuntime(tier);
+      return callKiraWithRetry({
+        controller,
+        maxRetries: Math.min(2, runtime.maxRetries),
+        execute: async () => {
+          const text = await runtime.callOnce({ systemPrompt: system, userPrompt: user, controller });
+          if (!text || text.indexOf('{') < 0) throw new Error('Invalid Book Brain review JSON');
+          return text;
+        },
+      });
+    }
+    return callLlmEngine({
+      tier: tier as 'pro' | 'lite_pro' | 'spitze' | 'bunny',
+      systemInstruction: system,
+      prompt: user,
+      responseMimeType: 'application/json',
+      controller,
+    });
+  };
+
+  checkpoint.activeReviewMilestone = milestonePct;
+  persistAndBroadcast('reviewing', 'progress');
+
+  try {
+    let raw: string | null = null;
+    let usedSize: 'small' | 'medium' | 'large' = baseSize;
+    let usedSampled: (BrainReviewPair & { chIdx: number; segIdx: number })[] = [];
+
+    if (override.engine) {
+      const ovSizes: ('small' | 'medium' | 'large')[] =
+        override.size === 'auto' ? ['large', 'medium'] : [override.size];
+      for (const sz of ovSizes) {
+        try {
+          usedSampled = selectReviewPairs(candidates, checkpoint.bookContext, sz);
+          raw = await invokeReview(sz, true);
+          usedSize = sz;
+          break;
+        } catch (err) {
+          if (err instanceof Error && (err.message === 'JOB_PAUSED' || err.message === 'JOB_CANCELLED')) throw err;
+          console.warn(
+            `[translate] Book Brain review (${milestonePct}%, admin model ${override.engine}/${sz}) failed:`,
+            err instanceof Error ? err.message : err
+          );
+        }
+      }
+    }
+
+    if (!raw) {
+      const fallbackSizes: ('small' | 'medium' | 'large')[] = baseSize === 'small' ? ['small'] : [baseSize, 'small'];
+      for (const sz of fallbackSizes) {
+        try {
+          usedSampled = selectReviewPairs(candidates, checkpoint.bookContext, sz);
+          raw = await invokeReview(sz, false);
+          usedSize = sz;
+          break;
+        } catch (err) {
+          if (
+            err instanceof KiraFatalConfigError ||
+            err instanceof CustomEngineFatalError ||
+            (err instanceof Error && (err.message === 'JOB_PAUSED' || err.message === 'JOB_CANCELLED'))
+          ) {
+            throw err;
+          }
+          console.warn(
+            `[translate] Book Brain review (${milestonePct}%, ${sz}) failed:`,
+            err instanceof Error ? err.message : err
+          );
+        }
+      }
+    }
+
+    if (!raw) {
+      markMilestonesDone();
+      checkpoint.lastReviewNote = `${milestonePct}% review skipped (engine busy)`;
+      return false;
+    }
+
+    const sampledById = new Map(usedSampled.map((p) => [p.id, p]));
+    const result = applyBookBrainReviewResponse(raw, checkpoint.bookContext, usedSampled);
+    checkpoint.bookContext = result.context as BookContext;
+
+    let appliedFixes = 0;
+    for (const fix of result.fixes) {
+      const target = sampledById.get(fix.id);
+      if (!target) continue;
+      const seg = checkpoint.chapters[target.chIdx]?.segments[target.segIdx];
+      if (!seg) continue;
+      const sanitized = sanitizeTranslatedInlineHtml(fix.text);
+      if (!sanitized) continue;
+      seg.translatedHtml = sanitized;
+      appliedFixes += 1;
+    }
+
+    markMilestonesDone();
+    const parts: string[] = [];
+    if (result.updatedChars > 0) parts.push(`${result.updatedChars} char${result.updatedChars === 1 ? '' : 's'}`);
+    if (result.updatedTerms > 0) parts.push(`${result.updatedTerms} term${result.updatedTerms === 1 ? '' : 's'}`);
+    if (result.styleUpdated) parts.push('style updated');
+    if (appliedFixes > 0) parts.push(`${appliedFixes} fix${appliedFixes === 1 ? '' : 'es'}`);
+    const details = parts.length ? parts.join(', ') : 'no errors found';
+    checkpoint.lastReviewNote = `Check ${checkpoint.completedReviewMilestones!.length + 1}/${BOOK_BRAIN_TOTAL_RUNS} (${milestonePct}%): ${details}`;
+    console.log(
+      `[translate] Book Brain review ${milestonePct}% (${usedSize}, job ${jobId.slice(0, 8)}): ${details}`
+    );
+    return true;
+  } finally {
+    checkpoint.activeReviewMilestone = null;
+    writeCheckpointAtomic(jobId, checkpoint);
+    maybeSyncCheckpointToCloud(jobId, checkpoint, true);
+    persistAndBroadcast('translating', 'context');
+  }
+}
+
 async function enrichGlossaryForChapter(params: {
   tier: EngineTier;
   targetLanguage: SupportedLanguage;
@@ -2809,7 +3029,11 @@ function persistJobProgressToDb(jobId: string, checkpoint: CheckpointFile, extra
   db.prepare(`UPDATE translate_jobs SET ${sets.join(', ')} WHERE id = ?`).run(...args);
 
   if (isCloudSqlActive()) {
-    const isTerminalOrPhaseChange = Boolean(extra?.status && extra.status !== 'running') || extra?.phase === 'context' || extra?.phase === 'packaging';
+    const isTerminalOrPhaseChange =
+      Boolean(extra?.status && extra.status !== 'running') ||
+      extra?.phase === 'context' ||
+      extra?.phase === 'reviewing' ||
+      extra?.phase === 'packaging';
     const nowMs = Date.now();
     const prevSync = lastJobMetaCloudSyncAt.get(jobId) || 0;
     if (isTerminalOrPhaseChange || nowMs - prevSync >= 4000) {
@@ -3023,10 +3247,13 @@ async function runJsonBatchTranslation(params: {
   runtime: JsonEngineRuntime;
 }): Promise<void> {
   const { jobId, row, checkpoint, sourceLanguage, targetLanguage, controller, runtime } = params;
-  const glossaryText = checkpoint.bookContext.brainVersion
-    ? buildCoreGlossaryBlock(checkpoint.bookContext)
-    : buildKiraGlossaryBlock(checkpoint.bookContext);
-  const systemPrompt = runtime.buildSystemPrompt(sourceLanguage, targetLanguage, glossaryText);
+  const buildCurrentSystemPrompt = () => {
+    const gText = checkpoint.bookContext.brainVersion
+      ? buildCoreGlossaryBlock(checkpoint.bookContext)
+      : buildKiraGlossaryBlock(checkpoint.bookContext);
+    return runtime.buildSystemPrompt(sourceLanguage, targetLanguage, gText);
+  };
+  let systemPrompt = buildCurrentSystemPrompt();
 
   type SegPointer = { chIdx: number; segIdx: number };
   const pending: SegPointer[] = [];
@@ -3325,13 +3552,95 @@ async function runJsonBatchTranslation(params: {
     }
   };
 
-  const slices: SegPointer[][] = [];
-  for (let w = 0; w < workerCount; w += 1) {
-    const slice = pending.slice(w * sliceSize, (w + 1) * sliceSize);
-    if (slice.length > 0) slices.push(slice);
+  // Partition work into 20% milestone bands so the Book Brain review agent runs at 20%, 40%, 60%,
+  // and 80% (5 total agent runs including the initial 0% pass). Inside each 20% band all parallel
+  // workers run at full concurrency, and the updated book bible governs the next band immediately.
+  const allPtrs: SegPointer[] = [];
+  for (let chIdx = 0; chIdx < checkpoint.chapters.length; chIdx += 1) {
+    const ch = checkpoint.chapters[chIdx];
+    for (let segIdx = 0; segIdx < ch.segments.length; segIdx += 1) {
+      allPtrs.push({ chIdx, segIdx });
+    }
   }
+  const totalBookParagraphs = allPtrs.length;
+  const flatIdxOf = (ptr: SegPointer) => {
+    let idx = 0;
+    for (let c = 0; c < ptr.chIdx; c += 1) idx += checkpoint.chapters[c].segments.length;
+    return idx + ptr.segIdx;
+  };
+  const pendingWithFlat = pending.map((ptr) => ({ ptr, flatIdx: flatIdxOf(ptr) }));
+  const boundaries = [...BOOK_BRAIN_REVIEW_MILESTONES, 100] as const;
 
-  await Promise.all(slices.map((slice) => runWorker(slice)));
+  let prevCutoff = 0;
+  let lastReviewedFlatIdx = 0;
+  for (const pct of boundaries) {
+    const cutoff =
+      pct === 100 ? totalBookParagraphs : Math.max(prevCutoff, Math.ceil((totalBookParagraphs * pct) / 100));
+    const bandPending = pendingWithFlat
+      .filter((entry) => entry.flatIdx >= prevCutoff && entry.flatIdx < cutoff)
+      .map((entry) => entry.ptr);
+
+    if (bandPending.length > 0) {
+      const bandWorkers = Math.min(configuredConcurrency, Math.max(1, bandPending.length));
+      const bandSliceSize = Math.ceil(bandPending.length / bandWorkers);
+      const bandSlices: SegPointer[][] = [];
+      for (let w = 0; w < bandWorkers; w += 1) {
+        const slice = bandPending.slice(w * bandSliceSize, (w + 1) * bandSliceSize);
+        if (slice.length > 0) bandSlices.push(slice);
+      }
+      await Promise.all(bandSlices.map((slice) => runWorker(slice)));
+    }
+
+    // Trigger Book Brain accuracy review at 20%, 40%, 60%, 80% when this band has translated text
+    // and this milestone hasn't already been reviewed (e.g. on resume).
+    const isReviewMilestone = pct < 100;
+    const alreadyDone = (checkpoint.completedReviewMilestones || []).includes(pct);
+    if (isReviewMilestone && alreadyDone) {
+      lastReviewedFlatIdx = Math.max(lastReviewedFlatIdx, cutoff);
+    } else if (isReviewMilestone && !alreadyDone && cutoff > lastReviewedFlatIdx) {
+      const hasTranslatedInBand = bandPending.length > 0 || (cutoff === totalBookParagraphs && pending.length > 0);
+      const hasAnyTranslatedSoFar = allPtrs
+        .slice(lastReviewedFlatIdx, cutoff)
+        .some((p) => checkpoint.chapters[p.chIdx]?.segments[p.segIdx]?.translatedHtml !== null);
+      if (hasTranslatedInBand || (hasAnyTranslatedSoFar && pendingWithFlat[0]?.flatIdx >= cutoff)) {
+        // Wait only on the highest crossed already-translated milestone during mid-book resume
+        const firstPendingFlat = pendingWithFlat[0]?.flatIdx ?? totalBookParagraphs;
+        const nextBoundaryPct = boundaries.find((b) => b > pct) ?? 100;
+        const nextCutoff =
+          nextBoundaryPct === 100 ? totalBookParagraphs : Math.ceil((totalBookParagraphs * nextBoundaryPct) / 100);
+        const shouldRunNow = bandPending.length > 0 || firstPendingFlat < nextCutoff;
+        if (shouldRunNow) {
+          await runBookBrainMilestoneReview({
+            jobId,
+            tier: runtime.engineId,
+            title: row.title,
+            author: row.author,
+            sourceLanguage,
+            targetLanguage,
+            checkpoint,
+            milestonePct: pct,
+            rangeStartFlatIdx: lastReviewedFlatIdx,
+            rangeEndFlatIdx: cutoff,
+            allPtrs,
+            controller,
+            persistAndBroadcast: (phase, eventName) => {
+              const updated = persistJobProgressToDb(jobId, checkpoint, {
+                status: 'running',
+                phase,
+                errorMessage: null,
+                engineTier: runtime.engineId,
+              });
+              broadcastJobEvent(jobId, eventName, serializeJobSummary(updated, checkpoint));
+            },
+          });
+          lastReviewedFlatIdx = cutoff;
+          systemPrompt = buildCurrentSystemPrompt();
+        }
+      }
+    }
+
+    prevCutoff = cutoff;
+  }
 
   // Pass 2: Rescue sweep for any individual failed paragraphs with explicit corrective directive
   if (failedPtrMap.size > 0) {
@@ -3736,6 +4045,53 @@ async function runTranslationJob(
             errorMessage: null,
           });
           broadcastJobEvent(jobId, 'progress', serializeJobSummary(batchRow, checkpoint));
+
+          // Check 20% milestone reviews (20%, 40%, 60%, 80%) for sequential LLM engines
+          if (stepAccess.tier !== 'lite_max') {
+            const allPtrs: { chIdx: number; segIdx: number }[] = [];
+            let doneCount = 0;
+            for (let c = 0; c < checkpoint.chapters.length; c += 1) {
+              const segs = checkpoint.chapters[c].segments;
+              for (let s = 0; s < segs.length; s += 1) {
+                allPtrs.push({ chIdx: c, segIdx: s });
+                if (segs[s].translatedHtml !== null) doneCount += 1;
+              }
+            }
+            const pctNow = allPtrs.length > 0 ? Math.floor((doneCount / allPtrs.length) * 100) : 0;
+            const doneSet = new Set(checkpoint.completedReviewMilestones || []);
+            const crossed = BOOK_BRAIN_REVIEW_MILESTONES.filter((m) => pctNow >= m && !doneSet.has(m));
+            if (crossed.length > 0) {
+              const milestonePct = crossed[crossed.length - 1];
+              const prevMax = doneSet.size > 0 ? Math.max(...Array.from(doneSet)) : 0;
+              const startFlat = Math.floor((allPtrs.length * prevMax) / 100);
+              const endFlat = doneCount;
+              const activeStepTier = stepAccess.tier;
+              await runBookBrainMilestoneReview({
+                jobId,
+                tier: activeStepTier,
+                title: row.title,
+                author: row.author,
+                sourceLanguage,
+                targetLanguage,
+                checkpoint,
+                milestonePct,
+                rangeStartFlatIdx: startFlat,
+                rangeEndFlatIdx: endFlat,
+                allPtrs,
+                controller,
+                persistAndBroadcast: (phase, eventName) => {
+                  const updated = persistJobProgressToDb(jobId, checkpoint, {
+                    status: 'running',
+                    phase,
+                    errorMessage: null,
+                    engineTier: activeStepTier,
+                  });
+                  broadcastJobEvent(jobId, eventName, serializeJobSummary(updated, checkpoint));
+                },
+              });
+            }
+          }
+
           if (stepAccess.tier === 'spitze' && i < chapter.segments.length) {
             await sleepMs(250);
           }

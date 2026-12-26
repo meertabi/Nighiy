@@ -264,6 +264,10 @@ interface TranslateJob {
   hasCover: boolean;
   coverUrl: string | null;
   bookContext: BookContext;
+  brainRunsCompleted?: number;
+  brainRunsTotal?: number;
+  reviewMilestone?: number | null;
+  lastReviewNote?: string | null;
   errorMessage: string | null;
   cloudBackup?: CloudBackupInfo;
   /** Round 33: the book was read on the user's device; its original EPUB is uploaded from there. */
@@ -769,7 +773,9 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     const waiting =
       Boolean(activeJob) &&
       activeJob!.status === 'running' &&
-      (activeJob!.phase === 'context' || activeJob!.phase === 'waiting_original');
+      (activeJob!.phase === 'context' ||
+        activeJob!.phase === 'reviewing' ||
+        activeJob!.phase === 'waiting_original');
     if (!waiting || !activeJob) {
       waitStartRef.current = null;
       setWaitElapsedSec(0);
@@ -2166,15 +2172,17 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                               })()
                             : activeJob.phase === 'context'
                             ? 'Analyzing characters & glossary...'
-                            : activeJob.phase === 'packaging'
-                              ? 'Packaging EPUB archive...'
-                              : activeJob.phase === 'uploading_cloud'
-                                ? 'Saving cloud download...'
-                                : activeJob.status === 'completed'
-                                  ? 'Translation Completed'
-                                  : activeJob.status === 'paused'
-                                    ? 'Paused at checkpoint'
-                                    : 'Translating chapters...'}
+                            : activeJob.phase === 'reviewing'
+                              ? `Reviewing accuracy at ${activeJob.reviewMilestone || activeJob.progressPercent}%...`
+                              : activeJob.phase === 'packaging'
+                                ? 'Packaging EPUB archive...'
+                                : activeJob.phase === 'uploading_cloud'
+                                  ? 'Saving cloud download...'
+                                  : activeJob.status === 'completed'
+                                    ? 'Translation Completed'
+                                    : activeJob.status === 'paused'
+                                      ? 'Paused at checkpoint'
+                                      : 'Translating chapters...'}
                         </span>
                       </div>
                       <span className="text-xs font-mono font-semibold tabular-nums text-[#1DA855] dark:text-[#25D366] shrink-0">
@@ -2190,19 +2198,29 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                     </div>
 
                     {activeJob.status === 'running' &&
-                      (activeJob.phase === 'context' || activeJob.phase === 'waiting_original') && (
+                      (activeJob.phase === 'context' ||
+                        activeJob.phase === 'reviewing' ||
+                        activeJob.phase === 'waiting_original') && (
                         <p className="text-xs text-amber-700 dark:text-amber-300 flex items-start gap-2">
                           <Clock className="w-4 h-4 shrink-0 mt-0.5" />
                           <span>
                             {activeJob.phase === 'waiting_original'
                               ? 'Waiting for the original EPUB file to finish uploading from this device (times out after 20 min).'
-                              : 'Building character & glossary notes from your book before translating chapter 1.'}{' '}
+                              : activeJob.phase === 'reviewing'
+                                ? `Agent check ${Math.min(activeJob.brainRunsTotal || 5, (activeJob.brainRunsCompleted || 1) + 1)}/${activeJob.brainRunsTotal || 5}: reviewing translated lines at ${activeJob.reviewMilestone || activeJob.progressPercent}% and fixing errors.`
+                                : `Agent check 1/${activeJob.brainRunsTotal || 5}: building character & glossary notes from your book before translating chapter 1.`}{' '}
                             <span className="font-mono tabular-nums">
                               ({Math.floor(waitElapsedSec / 60)}:{String(waitElapsedSec % 60).padStart(2, '0')} elapsed)
                             </span>
                           </span>
                         </p>
                       )}
+
+                    {activeJob.lastReviewNote && activeJob.phase !== 'reviewing' && (
+                      <p className="text-[11.5px] text-emerald-700 dark:text-emerald-300">
+                        {activeJob.lastReviewNote}
+                      </p>
+                    )}
 
                     {activeJob.status === 'running' && (
                       <p className="text-xs text-slate-500 dark:text-zinc-400 flex items-start gap-2">
@@ -2332,7 +2350,8 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                           </button>
                           {(activeJob.status === 'paused' ||
                             activeJob.phase === 'waiting_original' ||
-                            activeJob.phase === 'context') && (
+                            activeJob.phase === 'context' ||
+                            activeJob.phase === 'reviewing') && (
                             <button
                               type="button"
                               onClick={() => void handleCancel()}
